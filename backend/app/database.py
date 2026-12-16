@@ -69,7 +69,7 @@ def _ensure_settings_columns() -> None:
         "enable_hires_call_fallback": "ALTER TABLE system_settings ADD COLUMN enable_hires_call_fallback BOOLEAN NOT NULL DEFAULT 1",
         "attendance_enabled": "ALTER TABLE system_settings ADD COLUMN attendance_enabled BOOLEAN NOT NULL DEFAULT 1",
         "face_match_threshold": "ALTER TABLE system_settings ADD COLUMN face_match_threshold FLOAT NOT NULL DEFAULT 0.34",
-        "attendance_exit_grace_seconds": "ALTER TABLE system_settings ADD COLUMN attendance_exit_grace_seconds FLOAT NOT NULL DEFAULT 600.0",
+        "attendance_exit_grace_seconds": "ALTER TABLE system_settings ADD COLUMN attendance_exit_grace_seconds FLOAT NOT NULL DEFAULT 45.0",
         "attendance_recheck_seconds": "ALTER TABLE system_settings ADD COLUMN attendance_recheck_seconds FLOAT NOT NULL DEFAULT 3.0",
         "face_roi_recheck_seconds": "ALTER TABLE system_settings ADD COLUMN face_roi_recheck_seconds FLOAT NOT NULL DEFAULT 0.25",
         "face_min_pixel_size": "ALTER TABLE system_settings ADD COLUMN face_min_pixel_size FLOAT NOT NULL DEFAULT 14.0",
@@ -129,8 +129,8 @@ def _ensure_settings_columns() -> None:
         )
         conn.execute(
             text(
-                "UPDATE system_settings SET attendance_exit_grace_seconds = 600.0 "
-                "WHERE ABS(attendance_exit_grace_seconds - 120.0) < 0.001"
+                "UPDATE system_settings SET attendance_exit_grace_seconds = 45.0 "
+                "WHERE ABS(attendance_exit_grace_seconds - 600.0) < 0.001 OR ABS(attendance_exit_grace_seconds - 120.0) < 0.001"
             )
         )
         conn.execute(

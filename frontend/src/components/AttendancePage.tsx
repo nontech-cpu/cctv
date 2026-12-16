@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import {
   Bell,
   BellOff,
   Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Download,
   RefreshCw,
@@ -27,11 +29,26 @@ function getLocalTodayStr(): string {
   return `${y}-${m}-${d}`;
 }
 
-function formatUtcToLocalTime(isoStr: string | null): string {
+function formatUtcToLocalTime(
+  isoStr: string | null,
+  includeSeconds = false
+): string {
   if (!isoStr) return "—";
   const parsed = new Date(isoStr.endsWith("Z") ? isoStr : `${isoStr}Z`);
   if (Number.isNaN(parsed.getTime())) return "—";
-  return parsed.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return parsed.toLocaleTimeString(
+    [],
+    includeSeconds
+      ? { hour: "2-digit", minute: "2-digit", second: "2-digit" }
+      : { hour: "2-digit", minute: "2-digit" }
+  );
+}
+
+function parseUtcMs(isoStr: string | null): number | null {
+  if (!isoStr) return null;
+  const parsed = new Date(isoStr.endsWith("Z") ? isoStr : `${isoStr}Z`);
+  const ms = parsed.getTime();
+  return Number.isNaN(ms) ? null : ms;
 }
 
 function formatMinutes(mins: number): string {
@@ -57,6 +74,7 @@ export function AttendancePage({ attendanceVersion }: Props) {
 
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [logs, setLogs] = useState<AttendanceLog[]>([]);
+  const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({});
   const [loading, setLoading] = useState(false);
   const [uploadingId, setUploadingId] = useState<number | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -308,6 +326,24 @@ export function AttendancePage({ attendanceVersion }: Props) {
             </div>
 
             <div className="flex items-center gap-2">
+              {logs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const allOpen = logs.every((r) => Boolean(expandedIds[r.id]));
+                    const next: Record<number, boolean> = {};
+                    if (!allOpen) {
+                      for (const r of logs) next[r.id] = true;
+                    }
+                    setExpandedIds(next);
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  {logs.every((r) => Boolean(expandedIds[r.id]))
+                    ? "Collapse All"
+                    : "Expand All Sessions"}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void loadData()}
@@ -351,9 +387,10 @@ export function AttendancePage({ attendanceVersion }: Props) {
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-800 text-slate-400">
-                    <th className="py-2.5 pr-3 font-semibold">Person &amp; Sessions</th>
+                    <th className="py-2.5 pr-3 font-semibold">Person (IN/OUT Log)</th>
                     <th className="py-2.5 px-3 font-semibold">Role &amp; Shift</th>
-                    <th className="py-2.5 px-3 font-semibold">First In / Last Seen</th>
+                    <th className="py-2.5 px-3 font-semibold">First In</th>
+                    <th className="py-2.5 px-3 font-semibold">Last Seen</th>
                     <th className="py-2.5 px-3 font-semibold">Presence</th>
                     <th className="py-2.5 px-3 font-semibold">Office Span &amp; Active</th>
                     <th className="py-2.5 px-3 font-semibold">Status</th>
@@ -361,106 +398,228 @@ export function AttendancePage({ attendanceVersion }: Props) {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
-                  {logs.map((row) => (
-                    <tr key={row.id} className="hover:bg-slate-800/30 align-top">
-                      <td className="py-3 pr-3">
-                        <div className="font-semibold text-white">
-                          {row.employee_name}
-                        </div>
-                        <div className="text-[11px] text-slate-500">
-                          {row.department} • {row.visit_count} visit(s)
-                        </div>
-                        {row.sessions && row.sessions.length > 0 && (
-                          <div className="mt-1.5 flex flex-wrap gap-1">
-                            {row.sessions.map((sess, idx) => (
+                  {logs.map((row) => {
+                    const isExpanded = Boolean(expandedIds[row.id]);
+                    const sessions = row.sessions || [];
+                    return (
+                      <Fragment key={row.id}>
+                        <tr
+                          onClick={() =>
+                            setExpandedIds((prev) => ({
+                              ...prev,
+                              [row.id]: !prev[row.id],
+                            }))
+                          }
+                          className="cursor-pointer transition-colors hover:bg-slate-800/40 align-middle"
+                        >
+                          <td className="py-3 pr-3">
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                aria-label={`Toggle IN/OUT timeline for ${row.employee_name}`}
+                                aria-expanded={isExpanded}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedIds((prev) => ({
+                                    ...prev,
+                                    [row.id]: !prev[row.id],
+                                  }));
+                                }}
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-slate-700 bg-slate-800/80 text-slate-300 hover:border-indigo-500 hover:text-white"
+                              >
+                                {isExpanded ? (
+                                  <ChevronDown className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                              <div>
+                                <div className="font-semibold text-white">
+                                  {row.employee_name}
+                                </div>
+                                <div className="text-[11px] text-slate-400">
+                                  {row.department} •{" "}
+                                  <span className="text-indigo-300">
+                                    {row.visit_count} session(s)
+                                  </span>
+                                  {row.total_break_minutes > 0
+                                    ? ` • ${formatMinutes(row.total_break_minutes)} break`
+                                    : ""}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3">
+                            <span
+                              className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                                row.employee_role === "cleaning"
+                                  ? "bg-sky-500/20 text-sky-300"
+                                  : "bg-indigo-500/20 text-indigo-300"
+                              }`}
+                            >
+                              {row.employee_role}
+                            </span>
+                            <div className="mt-0.5 text-[11px] text-slate-500">
+                              Shift {row.shift_start_time}–{row.shift_end_time || "19:00"}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 font-medium text-emerald-300">
+                            {formatUtcToLocalTime(row.first_seen_at)}
+                          </td>
+                          <td className="py-3 px-3 font-medium text-sky-300">
+                            {formatUtcToLocalTime(row.last_seen_at)}
+                          </td>
+                          <td className="py-3 px-3">
+                            {row.is_currently_present ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                Inside Now
+                              </span>
+                            ) : (
+                              <span className="text-slate-300">
+                                Out {formatUtcToLocalTime(row.exit_at)}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-slate-200">
+                            <div className="font-semibold">
+                              Span {formatMinutes(row.total_span_minutes || row.total_present_minutes)}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-slate-400">
+                              Inside {formatMinutes(row.total_present_minutes)}
+                              {row.total_break_minutes > 0
+                                ? ` • Break ${formatMinutes(row.total_break_minutes)}`
+                                : ""}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="flex flex-wrap items-center gap-1">
                               <span
-                                key={`${row.id}-${sess.id}-${idx}`}
-                                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                  sess.is_active
-                                    ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                                    : "border border-slate-700 bg-slate-800/80 text-slate-300"
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                  row.status === "LATE"
+                                    ? "bg-amber-500/20 text-amber-300"
+                                    : row.status === "EARLY"
+                                    ? "bg-sky-500/20 text-sky-300"
+                                    : "bg-emerald-500/20 text-emerald-300"
                                 }`}
                               >
-                                #{idx + 1} {formatUtcToLocalTime(sess.in_at)} →{" "}
-                                {sess.is_active || !sess.out_at
-                                  ? "Inside"
-                                  : formatUtcToLocalTime(sess.out_at)}{" "}
-                                ({formatMinutes(sess.duration_minutes)})
+                                {row.status === "LATE"
+                                  ? `LATE (+${row.late_minutes}m)`
+                                  : row.status.replace("_", " ")}
                               </span>
-                            ))}
-                          </div>
+                              {row.overtime_minutes > 0 && (
+                                <span className="rounded-full bg-violet-500/20 px-2 py-0.5 text-[10px] font-semibold text-violet-300">
+                                  +OT {row.overtime_minutes}m
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 pl-3 text-right font-mono text-slate-400">
+                            {(row.match_confidence * 100).toFixed(0)}%
+                          </td>
+                        </tr>
+
+                        {isExpanded && (
+                          <tr className="bg-slate-950/75">
+                            <td colSpan={8} className="px-4 py-3">
+                              <div className="rounded-lg border border-slate-800 bg-slate-900/90 p-3 space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2 text-[11px]">
+                                  <div className="font-semibold text-slate-200">
+                                    {row.employee_name} — Daily IN / OUT &amp; Break Log
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-3 text-slate-400">
+                                    <span>
+                                      First Seen:{" "}
+                                      <strong className="text-emerald-300">
+                                        {formatUtcToLocalTime(row.first_seen_at, true)}
+                                      </strong>
+                                    </span>
+                                    <span>
+                                      Last Seen:{" "}
+                                      <strong className="text-sky-300">
+                                        {formatUtcToLocalTime(row.last_seen_at, true)}
+                                      </strong>
+                                    </span>
+                                    <span>
+                                      Total Span:{" "}
+                                      <strong className="text-white">
+                                        {formatMinutes(row.total_span_minutes || row.total_present_minutes)}
+                                      </strong>
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="space-y-1.5">
+                                  {sessions.map((sess, idx) => {
+                                    const nextSess =
+                                      idx + 1 < sessions.length ? sessions[idx + 1] : null;
+                                    const outMs = parseUtcMs(sess.out_at);
+                                    const nextInMs = nextSess
+                                      ? parseUtcMs(nextSess.in_at)
+                                      : null;
+                                    const gapMins =
+                                      outMs !== null && nextInMs !== null
+                                        ? Math.max(0, (nextInMs - outMs) / 60000)
+                                        : null;
+
+                                    return (
+                                      <Fragment key={`${row.id}-sess-${sess.id}-${idx}`}>
+                                        <div className="grid grid-cols-2 gap-2 rounded-md border border-slate-800/90 bg-slate-950/70 px-3 py-2 text-[11px] sm:grid-cols-5">
+                                          <div className="font-semibold text-slate-300">
+                                            Session #{idx + 1}
+                                          </div>
+                                          <div>
+                                            <span className="text-slate-500">IN: </span>
+                                            <span className="font-medium text-emerald-300">
+                                              {formatUtcToLocalTime(sess.in_at, true)}
+                                            </span>
+                                          </div>
+                                          <div>
+                                            <span className="text-slate-500">OUT: </span>
+                                            {sess.is_active || !sess.out_at ? (
+                                              <span className="font-semibold text-emerald-400">
+                                                Inside Now
+                                              </span>
+                                            ) : (
+                                              <span className="font-medium text-amber-300">
+                                                {formatUtcToLocalTime(sess.out_at, true)}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="text-slate-300">
+                                            Inside:{" "}
+                                            <span className="font-semibold text-white">
+                                              {formatMinutes(sess.duration_minutes)}
+                                            </span>
+                                          </div>
+                                          <div className="text-right text-slate-400">
+                                            {sess.camera_name || `Camera #${sess.camera_id}`}
+                                          </div>
+                                        </div>
+
+                                        {gapMins !== null && (
+                                          <div className="flex items-center justify-between rounded border border-dashed border-amber-500/30 bg-amber-950/20 px-3 py-1 text-[11px] text-amber-300">
+                                            <span>
+                                              Stepped Outside (Break #{idx + 1}):{" "}
+                                              {formatUtcToLocalTime(sess.out_at, true)} →{" "}
+                                              {formatUtcToLocalTime(nextSess!.in_at, true)}
+                                            </span>
+                                            <span className="font-semibold">
+                                              {formatMinutes(gapMins)} outside
+                                            </span>
+                                          </div>
+                                        )}
+                                      </Fragment>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
                         )}
-                      </td>
-                      <td className="py-3 px-3">
-                        <span
-                          className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                            row.employee_role === "cleaning"
-                              ? "bg-sky-500/20 text-sky-300"
-                              : "bg-indigo-500/20 text-indigo-300"
-                          }`}
-                        >
-                          {row.employee_role}
-                        </span>
-                        <div className="mt-0.5 text-[11px] text-slate-500">
-                          Shift {row.shift_start_time}–{row.shift_end_time || "19:00"}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 font-medium text-slate-200">
-                        <div>In {formatUtcToLocalTime(row.first_seen_at)}</div>
-                        <div className="mt-0.5 text-[11px] text-slate-400">
-                          Last {formatUtcToLocalTime(row.last_seen_at)}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3">
-                        {row.is_currently_present ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
-                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                            Inside Now
-                          </span>
-                        ) : (
-                          <span className="text-slate-300">
-                            Out {formatUtcToLocalTime(row.exit_at)}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-slate-200">
-                        <div className="font-semibold">
-                          Span {formatMinutes(row.total_span_minutes || row.total_present_minutes)}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-slate-400">
-                          Inside {formatMinutes(row.total_present_minutes)}
-                          {row.total_break_minutes > 0
-                            ? ` • Break ${formatMinutes(row.total_break_minutes)}`
-                            : ""}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3">
-                        <div className="flex flex-wrap items-center gap-1">
-                          <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                              row.status === "LATE"
-                                ? "bg-amber-500/20 text-amber-300"
-                                : row.status === "EARLY"
-                                ? "bg-sky-500/20 text-sky-300"
-                                : "bg-emerald-500/20 text-emerald-300"
-                            }`}
-                          >
-                            {row.status === "LATE"
-                              ? `LATE (+${row.late_minutes}m)`
-                              : row.status.replace("_", " ")}
-                          </span>
-                          {row.overtime_minutes > 0 && (
-                            <span className="rounded-full bg-violet-500/20 px-2 py-0.5 text-[10px] font-semibold text-violet-300">
-                              +OT {row.overtime_minutes}m
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="py-3 pl-3 text-right font-mono text-slate-400">
-                        {(row.match_confidence * 100).toFixed(0)}%
-                      </td>
-                    </tr>
-                  ))}
+                      </Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

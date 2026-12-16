@@ -475,3 +475,91 @@ def test_multi_session_breaks_span_overtime_and_configurable_early():
         assert "Session Timeline (IN -> OUT)" in csv_resp.text
         assert f"{t1.strftime('%H:%M:%S')} -> {t2.strftime('%H:%M:%S')} (85.0m)" in csv_resp.text
         assert f"{t3.strftime('%H:%M:%S')} -> Inside (435.0m)" in csv_resp.text
+
+
+def test_short_phone_break_exit_and_reentry_at_default_grace():
+    """Verify a brief 2-min phone call (17:20 OUT -> 17:22 IN) logs cleanly under default SystemSettings (45s grace)."""
+    db = SessionLocal()
+    try:
+        cam = Camera(name="cp plus (office)", source="0", location="Main", enabled=True)
+        db.add(cam)
+        settings = SystemSettings(id=1)
+        db.add(settings)
+        emp = Employee(
+            name="Mitali",
+            role="employee",
+            department="Design",
+            shift_start_time="10:00",
+            shift_end_time="19:00",
+            grace_minutes=15,
+            notify_owner_on_arrival=True,
+            active=True,
+        )
+        db.add(emp)
+        db.commit()
+        db.refresh(cam)
+        db.refresh(settings)
+        db.refresh(emp)
+        assert settings.attendance_exit_grace_seconds == pytest.approx(45.0, abs=0.1)
+
+        local_tz = datetime.now().astimezone().tzinfo
+
+        def _ts(hh: int, mm: int, ss: int = 0) -> tuple[datetime, datetime]:
+            local_dt = datetime(2026, 12, 16, hh, mm, ss, tzinfo=local_tz)
+            utc_dt = local_dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return utc_dt, local_dt
+
+        # First seen at 10:00 AM
+        t_in1, lt_in1 = _ts(10, 0, 0)
+        process_attendance_observations(
+            db, cam.id, [AttendanceObservation(employee_id=emp.id, track_id=4, confidence=0.80)],
+            settings, now=t_in1, local_now_override=lt_in1,
+        )
+
+        # Still inside at 5:20:00 PM when stepping toward the door
+        t_out1, lt_out1 = _ts(17, 20, 0)
+        process_attendance_observations(
+            db, cam.id, [AttendanceObservation(employee_id=emp.id, track_id=4, confidence=0.85)],
+            settings, now=t_out1, local_now_override=lt_out1,
+        )
+
+        # Gone at 5:20:50 PM (50s > 45s default exit grace) -> closes Session #1 with exact out_at = 17:20:00
+        t_check, lt_check = _ts(17, 20, 50)
+        process_attendance_observations(
+            db, cam.id, [], settings, now=t_check, local_now_override=lt_check,
+        )
+
+        # Walks back in at 5:22:00 PM after finishing phone call -> opens Session #2 at 17:22:00
+        t_in2, lt_in2 = _ts(17, 22, 0)
+        process_attendance_observations(
+            db, cam.id, [AttendanceObservation(employee_id=emp.id, track_id=19, confidence=0.84)],
+            settings, now=t_in2, local_now_override=lt_in2,
+        )
+
+        # Last seen today at 6:30:00 PM
+        t_last, lt_last = _ts(18, 30, 0)
+        process_attendance_observations(
+            db, cam.id, [AttendanceObservation(employee_id=emp.id, track_id=19, confidence=0.87)],
+            settings, now=t_last, local_now_override=lt_last,
+        )
+        target_date = lt_in1.strftime("%Y-%m-%d")
+    finally:
+        db.close()
+
+    with TestClient(app) as client:
+        rows = client.get(f"/api/attendance?date_str={target_date}").json()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["first_seen_at"] == t_in1.isoformat()
+        assert row["last_seen_at"] == t_last.isoformat()
+        assert row["visit_count"] == 2
+        assert row["total_break_minutes"] == pytest.approx(2.0, abs=0.1)
+        assert row["total_span_minutes"] == pytest.approx(510.0, abs=0.1)
+        assert row["total_present_minutes"] == pytest.approx(508.0, abs=0.1)
+        assert len(row["sessions"]) == 2
+        assert row["sessions"][0]["camera_name"] == "cp plus (office)"
+        assert row["sessions"][0]["in_at"] == t_in1.isoformat()
+        assert row["sessions"][0]["out_at"] == t_out1.isoformat()
+        assert row["sessions"][1]["in_at"] == t_in2.isoformat()
+        assert row["sessions"][1]["out_at"] is None
+        assert row["sessions"][1]["is_active"] is True

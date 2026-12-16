@@ -157,7 +157,7 @@ class VisionEngineService:
             enable_hires_call_fallback=bool(s.get("enable_hires_call_fallback", True)),
             attendance_enabled=bool(s.get("attendance_enabled", True)),
             face_match_threshold=float(s.get("face_match_threshold", 0.34)),
-            attendance_exit_grace_seconds=float(s.get("attendance_exit_grace_seconds", 600.0)),
+            attendance_exit_grace_seconds=float(s.get("attendance_exit_grace_seconds", 45.0)),
             attendance_recheck_seconds=float(s.get("attendance_recheck_seconds", 3.0)),
             face_roi_recheck_seconds=float(s.get("face_roi_recheck_seconds", 0.25)),
             face_min_pixel_size=float(s.get("face_min_pixel_size", 14.0)),

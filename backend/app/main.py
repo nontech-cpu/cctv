@@ -1041,7 +1041,8 @@ def list_attendance_logs(
     if employee_id is not None:
         query = query.filter(AttendanceLog.employee_id == employee_id)
     rows = query.order_by(AttendanceLog.first_seen_at.asc()).all()
-    return [attendance_to_out(log, emp) for log, emp in rows]
+    camera_names = {int(cid): str(cname) for cid, cname in db.query(Camera.id, Camera.name).all()}
+    return [attendance_to_out(log, emp, camera_names=camera_names) for log, emp in rows]
 
 
 @app.get("/api/attendance/export")

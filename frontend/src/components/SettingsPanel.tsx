@@ -419,8 +419,8 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                   {numField(
                     "Attendance Exit Grace (seconds)",
                     "attendance_exit_grace_seconds",
-                    "10",
-                    "Mark exit_at after employee leaves camera view for N sec (default 600s)"
+                    "5",
+                    "Mark OUT at last seen timestamp after employee leaves camera view for N sec (default 45s for 2-min phone break logging)"
                   )}
                   {numField(
                     "Face Re-Check Interval (seconds)",

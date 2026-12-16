@@ -396,7 +396,11 @@ def _parse_shift_hhmm(hhmm: str, ref_local: datetime, fallback_hour: int = 10) -
         return ref_local.replace(hour=fallback_hour, minute=0, second=0, microsecond=0)
 
 
-def attendance_to_out(log: AttendanceLog, emp: Employee) -> AttendanceLogOut:
+def attendance_to_out(
+    log: AttendanceLog,
+    emp: Employee,
+    camera_names: Optional[dict[int, str]] = None,
+) -> AttendanceLogOut:
     active_sec = (
         max(0.0, (log.last_seen_at - log.active_session_start).total_seconds())
         if log.is_currently_present
@@ -439,6 +443,7 @@ def attendance_to_out(log: AttendanceLog, emp: Employee) -> AttendanceLogOut:
                     out_at=sess.out_at,
                     duration_minutes=round(dur_sec / 60.0, 1),
                     camera_id=sess.camera_id,
+                    camera_name=(camera_names or {}).get(sess.camera_id, f"Camera #{sess.camera_id}"),
                     is_active=is_active,
                 )
             )
@@ -450,6 +455,7 @@ def attendance_to_out(log: AttendanceLog, emp: Employee) -> AttendanceLogOut:
                 out_at=None if log.is_currently_present else (log.exit_at or log.last_seen_at),
                 duration_minutes=total_mins,
                 camera_id=log.camera_id,
+                camera_name=(camera_names or {}).get(log.camera_id, f"Camera #{log.camera_id}"),
                 is_active=bool(log.is_currently_present),
             )
         )

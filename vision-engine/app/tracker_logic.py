@@ -76,7 +76,7 @@ class DynamicThresholds:
     enable_hires_call_fallback: bool = True
     attendance_enabled: bool = True
     face_match_threshold: float = 0.34
-    attendance_exit_grace_seconds: float = 600.0
+    attendance_exit_grace_seconds: float = 45.0
     attendance_recheck_seconds: float = 3.0
     face_roi_recheck_seconds: float = 0.25
     face_min_pixel_size: float = 14.0

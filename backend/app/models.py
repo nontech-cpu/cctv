@@ -49,7 +49,7 @@ class SystemSettings(Base):
     enable_hires_call_fallback: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     attendance_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     face_match_threshold: Mapped[float] = mapped_column(Float, default=0.34, nullable=False)
-    attendance_exit_grace_seconds: Mapped[float] = mapped_column(Float, default=600.0, nullable=False)
+    attendance_exit_grace_seconds: Mapped[float] = mapped_column(Float, default=45.0, nullable=False)
     attendance_recheck_seconds: Mapped[float] = mapped_column(Float, default=3.0, nullable=False)
     face_roi_recheck_seconds: Mapped[float] = mapped_column(Float, default=0.25, nullable=False)
     face_min_pixel_size: Mapped[float] = mapped_column(Float, default=14.0, nullable=False)

@@ -195,6 +195,7 @@ export interface AttendanceSession {
   out_at: string | null;
   duration_minutes: number;
   camera_id: number;
+  camera_name?: string;
   is_active: boolean;
 }
 
