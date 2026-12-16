@@ -1,0 +1,1242 @@
+"""FastAPI application entrypoint: REST API, State Machine, and WebSockets."""
+
+import asyncio
+import csv
+import importlib.util
+import io
+import json
+import os
+import sys
+import time
+from base64 import b64decode
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.auto_detect import (
+    cluster_furniture_to_zones,
+    detect_furniture_from_jpeg_bytes,
+    magic_snap_from_jpeg_bytes,
+    select_best_snap_candidate,
+)
+from app.config import get_settings
+from app.database import SessionLocal, get_db, init_db
+from app.middleware import LicenseCheckMiddleware, validate_license_key
+from app.models import AlertEvent, AttendanceLog, Camera, Employee, SystemSettings, Zone, utcnow
+from app.rule_engine import (
+    apply_zone_observation,
+    attendance_to_out,
+    compute_daily_kpis,
+    employee_to_out,
+    mark_zone_attended,
+    process_attendance_observations,
+    process_unassigned_call_alerts,
+    zone_to_out,
+)
+from app.schemas import (
+    AlertEventOut,
+    AlertFeedbackRequest,
+    AttendanceLogOut,
+    AttendRequest,
+    AutoDetectRequest,
+    AutoDetectResponse,
+    CameraCreate,
+    CameraOut,
+    CameraUpdate,
+    DailyReidUpdateBody,
+    EmployeeCreate,
+    EmployeeOut,
+    EmployeePhotoUploadOut,
+    EmployeeUpdate,
+    HardwareTelemetryPayload,
+    KPIStatsOut,
+    MagicSnapRequest,
+    MagicSnapResponse,
+    RetrainActionResponse,
+    SystemSettingsOut,
+    SystemSettingsUpdate,
+    VisionConfigOut,
+    VisionEmployeeOut,
+    VisionTelemetryBatch,
+    ZoneBatchCreate,
+    ZoneCreate,
+    ZoneOut,
+    ZoneUpdate,
+)
+from app.ws_manager import ws_manager
+
+
+def _get_or_create_settings(db: Session) -> SystemSettings:
+    row = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+    if not row:
+        row = SystemSettings(id=1)
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+    return row
+
+
+def _seed_initial_data() -> None:
+    """Seed default settings and initial camera from environment if DB is empty."""
+    cfg = get_settings()
+    db = SessionLocal()
+    try:
+        _get_or_create_settings(db)
+        if db.query(Camera).count() == 0:
+            cam = Camera(
+                name=cfg.default_camera_name,
+                source=cfg.default_camera_source,
+                location=cfg.default_camera_location,
+                enabled=True,
+            )
+            db.add(cam)
+            db.commit()
+    finally:
+        db.close()
+
+
+def _grab_fallback_snapshot_ram(source: str) -> Optional[bytes]:
+    """Grab a single frame strictly in RAM if vision-engine is not currently connected."""
+    cap_source: int | str = int(source) if source.isdigit() else source
+    cap = cv2.VideoCapture(cap_source)
+    if not cap.isOpened():
+        return None
+    try:
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            return None
+        ok_enc, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok_enc:
+            return None
+        return buf.tobytes()
+    finally:
+        cap.release()
+
+
+async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> None:
+    """Apply vision-engine zone observations and broadcast updates to dashboards."""
+    settings_row = _get_or_create_settings(db)
+    now = utcnow()
+    changed_zones: list[dict] = []
+    new_alerts: list[dict] = []
+
+    if batch.observations:
+        zone_ids = [o.zone_id for o in batch.observations]
+        zones_map = {
+            z.id: z for z in db.query(Zone).filter(Zone.id.in_(zone_ids)).all()
+        }
+        for obs in batch.observations:
+            zone = zones_map.get(obs.zone_id)
+            if not zone:
+                continue
+            changed, created = apply_zone_observation(db, zone, obs, settings_row, now=now)
+            if changed:
+                changed_zones.append(zone_to_out(zone).model_dump(mode="json"))
+            for alert in created:
+                new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))
+
+        db.commit()
+
+    attendance_changed, att_alerts = process_attendance_observations(
+        db=db,
+        camera_id=batch.camera_id,
+        observations=batch.attendance_observations,
+        settings=settings_row,
+        now=now,
+    )
+    for alert in att_alerts:
+        new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))
+
+    if batch.unassigned_calls:
+        cam = db.query(Camera).filter(Camera.id == batch.camera_id).first()
+        cam_name = cam.name if cam else f"Camera {batch.camera_id}"
+        for alert in process_unassigned_call_alerts(
+            db=db,
+            camera_id=batch.camera_id,
+            camera_name=cam_name,
+            calls=batch.unassigned_calls,
+            now=now,
+        ):
+            new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))
+
+    if batch.hardware is not None:
+        hw_dict = batch.hardware.model_dump(mode="json")
+        hw_dict["timestamp"] = now.isoformat()
+        ws_manager.update_hardware_telemetry(hw_dict)
+        await ws_manager.broadcast_dashboard({"type": "hardware_update", "hardware": hw_dict})
+
+    if changed_zones or new_alerts or attendance_changed:
+        kpis = compute_daily_kpis(db).model_dump(mode="json")
+        await ws_manager.broadcast_dashboard(
+            {
+                "type": "state_update",
+                "zones": changed_zones,
+                "new_alerts": new_alerts,
+                "kpis": kpis,
+                "attendance_updated": attendance_changed,
+            }
+        )
+        if changed_zones:
+            await ws_manager.broadcast_vision(
+                {
+                    "type": "zone_states",
+                    "states": {str(z["id"]): z["state"] for z in changed_zones},
+                }
+            )
+
+
+def _auto_upgrade_legacy_face_embeddings(db: Session) -> None:
+    """Re-embed stored 128-D SFace employee thumbnails to 512-D ArcFace ONNX automatically."""
+    try:
+        rows = db.query(Employee).all()
+        needs_upgrade = []
+        for emp in rows:
+            try:
+                embs = json.loads(emp.face_embeddings_json)
+                thumbs = json.loads(emp.photo_thumbnails_json)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not thumbs:
+                continue
+            if embs and all(isinstance(v, list) and len(v) == 512 for v in embs):
+                continue
+            if not embs or any(isinstance(v, list) and len(v) != 512 for v in embs):
+                needs_upgrade.append((emp, thumbs))
+        if not needs_upgrade:
+            return
+        fa_mod = _load_face_attendance()
+        models_dir = Path(__file__).resolve().parents[2] / "vision-engine" / "models"
+        target_dim = getattr(fa_mod, "EMBEDDING_DIM", 512)
+        if target_dim != 512:
+            return
+        updated_any = False
+        for emp, thumbs in needs_upgrade:
+            new_embs: list[list[float]] = []
+            for b64_thumb in thumbs[-6:]:
+                try:
+                    raw = b64decode(str(b64_thumb).split(",", 1)[-1].strip())
+                    arr = np.frombuffer(raw, dtype=np.uint8)
+                    img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if img_bgr is None:
+                        continue
+                    res = fa_mod.extract_face_embedding_from_image(img_bgr, models_dir, score_threshold=0.15, min_face_px=12)
+                    if len(res.get("embedding", [])) == 512:
+                        new_embs.append(res["embedding"])
+                except Exception:
+                    continue
+            if new_embs:
+                emp.face_embeddings_json = json.dumps(new_embs[-6:])
+                emp.daily_reid_date = None
+                emp.daily_reid_json = None
+                updated_any = True
+        if updated_any:
+            db.commit()
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    _seed_initial_data()
+    db_up = SessionLocal()
+    try:
+        _auto_upgrade_legacy_face_embeddings(db_up)
+    finally:
+        db_up.close()
+    yield
+
+
+app = FastAPI(
+    title="Dinestroom-Style CCTV AI Monitoring Backend",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+cfg = get_settings()
+origins = [o.strip() for o in cfg.cors_origins.split(",") if o.strip()] or ["*"]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.add_middleware(LicenseCheckMiddleware)
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok", "timestamp": utcnow().isoformat()}
+
+
+@app.get("/api/license/status")
+def license_status():
+    settings = get_settings()
+    valid, reason = validate_license_key(settings.license_key, settings.license_key)
+    return {
+        "enforcement": settings.license_enforcement,
+        "valid": valid,
+        "reason": reason,
+    }
+
+
+@app.get("/api/settings", response_model=SystemSettingsOut)
+def get_system_settings(db: Session = Depends(get_db)):
+    return _get_or_create_settings(db)
+
+
+@app.put("/api/settings", response_model=SystemSettingsOut)
+async def update_system_settings(payload: SystemSettingsUpdate, db: Session = Depends(get_db)):
+    row = _get_or_create_settings(db)
+    update_data = payload.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(row, field, value)
+    row.updated_at = utcnow()
+    db.commit()
+    db.refresh(row)
+    await ws_manager.notify_config_updated()
+    return row
+
+
+@app.get("/api/cameras", response_model=list[CameraOut])
+def list_cameras(db: Session = Depends(get_db)):
+    return db.query(Camera).order_by(Camera.id.asc()).all()
+
+
+@app.post("/api/cameras", response_model=CameraOut, status_code=201)
+async def create_camera(payload: CameraCreate, db: Session = Depends(get_db)):
+    cam = Camera(**payload.model_dump())
+    db.add(cam)
+    db.commit()
+    db.refresh(cam)
+    await ws_manager.notify_config_updated()
+    return cam
+
+
+@app.put("/api/cameras/{camera_id}", response_model=CameraOut)
+async def update_camera(camera_id: int, payload: CameraUpdate, db: Session = Depends(get_db)):
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(cam, field, value)
+    cam.updated_at = utcnow()
+    db.commit()
+    db.refresh(cam)
+    await ws_manager.notify_config_updated()
+    return cam
+
+
+@app.delete("/api/cameras/{camera_id}", status_code=204)
+async def delete_camera(camera_id: int, db: Session = Depends(get_db)):
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    db.delete(cam)
+    db.commit()
+    await ws_manager.notify_config_updated()
+    return Response(status_code=204)
+
+
+@app.get("/api/cameras/{camera_id}/snapshot")
+async def get_camera_snapshot(camera_id: int, db: Session = Depends(get_db)):
+    """Return a crisp live JPEG snapshot strictly from RAM (never written to disk)."""
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+
+    jpeg_bytes = await ws_manager.request_live_snapshot(camera_id, timeout=3.0)
+    if jpeg_bytes is None:
+        jpeg_bytes = await asyncio.to_thread(_grab_fallback_snapshot_ram, cam.source)
+    if jpeg_bytes is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to capture live snapshot from camera source. Verify camera is connected.",
+        )
+    return Response(
+        content=jpeg_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+
+
+@app.get("/api/cameras/live-status")
+def get_live_stream_status():
+    """Return active live viewer counts per camera_id."""
+    return {
+        "active_live_viewers": {
+            str(cid): cnt for cid, cnt in ws_manager.active_live_viewers.items() if cnt > 0
+        }
+    }
+
+
+def _open_fallback_capture(source: str) -> cv2.VideoCapture:
+    cap_source: int | str = int(source) if source.isdigit() else source
+    if isinstance(cap_source, str) and cap_source.lower().startswith("rtsp://"):
+        cap = cv2.VideoCapture(cap_source, cv2.CAP_FFMPEG)
+    else:
+        cap = cv2.VideoCapture(cap_source)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return cap
+
+
+def _read_fallback_jpeg(
+    cap: cv2.VideoCapture,
+    is_file: bool,
+    jpeg_quality: int = 88,
+) -> Optional[bytes]:
+    ok, frame = cap.read()
+    if (not ok or frame is None) and is_file:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        ok, frame = cap.read()
+    if not ok or frame is None:
+        return None
+    q = max(50, min(98, int(jpeg_quality)))
+    ok_enc, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+    return buf.tobytes() if ok_enc else None
+
+
+@app.get("/api/cameras/{camera_id}/live")
+async def stream_camera_live(
+    camera_id: int,
+    request: Request,
+    overlay: bool = Query(default=False),
+    db: Session = Depends(get_db),
+):
+    """On-demand RAM-only MJPEG live stream (zero idle overhead when no viewers connected)."""
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+
+    settings_row = _get_or_create_settings(db)
+    max_seconds = float(getattr(settings_row, "live_stream_max_seconds", 300.0) or 300.0)
+    jpeg_quality = int(getattr(settings_row, "live_stream_jpeg_quality", 88) or 88)
+    cam_source = cam.source
+    is_file = os.path.isfile(cam_source) and not cam_source.lower().startswith("rtsp://")
+
+    async def mjpeg_generator():
+        await ws_manager.register_live_viewer(camera_id, overlay=overlay)
+        started_at = time.monotonic()
+        last_ts = 0.0
+        fallback_cap: Optional[cv2.VideoCapture] = None
+
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                if (time.monotonic() - started_at) >= max_seconds:
+                    break
+
+                frame_bytes: Optional[bytes] = None
+                if ws_manager.vision_clients:
+                    if fallback_cap is not None:
+                        await asyncio.to_thread(fallback_cap.release)
+                        fallback_cap = None
+                    frame_bytes, last_ts = await ws_manager.get_next_live_frame(
+                        camera_id=camera_id,
+                        overlay=overlay,
+                        last_ts=last_ts,
+                        timeout=0.5,
+                    )
+                else:
+                    if fallback_cap is None:
+                        fallback_cap = await asyncio.to_thread(_open_fallback_capture, cam_source)
+                    if fallback_cap.isOpened():
+                        frame_bytes = await asyncio.to_thread(
+                            _read_fallback_jpeg, fallback_cap, is_file, jpeg_quality
+                        )
+                    await asyncio.sleep(0.125)  # Cap fallback stream to 8 FPS
+
+                if frame_bytes:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Content-Length: "
+                        + str(len(frame_bytes)).encode("ascii")
+                        + b"\r\n\r\n"
+                        + frame_bytes
+                        + b"\r\n"
+                    )
+        finally:
+            if fallback_cap is not None:
+                await asyncio.to_thread(fallback_cap.release)
+            await ws_manager.unregister_live_viewer(camera_id, overlay=overlay)
+
+    return StreamingResponse(
+        mjpeg_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/cameras/{camera_id}/auto-detect", response_model=AutoDetectResponse)
+async def auto_detect_camera_zones(
+    camera_id: int,
+    payload: AutoDetectRequest = AutoDetectRequest(),
+    db: Session = Depends(get_db),
+):
+    """Detect chairs (56) and dining tables (60) via yolo11n in RAM and cluster into draft zones."""
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+
+    settings_row = _get_or_create_settings(db)
+    padding_ratio = (
+        payload.zone_padding_ratio
+        if payload.zone_padding_ratio is not None
+        else settings_row.zone_padding_ratio
+    )
+    confidence = (
+        payload.confidence
+        if payload.confidence is not None
+        else settings_row.furniture_detect_confidence
+    )
+
+    raw_boxes = await ws_manager.request_furniture_boxes(
+        camera_id=camera_id, confidence=confidence, timeout=15.0
+    )
+
+    if raw_boxes is None:
+        jpeg_bytes = await ws_manager.request_live_snapshot(camera_id, timeout=3.0)
+        if jpeg_bytes is None:
+            jpeg_bytes = await asyncio.to_thread(_grab_fallback_snapshot_ram, cam.source)
+        if jpeg_bytes is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Unable to capture live frame from camera source for auto-detection.",
+            )
+        try:
+            raw_boxes = await asyncio.to_thread(
+                detect_furniture_from_jpeg_bytes, jpeg_bytes, confidence
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Auto-detection inference failed: {exc}",
+            ) from exc
+
+    zones, raw_tables, raw_chairs = cluster_furniture_to_zones(
+        raw_boxes=raw_boxes,
+        mode=payload.mode,
+        zone_padding_ratio=padding_ratio,
+        sitting_hip_knee_ratio=settings_row.sitting_hip_knee_ratio,
+    )
+    return AutoDetectResponse(
+        camera_id=camera_id,
+        mode=payload.mode,
+        zone_padding_ratio=padding_ratio,
+        confidence=confidence,
+        raw_tables_count=raw_tables,
+        raw_chairs_count=raw_chairs,
+        zones=zones,
+    )
+
+
+@app.post("/api/cameras/{camera_id}/magic-snap", response_model=MagicSnapResponse)
+async def magic_snap_camera_zone(
+    camera_id: int,
+    payload: MagicSnapRequest,
+    db: Session = Depends(get_db),
+):
+    """1-Click FastSAM + YOLOE segmentation snap around normalized click (x, y) in RAM."""
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+
+    candidates = await ws_manager.request_magic_snap(
+        camera_id=camera_id,
+        x=payload.x,
+        y=payload.y,
+        mode=payload.mode,
+        timeout=12.0,
+    )
+    if candidates is not None:
+        zone = select_best_snap_candidate(
+            candidates, payload.x, payload.y, mode=payload.mode
+        )
+        return MagicSnapResponse(camera_id=camera_id, mode=payload.mode, zone=zone)
+
+    jpeg_bytes = await ws_manager.request_live_snapshot(camera_id, timeout=3.0)
+    if jpeg_bytes is None:
+        jpeg_bytes = await asyncio.to_thread(_grab_fallback_snapshot_ram, cam.source)
+    if jpeg_bytes is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to capture live frame from camera source for Magic Snap.",
+        )
+
+    zone = await asyncio.to_thread(
+        magic_snap_from_jpeg_bytes, jpeg_bytes, payload.x, payload.y, payload.mode
+    )
+    return MagicSnapResponse(camera_id=camera_id, mode=payload.mode, zone=zone)
+
+
+@app.get("/api/zones", response_model=list[ZoneOut])
+def list_zones(camera_id: Optional[int] = Query(default=None), db: Session = Depends(get_db)):
+    query = db.query(Zone)
+    if camera_id is not None:
+        query = query.filter(Zone.camera_id == camera_id)
+    zones = query.order_by(Zone.id.asc()).all()
+    return [zone_to_out(z) for z in zones]
+
+
+@app.post("/api/zones", response_model=ZoneOut, status_code=201)
+async def create_zone(payload: ZoneCreate, db: Session = Depends(get_db)):
+    cam = db.query(Camera).filter(Camera.id == payload.camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Target camera not found")
+    zone = Zone(
+        camera_id=payload.camera_id,
+        name=payload.name,
+        zone_type=payload.zone_type,
+        points_json=json.dumps(payload.points),
+        state="EMPTY",
+    )
+    db.add(zone)
+    db.commit()
+    db.refresh(zone)
+    await ws_manager.notify_config_updated()
+    return zone_to_out(zone)
+
+
+@app.post("/api/zones/batch", response_model=list[ZoneOut], status_code=201)
+async def create_zones_batch(payload: ZoneBatchCreate, db: Session = Depends(get_db)):
+    """Save multiple reviewed/renamed zones atomically with a single config sync broadcast."""
+    cam_ids = {z.camera_id for z in payload.zones}
+    existing_cams = {
+        c.id for c in db.query(Camera.id).filter(Camera.id.in_(list(cam_ids))).all()
+    }
+    missing = cam_ids - existing_cams
+    if missing:
+        raise HTTPException(status_code=404, detail=f"Target camera(s) not found: {sorted(missing)}")
+
+    created_rows: list[Zone] = []
+    for item in payload.zones:
+        row = Zone(
+            camera_id=item.camera_id,
+            name=item.name,
+            zone_type=item.zone_type,
+            points_json=json.dumps(item.points),
+            state="EMPTY",
+        )
+        db.add(row)
+        created_rows.append(row)
+
+    db.commit()
+    for row in created_rows:
+        db.refresh(row)
+
+    await ws_manager.notify_config_updated()
+    return [zone_to_out(row) for row in created_rows]
+
+
+@app.put("/api/zones/{zone_id}", response_model=ZoneOut)
+async def update_zone(zone_id: int, payload: ZoneUpdate, db: Session = Depends(get_db)):
+    zone = db.query(Zone).filter(Zone.id == zone_id).first()
+    if not zone:
+        raise HTTPException(status_code=404, detail="Zone not found")
+    if payload.name is not None:
+        zone.name = payload.name
+    if payload.zone_type is not None:
+        zone.zone_type = payload.zone_type
+    if payload.points is not None:
+        zone.points_json = json.dumps(payload.points)
+    zone.updated_at = utcnow()
+    db.commit()
+    db.refresh(zone)
+    await ws_manager.notify_config_updated()
+    return zone_to_out(zone)
+
+
+@app.delete("/api/zones/{zone_id}", status_code=204)
+async def delete_zone(zone_id: int, db: Session = Depends(get_db)):
+    zone = db.query(Zone).filter(Zone.id == zone_id).first()
+    if not zone:
+        raise HTTPException(status_code=404, detail="Zone not found")
+    db.delete(zone)
+    db.commit()
+    await ws_manager.notify_config_updated()
+    return Response(status_code=204)
+
+
+@app.post("/api/zones/{zone_id}/attend", response_model=ZoneOut)
+async def attend_zone(zone_id: int, payload: AttendRequest, db: Session = Depends(get_db)):
+    zone = db.query(Zone).filter(Zone.id == zone_id).first()
+    if not zone:
+        raise HTTPException(status_code=404, detail="Zone not found")
+    updated_zone, resolved_alerts = mark_zone_attended(
+        db,
+        zone,
+        resolved_by=payload.resolved_by,
+        is_false_alarm=payload.is_false_alarm,
+    )
+    zone_out = zone_to_out(updated_zone)
+    kpis = compute_daily_kpis(db).model_dump(mode="json")
+    await ws_manager.broadcast_dashboard(
+        {
+            "type": "state_update",
+            "zones": [zone_out.model_dump(mode="json")],
+            "resolved_alerts": [
+                AlertEventOut.model_validate(a).model_dump(mode="json") for a in resolved_alerts
+            ],
+            "kpis": kpis,
+        }
+    )
+    await ws_manager.broadcast_vision(
+        {"type": "zone_states", "states": {str(zone_out.id): zone_out.state}}
+    )
+    await ws_manager.broadcast_vision(
+        {"type": "reset_zone_hold", "zone_id": zone_out.id, "cooldown_seconds": 5.0}
+    )
+    return zone_out
+
+
+@app.post("/api/alerts/{alert_id}/feedback", response_model=AlertEventOut)
+async def label_alert_feedback(
+    alert_id: int,
+    payload: AlertFeedbackRequest,
+    db: Session = Depends(get_db),
+):
+    """Label a CALLING_WAITER alert as false alarm (`grooming_or_phone`) or verified (`calling_waiter`)."""
+    alert = db.query(AlertEvent).filter(AlertEvent.id == alert_id).first()
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    alert.feedback_label = "grooming_or_phone" if payload.is_false_alarm else "calling_waiter"
+    if alert.status == "ACTIVE":
+        zone = db.query(Zone).filter(Zone.id == alert.zone_id).first()
+        if zone:
+            updated_zone, resolved_alerts = mark_zone_attended(
+                db,
+                zone,
+                resolved_by=payload.resolved_by,
+                is_false_alarm=payload.is_false_alarm,
+            )
+            zone_out = zone_to_out(updated_zone)
+            kpis = compute_daily_kpis(db).model_dump(mode="json")
+            await ws_manager.broadcast_dashboard(
+                {
+                    "type": "state_update",
+                    "zones": [zone_out.model_dump(mode="json")],
+                    "resolved_alerts": [
+                        AlertEventOut.model_validate(a).model_dump(mode="json")
+                        for a in resolved_alerts
+                    ],
+                    "kpis": kpis,
+                }
+            )
+            await ws_manager.broadcast_vision(
+                {"type": "zone_states", "states": {str(zone_out.id): zone_out.state}}
+            )
+            await ws_manager.broadcast_vision(
+                {"type": "reset_zone_hold", "zone_id": zone_out.id, "cooldown_seconds": 5.0}
+            )
+            db.refresh(alert)
+            return AlertEventOut.model_validate(alert)
+    db.commit()
+    db.refresh(alert)
+    return AlertEventOut.model_validate(alert)
+
+
+def _load_action_trainer():
+    repo_root = Path(__file__).resolve().parents[2]
+    trainer_path = repo_root / "vision-engine" / "app" / "train_action_model.py"
+    spec = importlib.util.spec_from_file_location("vision_train_action_model", str(trainer_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot locate action model trainer at {trainer_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@app.post("/api/model/retrain-action", response_model=RetrainActionResponse)
+async def retrain_action_model(db: Session = Depends(get_db)):
+    """
+    Fine-tune and re-export `models/action_classifier.onnx` using synthetic
+    priors + anonymized Waiter feedback sequences (`AlertEvent.pose_sequence_json`)
+    and trigger a live hot-reload in the Vision Engine.
+    """
+    labeled_rows = (
+        db.query(AlertEvent)
+        .filter(
+            AlertEvent.pose_sequence_json.isnot(None),
+            AlertEvent.feedback_label.isnot(None),
+        )
+        .all()
+    )
+    feedback_samples: list[tuple[list, str]] = []
+    for row in labeled_rows:
+        try:
+            seq = json.loads(row.pose_sequence_json)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if seq and row.feedback_label:
+            feedback_samples.append((seq, row.feedback_label))
+
+    trainer = _load_action_trainer()
+    metrics = await asyncio.to_thread(
+        trainer.train_and_export_action_model,
+        feedback_samples=feedback_samples,
+    )
+    vision_online = len(ws_manager.vision_clients) > 0
+    if vision_online:
+        await ws_manager.broadcast_vision({"type": "reload_action_model"})
+    return RetrainActionResponse(**metrics, vision_reloaded=vision_online)
+
+
+def _load_face_attendance():
+    repo_root = Path(__file__).resolve().parents[2]
+    fa_path = repo_root / "vision-engine" / "app" / "face_attendance.py"
+    spec = importlib.util.spec_from_file_location("vision_face_attendance", str(fa_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot locate face_attendance module at {fa_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class EmployeePhotoUploadBody(BaseModel):
+    images_b64: list[str] = Field(..., min_length=1, max_length=8)
+
+
+@app.get("/api/employees", response_model=list[EmployeeOut])
+def list_employees(db: Session = Depends(get_db)):
+    rows = db.query(Employee).order_by(Employee.id.asc()).all()
+    return [employee_to_out(e) for e in rows]
+
+
+@app.post("/api/employees", response_model=EmployeeOut, status_code=201)
+async def create_employee(payload: EmployeeCreate, db: Session = Depends(get_db)):
+    emp = Employee(
+        name=payload.name.strip(),
+        role=payload.role,
+        department=payload.department.strip(),
+        shift_start_time=payload.shift_start_time,
+        shift_end_time=payload.shift_end_time,
+        grace_minutes=payload.grace_minutes,
+        notify_owner_on_arrival=payload.notify_owner_on_arrival,
+        active=payload.active,
+    )
+    db.add(emp)
+    db.commit()
+    db.refresh(emp)
+    await ws_manager.broadcast_vision({"type": "reload_employees"})
+    return employee_to_out(emp)
+
+
+@app.put("/api/employees/{employee_id}", response_model=EmployeeOut)
+async def update_employee(
+    employee_id: int, payload: EmployeeUpdate, db: Session = Depends(get_db)
+):
+    emp = db.query(Employee).filter(Employee.id == employee_id).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    for field_name, value in payload.model_dump(exclude_unset=True).items():
+        if isinstance(value, str):
+            value = value.strip()
+        setattr(emp, field_name, value)
+    db.commit()
+    db.refresh(emp)
+    await ws_manager.broadcast_vision({"type": "reload_employees"})
+    return employee_to_out(emp)
+
+
+@app.delete("/api/employees/{employee_id}", status_code=204)
+async def delete_employee(employee_id: int, db: Session = Depends(get_db)):
+    emp = db.query(Employee).filter(Employee.id == employee_id).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    db.delete(emp)
+    db.commit()
+    await ws_manager.broadcast_vision({"type": "reload_employees"})
+    return Response(status_code=204)
+
+
+@app.post("/api/employees/{employee_id}/photos", response_model=EmployeePhotoUploadOut)
+async def upload_employee_photos(
+    employee_id: int, payload: EmployeePhotoUploadBody, db: Session = Depends(get_db)
+):
+    """Extract 512-D ArcFace embeddings from 1-6 uploaded reference photos and sync Vision Engine."""
+    emp = db.query(Employee).filter(Employee.id == employee_id).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+
+    fa_mod = _load_face_attendance()
+    models_dir = Path(__file__).resolve().parents[2] / "vision-engine" / "models"
+
+    try:
+        existing_embs: list[list[float]] = json.loads(emp.face_embeddings_json)
+    except (TypeError, json.JSONDecodeError):
+        existing_embs = []
+    try:
+        existing_thumbs: list[str] = json.loads(emp.photo_thumbnails_json)
+    except (TypeError, json.JSONDecodeError):
+        existing_thumbs = []
+
+    expected_dim = getattr(fa_mod, "EMBEDDING_DIM", 512)
+    existing_embs = [e for e in existing_embs if isinstance(e, list) and len(e) == expected_dim]
+
+    added_scores: list[float] = []
+    for raw_b64 in payload.images_b64:
+        b64_part = raw_b64.split(",", 1)[-1].strip()
+        try:
+            raw_bytes = b64decode(b64_part)
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid image encoding: {exc}") from exc
+
+        try:
+            res = await asyncio.to_thread(
+                fa_mod.extract_face_embedding_from_image, img_bgr, models_dir
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        new_vec = np.asarray(res["embedding"], dtype=np.float32)
+        new_norm = float(np.linalg.norm(new_vec))
+        if new_norm > 1e-6:
+            new_vec = new_vec / new_norm
+        if len(existing_embs) >= 2:
+            prev_mat = np.asarray(existing_embs, dtype=np.float32)
+            prev_norms = np.linalg.norm(prev_mat, axis=1, keepdims=True)
+            prev_mat = prev_mat / np.maximum(prev_norms, 1e-6)
+            best_peer_sim = float(np.max(prev_mat @ new_vec))
+            if best_peer_sim < 0.22:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Face photo looks like an extreme downward angle or different person "
+                        f"(match {best_peer_sim:.2f} < 0.22 vs existing photos). Please upload a clearer front/45-degree angle."
+                    ),
+                )
+
+        existing_embs.append(res["embedding"])
+        if res.get("thumbnail_b64"):
+            existing_thumbs.append(res["thumbnail_b64"])
+        added_scores.append(float(res["face_score"]))
+
+    # Cap at most recent 6 photos per employee for fast matching
+    emp.face_embeddings_json = json.dumps(existing_embs[-6:])
+    emp.photo_thumbnails_json = json.dumps(existing_thumbs[-6:])
+    emp.daily_reid_date = None
+    emp.daily_reid_json = None
+    db.commit()
+    db.refresh(emp)
+    await ws_manager.broadcast_vision({"type": "reload_employees"})
+    return EmployeePhotoUploadOut(
+        employee=employee_to_out(emp),
+        added_count=len(added_scores),
+        scores=added_scores,
+    )
+
+
+@app.delete("/api/employees/{employee_id}/photos", response_model=EmployeeOut)
+async def clear_employee_photos(employee_id: int, db: Session = Depends(get_db)):
+    emp = db.query(Employee).filter(Employee.id == employee_id).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    emp.face_embeddings_json = "[]"
+    emp.photo_thumbnails_json = "[]"
+    emp.daily_reid_date = None
+    emp.daily_reid_json = None
+    db.commit()
+    db.refresh(emp)
+    await ws_manager.broadcast_vision({"type": "reload_employees"})
+    return employee_to_out(emp)
+
+
+@app.get("/api/vision/employees", response_model=list[VisionEmployeeOut])
+def get_vision_employees(date_str: Optional[str] = Query(default=None), db: Session = Depends(get_db)):
+    _auto_upgrade_legacy_face_embeddings(db)
+    today_str = date_str or datetime.now().strftime("%Y-%m-%d")
+    rows = db.query(Employee).filter(Employee.active.is_(True)).order_by(Employee.id.asc()).all()
+    out: list[VisionEmployeeOut] = []
+    for emp in rows:
+        try:
+            embs = json.loads(emp.face_embeddings_json)
+        except (TypeError, json.JSONDecodeError):
+            embs = []
+        if not embs:
+            continue
+        daily_faces: list[list[float]] = []
+        daily_torsos: list[list[float]] = []
+        if emp.daily_reid_date == today_str and emp.daily_reid_json:
+            try:
+                cached = json.loads(emp.daily_reid_json)
+                if isinstance(cached, dict):
+                    daily_faces = list(cached.get("daily_face_embeddings") or [])[:4]
+                    daily_torsos = list(cached.get("daily_torso_signatures") or [])[:4]
+            except (TypeError, json.JSONDecodeError):
+                pass
+        out.append(
+            VisionEmployeeOut(
+                id=emp.id,
+                name=emp.name,
+                role=emp.role,
+                active=emp.active,
+                face_embeddings=embs,
+                daily_face_embeddings=daily_faces,
+                daily_torso_signatures=daily_torsos,
+            )
+        )
+    return out
+
+
+@app.post("/api/vision/employees/{employee_id}/daily-cache", status_code=200)
+def save_vision_employee_daily_cache(
+    employee_id: int,
+    payload: DailyReidUpdateBody,
+    db: Session = Depends(get_db),
+):
+    """Persist today-only learned CCTV face angles & torso signatures across Vision Engine restarts."""
+    emp = db.query(Employee).filter(Employee.id == employee_id, Employee.active.is_(True)).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    cache_obj = {
+        "daily_face_embeddings": payload.daily_face_embeddings[-4:],
+        "daily_torso_signatures": payload.daily_torso_signatures[-4:],
+    }
+    emp.daily_reid_date = payload.date_str.strip()
+    emp.daily_reid_json = json.dumps(cache_obj)
+    db.commit()
+    return {"status": "saved", "employee_id": emp.id, "date_str": emp.daily_reid_date}
+
+
+@app.get("/api/attendance", response_model=list[AttendanceLogOut])
+def list_attendance_logs(
+    date_str: Optional[str] = Query(default=None),
+    role: Optional[str] = Query(default=None),
+    employee_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    target_date = date_str or datetime.now().strftime("%Y-%m-%d")
+    query = (
+        db.query(AttendanceLog, Employee)
+        .join(Employee, AttendanceLog.employee_id == Employee.id)
+        .filter(AttendanceLog.date_str == target_date)
+    )
+    if role and role != "all":
+        query = query.filter(Employee.role == role)
+    if employee_id is not None:
+        query = query.filter(AttendanceLog.employee_id == employee_id)
+    rows = query.order_by(AttendanceLog.first_seen_at.asc()).all()
+    return [attendance_to_out(log, emp) for log, emp in rows]
+
+
+@app.get("/api/attendance/export")
+def export_attendance_csv(
+    date_str: Optional[str] = Query(default=None),
+    role: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    logs = list_attendance_logs(date_str=date_str, role=role, employee_id=None, db=db)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "Date",
+            "Employee Name",
+            "Role",
+            "Department",
+            "Shift Start",
+            "Entry Time (UTC)",
+            "Last Seen (UTC)",
+            "Exit Time (UTC)",
+            "Status",
+            "Late Minutes",
+            "Present Minutes",
+            "Currently Inside",
+            "Visits",
+            "Match Confidence",
+        ]
+    )
+    for row in logs:
+        writer.writerow(
+            [
+                row.date_str,
+                row.employee_name,
+                row.employee_role,
+                row.department,
+                row.shift_start_time,
+                row.first_seen_at.isoformat(),
+                row.last_seen_at.isoformat(),
+                row.exit_at.isoformat() if row.exit_at else "",
+                row.status,
+                row.late_minutes,
+                row.total_present_minutes,
+                "YES" if row.is_currently_present else "NO",
+                row.visit_count,
+                row.match_confidence,
+            ]
+        )
+    target_date = date_str or datetime.now().strftime("%Y-%m-%d")
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="attendance_{target_date}.csv"'},
+    )
+
+
+@app.post("/api/alerts/{alert_id}/resolve", response_model=AlertEventOut)
+async def resolve_alert_by_id(alert_id: int, db: Session = Depends(get_db)):
+    """Resolve/acknowledge an alert directly (used for Owner arrival alerts without zones)."""
+    alert = db.query(AlertEvent).filter(AlertEvent.id == alert_id).first()
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    now = utcnow()
+    if alert.status != "RESOLVED":
+        alert.status = "RESOLVED"
+        alert.resolved_at = now
+        alert.resolved_by = "Owner"
+        alert.response_time_seconds = round(max(0.0, (now - alert.created_at).total_seconds()), 2)
+        db.commit()
+        db.refresh(alert)
+        await ws_manager.broadcast_dashboard(
+            {
+                "type": "state_update",
+                "zones": [],
+                "new_alerts": [],
+                "resolved_alerts": [AlertEventOut.model_validate(alert).model_dump(mode="json")],
+                "kpis": compute_daily_kpis(db).model_dump(mode="json"),
+            }
+        )
+    return AlertEventOut.model_validate(alert)
+
+
+@app.get("/api/alerts", response_model=list[AlertEventOut])
+def list_alerts(
+    status: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    query = db.query(AlertEvent)
+    if status:
+        query = query.filter(AlertEvent.status == status.upper())
+    return query.order_by(AlertEvent.created_at.desc()).limit(limit).all()
+
+
+@app.get("/api/metrics/kpis", response_model=KPIStatsOut)
+def get_kpis(db: Session = Depends(get_db)):
+    return compute_daily_kpis(db)
+
+
+@app.get("/api/hardware", response_model=HardwareTelemetryPayload)
+def get_hardware_status():
+    return HardwareTelemetryPayload(**ws_manager.latest_hardware)
+
+
+@app.get("/api/vision/config", response_model=VisionConfigOut)
+def get_vision_config(db: Session = Depends(get_db)):
+    settings_row = _get_or_create_settings(db)
+    cameras = db.query(Camera).order_by(Camera.id.asc()).all()
+    zones = [zone_to_out(z) for z in db.query(Zone).order_by(Zone.id.asc()).all()]
+    return VisionConfigOut(
+        settings=SystemSettingsOut.model_validate(settings_row),
+        cameras=[CameraOut.model_validate(c) for c in cameras],
+        zones=zones,
+    )
+
+
+@app.post("/api/vision/telemetry", status_code=202)
+async def ingest_vision_telemetry(batch: VisionTelemetryBatch, db: Session = Depends(get_db)):
+    await _process_telemetry_batch(db, batch)
+    return {"status": "accepted"}
+
+
+@app.websocket("/ws/dashboard")
+async def dashboard_websocket(websocket: WebSocket):
+    await ws_manager.connect_dashboard(websocket)
+    try:
+        # Send immediate initial state snapshot upon connection
+        db = SessionLocal()
+        try:
+            zones = [zone_to_out(z).model_dump(mode="json") for z in db.query(Zone).all()]
+            alerts = [
+                AlertEventOut.model_validate(a).model_dump(mode="json")
+                for a in db.query(AlertEvent)
+                .order_by(AlertEvent.created_at.desc())
+                .limit(50)
+                .all()
+            ]
+            kpis = compute_daily_kpis(db).model_dump(mode="json")
+        finally:
+            db.close()
+
+        await websocket.send_text(
+            json.dumps(
+                {
+                    "type": "initial_state",
+                    "zones": zones,
+                    "alerts": alerts,
+                    "kpis": kpis,
+                    "hardware": ws_manager.latest_hardware,
+                },
+                default=str,
+            )
+        )
+
+        while True:
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_text(json.dumps({"type": "pong"}))
+    except WebSocketDisconnect:
+        await ws_manager.disconnect_dashboard(websocket)
+    except Exception:
+        await ws_manager.disconnect_dashboard(websocket)
+
+
+@app.websocket("/ws/vision")
+async def vision_websocket(websocket: WebSocket):
+    await ws_manager.connect_vision(websocket)
+    try:
+        while True:
+            raw_msg = await websocket.receive_text()
+            data = json.loads(raw_msg)
+            msg_type = data.get("type")
+
+            if msg_type == "telemetry":
+                batch = VisionTelemetryBatch.model_validate(data["payload"])
+                db = SessionLocal()
+                try:
+                    await _process_telemetry_batch(db, batch)
+                finally:
+                    db.close()
+            elif msg_type == "snapshot_response":
+                camera_id = int(data["camera_id"])
+                jpeg_b64 = data["jpeg_b64"]
+                ws_manager.handle_vision_snapshot_message(camera_id, jpeg_b64)
+            elif msg_type == "auto_detect_response":
+                request_id = str(data["request_id"])
+                boxes = list(data.get("boxes", []))
+                ws_manager.handle_vision_furniture_message(request_id, boxes)
+            elif msg_type == "magic_snap_response":
+                request_id = str(data["request_id"])
+                candidates = list(data.get("candidates", []))
+                ws_manager.handle_vision_magic_snap_message(request_id, candidates)
+            elif msg_type == "live_frame":
+                camera_id = int(data["camera_id"])
+                jpeg_b64 = data["jpeg_b64"]
+                is_overlay = bool(data.get("overlay", False))
+                ws_manager.handle_live_frame_message(camera_id, jpeg_b64, overlay=is_overlay)
+            elif msg_type == "ping":
+                await websocket.send_text(json.dumps({"type": "pong"}))
+    except WebSocketDisconnect:
+        await ws_manager.disconnect_vision(websocket)
+    except Exception:
+        await ws_manager.disconnect_vision(websocket)

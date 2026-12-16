@@ -1,0 +1,344 @@
+"""Comprehensive edge-case tests for Office Face Attendance, Shift Rules, Owner Alerts, Exit Tracking & CSV Export."""
+
+import base64
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = BACKEND_DIR.parent
+sys.path.insert(0, str(BACKEND_DIR))
+os.environ["DATABASE_URL"] = "sqlite:///./test_cctv_attendance.db"
+
+from app.database import Base, SessionLocal, engine, init_db  # noqa: E402
+from app.main import app  # noqa: E402
+from app.models import AlertEvent, AttendanceLog, Camera, Employee, SystemSettings  # noqa: E402
+from app.rule_engine import process_attendance_observations  # noqa: E402
+from app.schemas import AttendanceObservation  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def reset_db():
+    Base.metadata.drop_all(bind=engine)
+    init_db()
+    yield
+    Base.metadata.drop_all(bind=engine)
+
+
+def _synthetic_blank_b64() -> str:
+    img = np.full((180, 240, 3), 65, dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", img)
+    assert ok
+    return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def test_employee_crud_and_blank_photo_rejected():
+    with TestClient(app) as client:
+        # 1. Create Office employee (10:00 shift) and Cleaning staff (08:00 shift)
+        r1 = client.post(
+            "/api/employees",
+            json={
+                "name": "Rahul Sharma",
+                "role": "employee",
+                "department": "Engineering",
+                "shift_start_time": "10:00",
+                "shift_end_time": "19:00",
+                "grace_minutes": 15,
+                "notify_owner_on_arrival": True,
+                "active": True,
+            },
+        )
+        assert r1.status_code == 201
+        emp1 = r1.json()
+        assert emp1["shift_start_time"] == "10:00"
+        assert emp1["enrolled_photo_count"] == 0
+
+        r2 = client.post(
+            "/api/employees",
+            json={
+                "name": "Ramesh Kumar",
+                "role": "cleaning",
+                "department": "Housekeeping",
+                "shift_start_time": "08:00",
+                "shift_end_time": "10:00",
+                "grace_minutes": 15,
+                "notify_owner_on_arrival": False,
+                "active": True,
+            },
+        )
+        assert r2.status_code == 201
+        assert r2.json()["role"] == "cleaning"
+
+        # 2. Blank / no-face upload must fail cleanly with HTTP 400
+        bad_photo = client.post(
+            f"/api/employees/{emp1['id']}/photos",
+            json={"images_b64": [_synthetic_blank_b64()]},
+        )
+        assert bad_photo.status_code == 400
+        assert "no face" in bad_photo.json()["detail"].lower()
+
+
+def test_shift_punctuality_owner_alerts_exit_reentry_and_csv():
+    db = SessionLocal()
+    try:
+        cam = db.query(Camera).first()
+        if not cam:
+            cam = Camera(name="Office Cam", source="0", location="Main", enabled=True)
+            db.add(cam)
+            db.commit()
+            db.refresh(cam)
+
+        settings = db.query(SystemSettings).first()
+        if not settings:
+            settings = SystemSettings(id=1, attendance_exit_grace_seconds=60.0)
+            db.add(settings)
+            db.commit()
+            db.refresh(settings)
+        else:
+            settings.attendance_exit_grace_seconds = 60.0
+            db.commit()
+
+        emp_office_ontime = Employee(
+            name="Rahul Sharma",
+            role="employee",
+            department="Engineering",
+            shift_start_time="10:00",
+            shift_end_time="19:00",
+            grace_minutes=15,
+            notify_owner_on_arrival=True,
+            active=True,
+        )
+        emp_office_late = Employee(
+            name="Neha Verma",
+            role="employee",
+            department="Design",
+            shift_start_time="10:00",
+            shift_end_time="19:00",
+            grace_minutes=15,
+            notify_owner_on_arrival=True,
+            active=True,
+        )
+        emp_cleaning = Employee(
+            name="Ramesh Cleaning",
+            role="cleaning",
+            department="Housekeeping",
+            shift_start_time="08:00",
+            shift_end_time="10:00",
+            grace_minutes=15,
+            notify_owner_on_arrival=False,
+            active=True,
+        )
+        db.add_all([emp_office_ontime, emp_office_late, emp_cleaning])
+        db.commit()
+        for e in (emp_office_ontime, emp_office_late, emp_cleaning):
+            db.refresh(e)
+
+        # 1. Cleaning arrives at 08:04 AM -> ON_TIME, silent DB record (0 owner alert because notify_owner=False)
+        t_clean = datetime(2026, 12, 15, 2, 34, 0)  # naive UTC
+        local_clean = datetime(2026, 12, 15, 8, 4, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        changed, alerts = process_attendance_observations(
+            db,
+            cam.id,
+            [AttendanceObservation(employee_id=emp_cleaning.id, track_id=1, confidence=0.68)],
+            settings,
+            now=t_clean,
+            local_now_override=local_clean,
+        )
+        assert changed is True
+        assert len(alerts) == 0
+
+        # 2. Rahul reaches office at 09:58 AM -> ON_TIME + Owner Alert!
+        t_rahul = datetime(2026, 12, 15, 4, 28, 0)
+        local_rahul = datetime(2026, 12, 15, 9, 58, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        changed, alerts = process_attendance_observations(
+            db,
+            cam.id,
+            [AttendanceObservation(employee_id=emp_office_ontime.id, track_id=2, confidence=0.74)],
+            settings,
+            now=t_rahul,
+            local_now_override=local_rahul,
+        )
+        assert changed is True
+        assert len(alerts) == 1
+        assert alerts[0].event_type == "EMPLOYEE_ARRIVED"
+        assert alerts[0].zone_id is None
+        assert "Rahul Sharma has reached office" in alerts[0].message
+
+        # 3. Repeated frames 10s later must NOT duplicate owner arrival alert, while Ramesh leaves (>60s absent)
+        t_rahul_2 = t_clean + timedelta(minutes=30)
+        local_rahul_2 = local_clean + timedelta(minutes=30)
+        changed2, alerts2 = process_attendance_observations(
+            db,
+            cam.id,
+            [AttendanceObservation(employee_id=emp_office_ontime.id, track_id=2, confidence=0.76)],
+            settings,
+            now=t_rahul_2,
+            local_now_override=local_rahul_2,
+        )
+        assert len(alerts2) == 0
+
+        # Check Cleaning staff exit_at was automatically recorded!
+        clean_log = (
+            db.query(AttendanceLog)
+            .filter(AttendanceLog.employee_id == emp_cleaning.id, AttendanceLog.date_str == "2026-12-15")
+            .first()
+        )
+        assert clean_log is not None
+        assert clean_log.is_currently_present is False
+        assert clean_log.exit_at == t_clean
+        assert clean_log.status == "ON_TIME"
+
+        # 4. Neha reaches at 10:25 AM (>15m grace past 10:00) -> LATE (+25m) + warning alert
+        t_neha = datetime(2026, 12, 15, 4, 55, 0)
+        local_neha = datetime(2026, 12, 15, 10, 25, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        changed3, alerts3 = process_attendance_observations(
+            db,
+            cam.id,
+            [
+                AttendanceObservation(employee_id=emp_office_ontime.id, track_id=2, confidence=0.74),
+                AttendanceObservation(employee_id=emp_office_late.id, track_id=3, confidence=0.61),
+            ],
+            settings,
+            now=t_neha,
+            local_now_override=local_neha,
+        )
+        assert len(alerts3) == 1
+        assert alerts3[0].severity == "warning"
+        assert "LATE" in alerts3[0].message
+        neha_log = (
+            db.query(AttendanceLog).filter(AttendanceLog.employee_id == emp_office_late.id).first()
+        )
+        assert neha_log.status == "LATE"
+        assert neha_log.late_minutes == 25
+
+        # 5. Rahul steps out past exit_grace -> exit_at set; returns later -> exit_at clears, visit_count=2, 0 dup alerts
+        t_away = t_neha + timedelta(seconds=150)
+        local_away = local_neha + timedelta(seconds=150)
+        process_attendance_observations(
+            db,
+            cam.id,
+            [AttendanceObservation(employee_id=emp_office_late.id, track_id=3, confidence=0.61)],
+            settings,
+            now=t_away,
+            local_now_override=local_away,
+        )
+        rahul_log = (
+            db.query(AttendanceLog).filter(AttendanceLog.employee_id == emp_office_ontime.id).first()
+        )
+        assert rahul_log.is_currently_present is False
+        assert rahul_log.exit_at is not None
+
+        t_back = t_away + timedelta(minutes=10)
+        local_back = local_away + timedelta(minutes=10)
+        _, dup_alerts = process_attendance_observations(
+            db,
+            cam.id,
+            [AttendanceObservation(employee_id=emp_office_ontime.id, track_id=14, confidence=0.75)],
+            settings,
+            now=t_back,
+            local_now_override=local_back,
+        )
+        assert len(dup_alerts) == 0
+        db.refresh(rahul_log)
+        assert rahul_log.is_currently_present is True
+        assert rahul_log.exit_at is None
+        assert rahul_log.visit_count == 2
+        rahul_alert_id = alerts[0].id
+    finally:
+        db.close()
+
+    # 6. Verify REST endpoints: list attendance, filter by role=cleaning, CSV export, and resolve owner alert
+    with TestClient(app) as client:
+        all_rows = client.get("/api/attendance?date_str=2026-12-15").json()
+        assert len(all_rows) == 3
+
+        clean_rows = client.get("/api/attendance?date_str=2026-12-15&role=cleaning").json()
+        assert len(clean_rows) == 1
+        assert clean_rows[0]["employee_name"] == "Ramesh Cleaning"
+
+        csv_resp = client.get("/api/attendance/export?date_str=2026-12-15")
+        assert csv_resp.status_code == 200
+        assert "Rahul Sharma" in csv_resp.text
+        assert "Ramesh Cleaning" in csv_resp.text
+
+        res_resp = client.post(f"/api/alerts/{rahul_alert_id}/resolve")
+        assert res_resp.status_code == 200
+        assert res_resp.json()["status"] == "RESOLVED"
+
+
+def test_real_cctv_photo_enrollment_and_vision_sync():
+    # If real workspace CCTV scratch frame exists, verify end-to-end HTTP photo upload -> /api/vision/employees
+    models_dir = REPO_ROOT / "vision-engine" / "models"
+    if not (models_dir / "insightface" / "w600k_r50.onnx").exists():
+        pytest.skip("InsightFace ArcFace ONNX model not downloaded")
+
+    # Draw a crisp synthetic frontal face? YuNet won't fire on stick figures; test using real extracted frame if present
+    cal_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\cal_rec_0_crop.jpg")
+    if not cal_path.exists():
+        pytest.skip("Sample CCTV frame unavailable")
+
+    img = cv2.imread(str(cal_path))
+    # Crop around left man's face (around 789,313 size ~63x86 -> padded ROI [240:460, 720:910])
+    man_roi = img[240:460, 720:910]
+    ok, buf = cv2.imencode(".jpg", man_roi)
+    assert ok
+    man_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+
+    with TestClient(app) as client:
+        emp = client.post(
+            "/api/employees",
+            json={"name": "Aman", "role": "employee", "shift_start_time": "10:00"},
+        ).json()
+        up = client.post(f"/api/employees/{emp['id']}/photos", json={"images_b64": [man_b64]})
+        assert up.status_code == 200
+        up_data = up.json()
+        assert up_data["added_count"] == 1
+        assert up_data["scores"][0] >= 0.30
+        assert len(up_data["employee"]["photo_thumbnails"]) == 1
+
+        vis = client.get("/api/vision/employees").json()
+        assert len(vis) == 1
+        assert vis[0]["name"] == "Aman"
+        assert len(vis[0]["face_embeddings"]) == 1
+        assert len(vis[0]["face_embeddings"][0]) == 512
+
+        # Verify legacy 128-D SFace rows with thumbnails auto-upgrade cleanly to 512-D ArcFace on /api/vision/employees
+        db_up = SessionLocal()
+        try:
+            aman_row = db_up.query(Employee).filter(Employee.id == emp["id"]).first()
+            aman_row.face_embeddings_json = __import__("json").dumps([[0.1] * 128])
+            db_up.commit()
+        finally:
+            db_up.close()
+        vis_upgraded = client.get("/api/vision/employees").json()
+        assert len(vis_upgraded[0]["face_embeddings"]) == 1
+        assert len(vis_upgraded[0]["face_embeddings"][0]) == 512
+
+        # Verify daily Re-ID cache persistence, date-scoped expiry, and clear-on-photo-change
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        dc_resp = client.post(
+            f"/api/vision/employees/{emp['id']}/daily-cache",
+            json={
+                "date_str": today_str,
+                "daily_face_embeddings": [[0.1] * 128],
+                "daily_torso_signatures": [[0.2] * 576],
+            },
+        )
+        assert dc_resp.status_code == 200
+        vis_today = client.get(f"/api/vision/employees?date_str={today_str}").json()
+        assert len(vis_today[0]["daily_face_embeddings"]) == 1
+        assert len(vis_today[0]["daily_torso_signatures"]) == 1
+
+        vis_next_day = client.get("/api/vision/employees?date_str=2099-01-01").json()
+        assert vis_next_day[0]["daily_face_embeddings"] == []
+        assert vis_next_day[0]["daily_torso_signatures"] == []
+
+        # Re-uploading or clearing photos resets same-day Re-ID cache cleanly
+        clr = client.delete(f"/api/employees/{emp['id']}/photos")
+        assert clr.status_code == 200

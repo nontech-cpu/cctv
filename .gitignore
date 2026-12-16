@@ -1,0 +1,49 @@
+# Environment secrets (keep .env.example committed)
+.env
+.env.local
+
+# Live & test SQLite databases (preserve Office PC DB, camera & face profiles!)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Python & Node environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Large AI weights & OpenVINO caches (downloaded/synced locally)
+models/
+vision-engine/models/
+*.pt
+*.onnx
+mobileclip_blt.ts
+ov_320/
+ov_480/
+ov_640/
+ov_1280/
+
+# Recordings & Logs
+logs/
+*.log
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+*.tmp

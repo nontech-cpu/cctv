@@ -1,0 +1,435 @@
+"""Pydantic v2 request and response schemas."""
+
+from datetime import datetime
+from typing import Literal, Optional
+from pydantic import BaseModel, Field, field_validator
+
+
+ZoneState = Literal[
+    "EMPTY",
+    "OCCUPIED",
+    "CALLING_WAITER",
+    "UNATTENDED_ALERT",
+    "NEEDS_CLEANING",
+]
+
+
+class SystemSettingsBase(BaseModel):
+    target_fps: float = Field(default=4.0, ge=0.5, le=30.0)
+    inference_imgsz: int = Field(default=480, ge=320, le=1280)
+    occupancy_dwell_seconds: float = Field(default=5.0, ge=0.5, le=120.0)
+    hand_raise_hold_seconds: float = Field(default=1.8, ge=0.2, le=15.0)
+    unattended_alert_seconds: float = Field(default=120.0, ge=5.0, le=3600.0)
+    dirty_table_alert_seconds: float = Field(default=180.0, ge=0.0, le=3600.0)
+    staff_zone_visit_threshold: int = Field(default=3, ge=2, le=20)
+    staff_window_seconds: float = Field(default=600.0, ge=30.0, le=7200.0)
+    sitting_hip_knee_ratio: float = Field(default=0.55, ge=0.1, le=1.5)
+    pose_confidence: float = Field(default=0.25, ge=0.1, le=0.95)
+    object_confidence: float = Field(default=0.35, ge=0.1, le=0.95)
+    staff_proximity_radius: float = Field(default=0.15, ge=0.02, le=0.6)
+    zone_padding_ratio: float = Field(default=0.10, ge=0.0, le=0.6)
+    furniture_detect_confidence: float = Field(default=0.20, ge=0.05, le=0.9)
+    live_stream_max_seconds: float = Field(default=300.0, ge=10.0, le=3600.0)
+    hand_raise_head_clearance_ratio: float = Field(default=0.28, ge=0.05, le=2.0)
+    action_confidence_threshold: float = Field(default=0.62, ge=0.3, le=0.99)
+    max_wrist_jitter: float = Field(default=0.035, ge=0.005, le=0.3)
+    sequence_window_frames: int = Field(default=10, ge=4, le=30)
+    vacate_grace_seconds: float = Field(default=12.0, ge=0.0, le=120.0)
+    dishware_interval_seconds: float = Field(default=4.0, ge=0.5, le=30.0)
+    staff_min_travel_norm: float = Field(default=0.35, ge=0.05, le=3.0)
+    dwell_reset_grace_seconds: float = Field(default=2.5, ge=0.25, le=15.0)
+    stationary_staff_recovery_seconds: float = Field(default=10.0, ge=2.0, le=120.0)
+    empty_baseline_seconds: float = Field(default=15.0, ge=1.0, le=300.0)
+    baseline_prop_match_radius: float = Field(default=0.06, ge=0.01, le=0.30)
+    min_person_zone_overlap: float = Field(default=0.25, ge=0.05, le=0.85)
+    enable_hires_call_fallback: bool = Field(default=True)
+    attendance_enabled: bool = Field(default=True)
+    face_match_threshold: float = Field(default=0.34, ge=0.15, le=0.85)
+    attendance_exit_grace_seconds: float = Field(default=600.0, ge=5.0, le=3600.0)
+    attendance_recheck_seconds: float = Field(default=3.0, ge=0.5, le=60.0)
+    face_roi_recheck_seconds: float = Field(default=0.25, ge=0.05, le=5.0)
+    face_min_pixel_size: float = Field(default=14.0, ge=8.0, le=64.0)
+    live_stream_max_dim: int = Field(default=1920, ge=480, le=2560)
+    live_stream_jpeg_quality: int = Field(default=88, ge=50, le=98)
+    live_stream_sharpening: bool = Field(default=True)
+    enable_torso_reid: bool = Field(default=False)
+    enable_chair_anchor_reattach: bool = Field(default=False)
+    standing_ankle_span_ratio: float = Field(default=0.75, ge=0.40, le=2.0)
+
+
+class SystemSettingsUpdate(BaseModel):
+    target_fps: Optional[float] = Field(default=None, ge=0.5, le=30.0)
+    inference_imgsz: Optional[int] = Field(default=None, ge=320, le=1280)
+    occupancy_dwell_seconds: Optional[float] = Field(default=None, ge=0.5, le=120.0)
+    hand_raise_hold_seconds: Optional[float] = Field(default=None, ge=0.2, le=15.0)
+    unattended_alert_seconds: Optional[float] = Field(default=None, ge=5.0, le=3600.0)
+    dirty_table_alert_seconds: Optional[float] = Field(default=None, ge=0.0, le=3600.0)
+    staff_zone_visit_threshold: Optional[int] = Field(default=None, ge=2, le=20)
+    staff_window_seconds: Optional[float] = Field(default=None, ge=30.0, le=7200.0)
+    sitting_hip_knee_ratio: Optional[float] = Field(default=None, ge=0.1, le=1.5)
+    pose_confidence: Optional[float] = Field(default=None, ge=0.1, le=0.95)
+    object_confidence: Optional[float] = Field(default=None, ge=0.1, le=0.95)
+    staff_proximity_radius: Optional[float] = Field(default=None, ge=0.02, le=0.6)
+    zone_padding_ratio: Optional[float] = Field(default=None, ge=0.0, le=0.6)
+    furniture_detect_confidence: Optional[float] = Field(default=None, ge=0.05, le=0.9)
+    live_stream_max_seconds: Optional[float] = Field(default=None, ge=10.0, le=3600.0)
+    hand_raise_head_clearance_ratio: Optional[float] = Field(default=None, ge=0.05, le=2.0)
+    action_confidence_threshold: Optional[float] = Field(default=None, ge=0.3, le=0.99)
+    max_wrist_jitter: Optional[float] = Field(default=None, ge=0.005, le=0.3)
+    sequence_window_frames: Optional[int] = Field(default=None, ge=4, le=30)
+    vacate_grace_seconds: Optional[float] = Field(default=None, ge=0.0, le=120.0)
+    dishware_interval_seconds: Optional[float] = Field(default=None, ge=0.5, le=30.0)
+    staff_min_travel_norm: Optional[float] = Field(default=None, ge=0.05, le=3.0)
+    dwell_reset_grace_seconds: Optional[float] = Field(default=None, ge=0.25, le=15.0)
+    stationary_staff_recovery_seconds: Optional[float] = Field(default=None, ge=2.0, le=120.0)
+    empty_baseline_seconds: Optional[float] = Field(default=None, ge=1.0, le=300.0)
+    baseline_prop_match_radius: Optional[float] = Field(default=None, ge=0.01, le=0.30)
+    min_person_zone_overlap: Optional[float] = Field(default=None, ge=0.05, le=0.85)
+    enable_hires_call_fallback: Optional[bool] = None
+    attendance_enabled: Optional[bool] = None
+    face_match_threshold: Optional[float] = Field(default=None, ge=0.15, le=0.85)
+    attendance_exit_grace_seconds: Optional[float] = Field(default=None, ge=5.0, le=3600.0)
+    attendance_recheck_seconds: Optional[float] = Field(default=None, ge=0.5, le=60.0)
+    face_roi_recheck_seconds: Optional[float] = Field(default=None, ge=0.05, le=5.0)
+    face_min_pixel_size: Optional[float] = Field(default=None, ge=8.0, le=64.0)
+    live_stream_max_dim: Optional[int] = Field(default=None, ge=480, le=2560)
+    live_stream_jpeg_quality: Optional[int] = Field(default=None, ge=50, le=98)
+    live_stream_sharpening: Optional[bool] = None
+    enable_torso_reid: Optional[bool] = None
+    enable_chair_anchor_reattach: Optional[bool] = None
+    standing_ankle_span_ratio: Optional[float] = Field(default=None, ge=0.40, le=2.0)
+
+
+class SystemSettingsOut(SystemSettingsBase):
+    id: int
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class CameraCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    source: str = Field(..., min_length=1, max_length=512)
+    location: str = Field(default="Main Floor", min_length=1, max_length=120)
+    enabled: bool = True
+
+
+class CameraUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    source: Optional[str] = Field(default=None, min_length=1, max_length=512)
+    location: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    enabled: Optional[bool] = None
+
+
+class CameraOut(BaseModel):
+    id: int
+    name: str
+    source: str
+    location: str
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ZoneCreate(BaseModel):
+    camera_id: int
+    name: str = Field(..., min_length=1, max_length=120)
+    zone_type: Literal["table", "desk", "walkway"] = "table"
+    points: list[list[float]] = Field(..., min_length=3)
+
+    @field_validator("points")
+    @classmethod
+    def validate_normalized_points(cls, pts: list[list[float]]) -> list[list[float]]:
+        if len(pts) < 3:
+            raise ValueError("Polygon must have at least 3 points")
+        validated: list[list[float]] = []
+        for p in pts:
+            if len(p) != 2:
+                raise ValueError("Each polygon point must be [x, y]")
+            x, y = float(p[0]), float(p[1])
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError("Polygon coordinates must be normalized between 0.0 and 1.0")
+            validated.append([round(x, 6), round(y, 6)])
+        return validated
+
+
+class ZoneUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    zone_type: Optional[Literal["table", "desk", "walkway"]] = None
+    points: Optional[list[list[float]]] = None
+
+    @field_validator("points")
+    @classmethod
+    def validate_normalized_points(cls, pts: Optional[list[list[float]]]) -> Optional[list[list[float]]]:
+        if pts is None:
+            return None
+        return ZoneCreate.validate_normalized_points(pts)
+
+
+class ZoneOut(BaseModel):
+    id: int
+    camera_id: int
+    name: str
+    zone_type: str
+    points: list[list[float]]
+    state: str
+    state_changed_at: datetime
+    occupied_since: Optional[datetime] = None
+    last_staff_visit_at: Optional[datetime] = None
+    calling_since: Optional[datetime] = None
+    dirty_since: Optional[datetime] = None
+    occupant_count: int
+    dishware_count: int
+    active_track_ids: list[int] = Field(default_factory=list)
+    updated_at: datetime
+
+
+class AlertEventOut(BaseModel):
+    id: int
+    zone_id: Optional[int] = None
+    zone_name: str
+    camera_id: int
+    event_type: str
+    severity: str
+    message: str
+    status: str
+    created_at: datetime
+    resolved_at: Optional[datetime] = None
+    response_time_seconds: Optional[float] = None
+    resolved_by: Optional[str] = None
+    feedback_label: Optional[str] = None
+
+    model_config = {"from_attributes": True}
+
+
+class AttendRequest(BaseModel):
+    resolved_by: str = Field(default="Waiter", max_length=64)
+    is_false_alarm: bool = False
+
+
+class AlertFeedbackRequest(BaseModel):
+    is_false_alarm: bool = True
+    resolved_by: str = Field(default="Waiter", max_length=64)
+
+
+class ZoneObservation(BaseModel):
+    zone_id: int
+    occupied_confirmed: bool = False
+    occupant_count: int = 0
+    hand_raise_confirmed: bool = False
+    staff_present_near_zone: bool = False
+    dishware_count: int = 0
+    active_track_ids: list[int] = Field(default_factory=list)
+    pose_sequence: Optional[list[list[list[float]]]] = None
+
+
+class HardwareTelemetryPayload(BaseModel):
+    device_label: str = "Initializing..."
+    backend: str = "unknown"
+    fps: float = 0.0
+    inference_latency_ms: float = 0.0
+    cpu_percent: float = 0.0
+    memory_percent: float = 0.0
+    gpu_memory_mb: Optional[float] = None
+    gpu_utilization_percent: Optional[float] = None
+    active_cameras: int = 0
+    staff_tracks_active: int = 0
+    imgsz: int = 640
+    threads_capped_to: int = 1
+    timestamp: Optional[datetime] = None
+
+
+class AttendanceObservation(BaseModel):
+    employee_id: int
+    track_id: int = 0
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+class UnassignedCallObservation(BaseModel):
+    track_id: int = 0
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    pose_sequence: Optional[list[list[list[float]]]] = None
+
+
+class VisionTelemetryBatch(BaseModel):
+    camera_id: int
+    observations: list[ZoneObservation] = Field(default_factory=list)
+    unassigned_calls: list[UnassignedCallObservation] = Field(default_factory=list)
+    attendance_observations: list[AttendanceObservation] = Field(default_factory=list)
+    hardware: Optional[HardwareTelemetryPayload] = None
+
+
+class KPIStatsOut(BaseModel):
+    total_hand_raises: int
+    avg_response_time_seconds: Optional[float]
+    slowest_response_time_seconds: Optional[float]
+    active_alerts_count: int
+    occupied_zones_count: int
+    total_zones_count: int
+    needs_cleaning_count: int
+
+
+class VisionConfigOut(BaseModel):
+    settings: SystemSettingsOut
+    cameras: list[CameraOut]
+    zones: list[ZoneOut]
+
+
+AutoDetectMode = Literal["group_by_table", "individual_chairs"]
+
+
+class AutoDetectRequest(BaseModel):
+    mode: AutoDetectMode = "group_by_table"
+    zone_padding_ratio: Optional[float] = Field(default=None, ge=0.0, le=0.6)
+    confidence: Optional[float] = Field(default=None, ge=0.05, le=0.9)
+
+
+class AutoDetectedZoneOut(BaseModel):
+    temp_id: str
+    name: str
+    zone_type: Literal["table", "desk"] = "table"
+    points: list[list[float]]
+    source_class: str
+    chair_count: int = 0
+    confidence: float = 0.0
+
+
+class AutoDetectResponse(BaseModel):
+    camera_id: int
+    mode: AutoDetectMode
+    zone_padding_ratio: float
+    confidence: float
+    raw_tables_count: int
+    raw_chairs_count: int
+    zones: list[AutoDetectedZoneOut]
+
+
+class ZoneBatchCreate(BaseModel):
+    zones: list[ZoneCreate] = Field(..., min_length=1)
+
+
+class MagicSnapRequest(BaseModel):
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+    mode: AutoDetectMode = "group_by_table"
+
+
+class MagicSnapResponse(BaseModel):
+    camera_id: int
+    mode: AutoDetectMode
+    zone: AutoDetectedZoneOut
+
+
+class RetrainActionResponse(BaseModel):
+    trained_samples: int
+    feedback_positives: int
+    feedback_negatives: int
+    validation_accuracy: float
+    onnx_path: str
+    vision_reloaded: bool = False
+
+
+EmployeeRole = Literal["employee", "cleaning", "manager"]
+
+
+def _validate_hhmm(value: str) -> str:
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError("Time must be HH:MM (24-hour format)")
+    hh, mm = int(parts[0]), int(parts[1])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError("Hour must be 00..23 and minute 00..59")
+    return f"{hh:02d}:{mm:02d}"
+
+
+class EmployeeCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    role: EmployeeRole = "employee"
+    department: str = Field(default="Office", min_length=1, max_length=80)
+    shift_start_time: str = Field(default="10:00", max_length=8)
+    shift_end_time: str = Field(default="19:00", max_length=8)
+    grace_minutes: int = Field(default=15, ge=0, le=120)
+    notify_owner_on_arrival: bool = True
+    active: bool = True
+
+    @field_validator("shift_start_time", "shift_end_time")
+    @classmethod
+    def check_hhmm(cls, v: str) -> str:
+        return _validate_hhmm(v)
+
+
+class EmployeeUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    role: Optional[EmployeeRole] = None
+    department: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    shift_start_time: Optional[str] = Field(default=None, max_length=8)
+    shift_end_time: Optional[str] = Field(default=None, max_length=8)
+    grace_minutes: Optional[int] = Field(default=None, ge=0, le=120)
+    notify_owner_on_arrival: Optional[bool] = None
+    active: Optional[bool] = None
+
+    @field_validator("shift_start_time", "shift_end_time")
+    @classmethod
+    def check_hhmm(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_hhmm(v) if v is not None else None
+
+
+class EmployeeOut(BaseModel):
+    id: int
+    name: str
+    role: str
+    department: str
+    shift_start_time: str
+    shift_end_time: str
+    grace_minutes: int
+    notify_owner_on_arrival: bool
+    active: bool
+    enrolled_photo_count: int = 0
+    photo_thumbnails: list[str] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class EmployeePhotoUploadOut(BaseModel):
+    employee: EmployeeOut
+    added_count: int
+    scores: list[float]
+
+
+class VisionEmployeeOut(BaseModel):
+    id: int
+    name: str
+    role: str
+    active: bool
+    face_embeddings: list[list[float]] = Field(default_factory=list)
+    daily_face_embeddings: list[list[float]] = Field(default_factory=list)
+    daily_torso_signatures: list[list[float]] = Field(default_factory=list)
+
+
+class DailyReidUpdateBody(BaseModel):
+    date_str: str = Field(..., min_length=8, max_length=16)
+    daily_face_embeddings: list[list[float]] = Field(default_factory=list, max_length=6)
+    daily_torso_signatures: list[list[float]] = Field(default_factory=list, max_length=6)
+
+
+class AttendanceLogOut(BaseModel):
+    id: int
+    employee_id: int
+    employee_name: str
+    employee_role: str
+    department: str
+    shift_start_time: str
+    date_str: str
+    camera_id: int
+    first_seen_at: datetime
+    last_seen_at: datetime
+    exit_at: Optional[datetime] = None
+    is_currently_present: bool
+    visit_count: int
+    status: str
+    late_minutes: int
+    total_present_minutes: float
+    match_confidence: float
+    owner_notified: bool

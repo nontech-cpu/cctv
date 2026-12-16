@@ -1,0 +1,660 @@
+"""
+3-Layer Industrial Action Recognition Classifier:
+  - Layer 1: Time-Normalized Kinematics (wrist stability jitter, single-arm check,
+             full skull/hair-crown cylinder exclusion, shoulder-to-wrist outward
+             extension vector, elbow-lift phone guard) & Head-Gaze Pitch Filter.
+  - Layer 2: Lightweight 5-Class ONNX Temporal Pose Classifier (`action_classifier.onnx`)
+             running via `onnxruntime` on time-windowed 2.5s trajectories:
+             [normal_sitting, grooming_or_phone, stretching, calling_waiter, standing_or_walking].
+  - Layer 3: Anonymized pose sequence snapshot + active learning hot-reload.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Sequence
+
+import numpy as np
+import onnxruntime as ort
+
+from .train_action_model import (
+    ACTION_CLASSES,
+    extract_sequence_features,
+    resample_pose_sequence,
+    resolve_default_onnx_path,
+    train_and_export_action_model,
+)
+
+logger = logging.getLogger("vision-engine.action_classifier")
+
+
+def _softmax(logits: np.ndarray) -> np.ndarray:
+    shifted = logits - np.max(logits)
+    exps = np.exp(shifted)
+    return exps / np.sum(exps)
+
+
+@dataclass
+class ActionEvaluation:
+    predicted_class: str
+    confidence: float
+    probabilities: dict[str, float]
+    is_waiter_call: bool
+    wrist_jitter: float
+    head_clearance_ratio: Optional[float]
+    looking_down: bool
+    two_hands_elevated: bool
+    active_phone_use: bool = False
+    active_grooming: bool = False
+    rejection_reason: Optional[str] = None
+    pose_sequence: Optional[list[list[list[float]]]] = None
+
+
+class ActionSequenceClassifier:
+    """
+    Stateful per-camera / per-tracker temporal action classifier combining
+    time-normalized kinematic & hair-crown gating with 5-class ONNX inference.
+    """
+
+    def __init__(self, onnx_path: Optional[Path | str] = None, auto_bootstrap: bool = True):
+        self.onnx_path = Path(onnx_path) if onnx_path is not None else resolve_default_onnx_path()
+        self._lock = threading.Lock()
+        self._session: Optional[ort.InferenceSession] = None
+        self._input_name: str = "pose_features"
+        self._output_name: str = "class_logits"
+
+        # Per ByteTrack ID time-stamped buffers & hold timers
+        self._buffers: dict[int, deque[tuple[float, np.ndarray]]] = {}
+        self._hold_start: dict[int, Optional[float]] = {}
+        self._last_seen: dict[int, float] = {}
+
+        if auto_bootstrap:
+            self._ensure_model_loaded()
+
+    def _ensure_model_loaded(self) -> None:
+        if not self.onnx_path.exists():
+            logger.info("Bootstrapping initial 5-class ONNX action classifier at %s ...", self.onnx_path)
+            train_and_export_action_model(onnx_path=self.onnx_path)
+        self.reload_model()
+
+    def reload_model(self) -> None:
+        """Hot-reload `action_classifier.onnx` into ONNXRuntime."""
+        if not self.onnx_path.exists():
+            train_and_export_action_model(onnx_path=self.onnx_path)
+
+        sess_options = ort.SessionOptions()
+        sess_options.intra_op_num_threads = 1
+        sess_options.inter_op_num_threads = 1
+        sess = ort.InferenceSession(
+            str(self.onnx_path),
+            sess_options=sess_options,
+            providers=["CPUExecutionProvider"],
+        )
+        input_name = sess.get_inputs()[0].name
+        output_name = sess.get_outputs()[0].name
+        with self._lock:
+            self._session = sess
+            self._input_name = input_name
+            self._output_name = output_name
+        logger.info("Loaded ONNX action classifier from %s", self.onnx_path)
+
+    def predict_logits(self, pose_seq: np.ndarray | Sequence) -> np.ndarray:
+        """Run Layer 2 ONNX inference on a [T, 17, 3] sequence and return raw [5] logits."""
+        with self._lock:
+            sess = self._session
+            in_name = self._input_name
+            out_name = self._output_name
+        if sess is None:
+            self._ensure_model_loaded()
+            with self._lock:
+                sess = self._session
+                in_name = self._input_name
+                out_name = self._output_name
+
+        feats = extract_sequence_features(pose_seq)
+        # Re-export cleanly if stale feature schema artifact is present on disk
+        expected_shape = sess.get_inputs()[0].shape
+        if len(expected_shape) == 3 and expected_shape[2] not in (None, feats.shape[1]):
+            logger.warning(
+                "Regenerating outdated ONNX feature schema (%s -> %d)...",
+                expected_shape[2],
+                feats.shape[1],
+            )
+            train_and_export_action_model(onnx_path=self.onnx_path)
+            self.reload_model()
+            with self._lock:
+                sess = self._session
+                in_name = self._input_name
+                out_name = self._output_name
+
+        return sess.run([out_name], {in_name: feats[None, :, :]})[0][0]
+
+    def predict_probabilities(self, pose_seq: np.ndarray | Sequence) -> dict[str, float]:
+        """Run Layer 2 ONNX inference on a [T, 17, 3] keypoint sequence."""
+        probs = _softmax(self.predict_logits(pose_seq))
+        return {cls_name: float(probs[i]) for i, cls_name in enumerate(ACTION_CLASSES)}
+
+    def classify_sequence(
+        self,
+        pose_seq: np.ndarray | Sequence,
+        pose_confidence: float = 0.25,
+        head_clearance_ratio: float = 0.28,
+        max_wrist_jitter: float = 0.035,
+        action_confidence_threshold: float = 0.62,
+        phone_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        laptop_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        ignore_standing_veto: bool = False,
+    ) -> ActionEvaluation:
+        """
+        Evaluate a temporal [T, 17, 3] normalized keypoint sequence through
+        Layer 1 (kinematics, skull hair-crown exclusion, gaze) and Layer 2 (5-class ONNX).
+        """
+        arr = np.asarray(pose_seq, dtype=np.float32)
+        if arr.ndim != 3 or arr.shape[0] == 0 or arr.shape[1] < 13:
+            return ActionEvaluation(
+                predicted_class="normal_sitting",
+                confidence=0.0,
+                probabilities={c: 0.0 for c in ACTION_CLASSES},
+                is_waiter_call=False,
+                wrist_jitter=0.0,
+                head_clearance_ratio=None,
+                looking_down=False,
+                two_hands_elevated=False,
+                rejection_reason="invalid_sequence",
+                pose_sequence=None,
+            )
+
+        curr = arr[-1]
+        conf_th = float(min(pose_confidence, 0.35))
+
+        l_sh_ok = curr[5, 2] >= conf_th
+        r_sh_ok = curr[6, 2] >= conf_th
+        if not (l_sh_ok and r_sh_ok):
+            probs = self.predict_probabilities(arr)
+            pred = max(probs, key=probs.get)
+            return ActionEvaluation(
+                predicted_class=pred,
+                confidence=probs[pred],
+                probabilities=probs,
+                is_waiter_call=False,
+                wrist_jitter=0.0,
+                head_clearance_ratio=None,
+                looking_down=False,
+                two_hands_elevated=False,
+                rejection_reason="shoulders_not_visible",
+                pose_sequence=None,
+            )
+
+        sh_w = float(max(np.linalg.norm(curr[5, :2] - curr[6, :2]), 0.015))
+        sh_mid_y = float((curr[5, 1] + curr[6, 1]) * 0.5)
+
+        if curr[11, 2] >= conf_th and curr[12, 2] >= conf_th:
+            hip_mid_y = float((curr[11, 1] + curr[12, 1]) * 0.5)
+            torso_h = float(max(abs(hip_mid_y - sh_mid_y), sh_w * 0.8))
+        else:
+            torso_h = sh_w * 1.4
+        # Floor effective shoulder span and spine height against side-profile / leaning distortion
+        eff_sh_w = float(max(sh_w, torso_h * 0.45, 0.03))
+        eff_torso_h = float(max(torso_h, eff_sh_w * 0.65, 0.04))
+
+        # --- Layer 1A: Single-Arm Intent (reject two-hand stretch) ---
+        l_up_sh = curr[9, 2] >= conf_th and curr[9, 1] < curr[5, 1] + 0.02 * torso_h
+        r_up_sh = curr[10, 2] >= conf_th and curr[10, 1] < curr[6, 1] + 0.02 * torso_h
+        l_high = curr[9, 2] >= conf_th and curr[9, 1] < curr[5, 1] - 0.04 * torso_h
+        r_high = curr[10, 2] >= conf_th and curr[10, 1] < curr[6, 1] - 0.04 * torso_h
+        el_l_lifted = curr[7, 2] >= conf_th and curr[7, 1] <= curr[5, 1] + 0.01 * eff_torso_h
+        el_r_lifted = curr[8, 2] >= conf_th and curr[8, 1] <= curr[6, 1] + 0.01 * eff_torso_h
+        head_top_ref = (
+            float(curr[0, 1])
+            if curr[0, 2] >= 0.25
+            else float(np.mean([float(curr[i, 1]) for i in (3, 4) if curr[i, 2] >= 0.25]))
+            if any(curr[i, 2] >= 0.25 for i in (3, 4))
+            else sh_mid_y - 0.25 * eff_torso_h
+        )
+        both_above_head = bool(
+            l_high
+            and r_high
+            and curr[9, 1] < head_top_ref - 0.08 * eff_torso_h
+            and curr[10, 1] < head_top_ref - 0.08 * eff_torso_h
+        )
+        # Forward-leaning keyboard typing projects desk wrists slightly above shoulder_y with dropped elbows -> NOT stretching
+        two_hands_elevated = bool(l_high and r_high and (both_above_head or (el_l_lifted and el_r_lifted)))
+
+        if l_high and not r_high:
+            w_idx, e_idx, sh_idx = 9, 7, 5
+        elif r_high and not l_high:
+            w_idx, e_idx, sh_idx = 10, 8, 6
+        else:
+            if curr[9, 2] >= conf_th and (curr[10, 2] < conf_th or curr[9, 1] <= curr[10, 1]):
+                w_idx, e_idx, sh_idx = 9, 7, 5
+            else:
+                w_idx, e_idx, sh_idx = 10, 8, 6
+
+        # --- Layer 1B: Head-Gaze Orientation Check ---
+        looking_down = False
+        gaze_boost = 0.0
+        head_h = float(max(torso_h * 0.35, eff_sh_w * 0.45, 0.025))
+        ear_ys = [float(curr[i, 1]) for i in (3, 4) if curr[i, 2] >= 0.25]
+        eye_ys = [float(curr[i, 1]) for i in (1, 2) if curr[i, 2] >= 0.25]
+        if curr[0, 2] >= 0.25 and ear_ys:
+            mean_ear_y = float(np.mean(ear_ys))
+            if eye_ys:
+                head_h = float(max(head_h, abs(float(np.mean(eye_ys)) - float(curr[0, 1])) * 2.4))
+            if float(curr[0, 1]) > mean_ear_y + 0.42 * head_h:
+                looking_down = True
+            elif abs(float(curr[0, 1]) - mean_ear_y) <= 0.32 * head_h:
+                gaze_boost = 0.05
+
+        # --- Layer 1C: Wrist Stability / Jitter over Trailing Hold Frames ---
+        elevated_pts: list[np.ndarray] = []
+        for idx in range(len(arr) - 1, -1, -1):
+            frame_kp = arr[idx]
+            if (
+                frame_kp[w_idx, 2] >= conf_th
+                and frame_kp[sh_idx, 2] >= conf_th
+                and frame_kp[w_idx, 1] < frame_kp[sh_idx, 1] + 0.03 * eff_torso_h
+            ):
+                elevated_pts.append(frame_kp[w_idx, :2])
+                if len(elevated_pts) >= 5:
+                    break
+            else:
+                break
+        if len(elevated_pts) >= 2:
+            tail_pts = np.stack(elevated_pts[::-1], axis=0)
+            step_dists = np.linalg.norm(tail_pts[1:] - tail_pts[:-1], axis=1)
+            wrist_jitter = float(np.mean(step_dists))
+        else:
+            wrist_jitter = 0.0
+
+        # --- Layer 1D: Outward Extension Vector, Elbow Lift & Skull/Hair-Crown Guard ---
+        head_pts = [curr[i, :2] for i in (0, 3, 4) if curr[i, 2] >= 0.25]
+        inside_hair_crown = False
+        anchor_head_pts = [curr[i, :2] for i in (0, 1, 2, 3, 4) if curr[i, 2] >= 0.25]
+        elbow_visible = float(curr[e_idx, 2]) >= 0.25
+        if anchor_head_pts:
+            hx = float(np.mean([float(p[0]) for p in anchor_head_pts]))
+            nose_y = float(curr[0, 1]) if curr[0, 2] >= 0.25 else float(np.mean([float(p[1]) for p in anchor_head_pts]))
+            forehead_pt = np.array([hx, nose_y - 0.38 * head_h], dtype=np.float32)
+            head_pts.append(forehead_pt)
+            if curr[w_idx, 2] >= conf_th:
+                hy_center = nose_y - 0.38 * head_h
+                dx_skull = abs(float(curr[w_idx, 0]) - hx) / max(0.42 * eff_sh_w, 0.01)
+                dy_skull = abs(float(curr[w_idx, 1]) - hy_center) / max(0.58 * head_h, 0.01)
+                wrist_above_skull_crest = float(curr[w_idx, 1]) < (nose_y - 0.80 * head_h)
+                if (
+                    (dx_skull * dx_skull + dy_skull * dy_skull) <= 1.0
+                    and float(curr[w_idx, 1]) <= nose_y + 0.18 * head_h
+                    and not wrist_above_skull_crest
+                ):
+                    inside_hair_crown = True
+
+        min_head_dist_ratio: Optional[float] = None
+        if head_pts and curr[w_idx, 2] >= conf_th:
+            dists = [float(np.linalg.norm(curr[w_idx, :2] - hp)) for hp in head_pts]
+            min_head_dist_ratio = float(min(dists) / eff_sh_w)
+
+        head_ys = [float(curr[i, 1]) for i in (0, 1, 2, 3, 4) if curr[i, 2] >= 0.25]
+        head_ref_y = (
+            float(curr[0, 1])
+            if curr[0, 2] >= 0.25
+            else float(np.mean([float(curr[i, 1]) for i in (3, 4) if curr[i, 2] >= 0.25]))
+            if any(curr[i, 2] >= 0.25 for i in (3, 4))
+            else float(curr[sh_idx, 1])
+        )
+        min_head_y = float(min(head_ys)) if head_ys else head_ref_y
+        high_above_head = bool(curr[w_idx, 2] >= conf_th and curr[w_idx, 1] < head_ref_y - 0.05 * eff_torso_h)
+        true_overhead_above_head = bool(
+            curr[w_idx, 2] >= conf_th and curr[w_idx, 1] < min_head_y - 0.30 * eff_torso_h
+        )
+        outward_l_raise = bool(
+            min_head_dist_ratio is not None
+            and min_head_dist_ratio >= max(0.65, head_clearance_ratio)
+            and curr[w_idx, 2] >= conf_th
+            and curr[sh_idx, 2] >= conf_th
+            and curr[w_idx, 1] < float(curr[sh_idx, 1]) - 0.04 * eff_torso_h
+            and (float(curr[e_idx, 1]) - float(curr[w_idx, 1])) >= 0.20 * eff_torso_h
+        )
+        horizontal_desk_reach = False
+        if elbow_visible:
+            # When hand is clearly raised above nose/eye line OR clearly outward of the head/face with a steep
+            # upward forearm, human L-bent raises often keep the elbow below shoulder height; keep tight
+            # elbow check strictly when wrist stays close to face/ear/shoulder height (phone/chin rests).
+            elbow_tol = 0.48 if (high_above_head or outward_l_raise) else 0.08
+            elbow_lifted = bool(curr[e_idx, 1] <= curr[sh_idx, 1] + elbow_tol * eff_torso_h)
+            elbow_high_up = bool(curr[e_idx, 1] <= curr[sh_idx, 1] - 0.12 * eff_torso_h)
+            if high_above_head and elbow_high_up:
+                # Allow bent overhead waves where elbow is already raised well above shoulder
+                forearm_pointing_up = bool(curr[w_idx, 1] <= curr[e_idx, 1] + 0.03 * eff_torso_h)
+            elif high_above_head or outward_l_raise:
+                forearm_pointing_up = bool(curr[w_idx, 1] < curr[e_idx, 1] - 0.15 * eff_torso_h)
+            else:
+                forearm_pointing_up = bool(curr[w_idx, 1] < curr[e_idx, 1] - 0.08 * eff_torso_h)
+            dx_fa = abs(float(curr[w_idx, 0]) - float(curr[e_idx, 0]))
+            dy_fa = float(curr[e_idx, 1]) - float(curr[w_idx, 1])
+            dx_arm = abs(float(curr[w_idx, 0]) - float(curr[sh_idx, 0]))
+            # Block horizontal table reaches for pens/bottles where wrist stays below nose/eye height
+            if not high_above_head and (
+                dy_fa < 0.72 * dx_fa
+                or (
+                    dx_arm > 1.25 * eff_sh_w
+                    and float(curr[w_idx, 1]) > float(curr[sh_idx, 1]) - 0.25 * eff_torso_h
+                )
+            ):
+                horizontal_desk_reach = True
+        else:
+            # Cropped / back-facing guard: when elbow is unseen, forbid ear/face-level resting touches
+            # and require unmistakable high overhead elevation with clear horizontal spacing from head.
+            unmistakable_overhead = bool(
+                curr[w_idx, 2] >= conf_th
+                and curr[sh_idx, 2] >= conf_th
+                and curr[w_idx, 1] < min(
+                    float(curr[sh_idx, 1]) - 0.28 * eff_torso_h,
+                    head_ref_y - 0.12 * eff_torso_h,
+                )
+                and (min_head_dist_ratio is None or min_head_dist_ratio >= max(head_clearance_ratio, 0.50))
+            )
+            elbow_lifted = unmistakable_overhead
+            forearm_pointing_up = unmistakable_overhead
+
+        wrist_elevated = False
+        if curr[w_idx, 2] >= conf_th and curr[sh_idx, 2] >= conf_th:
+            min_lift_ratio = 0.04 if (high_above_head or outward_l_raise) else 0.14
+            wrist_elevated = bool(
+                curr[w_idx, 1] < curr[sh_idx, 1] - min_lift_ratio * eff_torso_h and forearm_pointing_up
+            )
+
+        at_laptop_desk = False
+        if laptop_boxes_norm:
+            lpad = min(0.025, max(0.01, eff_sh_w * 0.22))
+            for lw_i in (9, 10):
+                if curr[lw_i, 2] >= conf_th:
+                    lwx, lwy = float(curr[lw_i, 0]), float(curr[lw_i, 1])
+                    for lx1, ly1, lx2, ly2 in laptop_boxes_norm:
+                        if (lx1 - lpad) <= lwx <= (lx2 + lpad) and (ly1 - lpad) <= lwy <= (ly2 + lpad):
+                            at_laptop_desk = True
+                            break
+                if at_laptop_desk:
+                    break
+
+        # Detect two-hand texting/holding phone close together in front of chest/lap (vs wide keyboard typing)
+        both_wrists_close = False
+        mean_wrist_y = sh_mid_y + eff_torso_h
+        if curr[9, 2] >= conf_th and curr[10, 2] >= conf_th:
+            w_dist = float(np.linalg.norm(curr[9, :2] - curr[10, :2]))
+            mean_wrist_y = float((curr[9, 1] + curr[10, 1]) * 0.5)
+            elbows_tucked = (
+                (curr[7, 2] < conf_th or curr[7, 1] > curr[5, 1] + 0.12 * eff_torso_h)
+                and (curr[8, 2] < conf_th or curr[8, 1] > curr[6, 1] + 0.12 * eff_torso_h)
+            )
+            if (
+                w_dist <= 0.52 * eff_sh_w
+                and elbows_tucked
+                and mean_wrist_y >= (sh_mid_y + 0.08 * eff_torso_h)
+                and mean_wrist_y <= (sh_mid_y + 1.05 * eff_torso_h)
+            ):
+                both_wrists_close = True
+
+        holding_phone = False
+        if phone_boxes_norm:
+            pad_x = min(0.065, max(0.025, eff_sh_w * 0.42))
+            pad_y = min(0.095, max(0.06, eff_torso_h * 0.45)) if not at_laptop_desk else min(0.07, max(0.03, eff_torso_h * 0.35))
+            for px1, py1, px2, py2 in phone_boxes_norm:
+                pcx, pcy = (px1 + px2) * 0.5, (py1 + py2) * 0.5
+                inside_laptop = bool(
+                    laptop_boxes_norm
+                    and any(lx1 <= pcx <= lx2 and ly1 <= pcy <= ly2 for lx1, ly1, lx2, ly2 in laptop_boxes_norm)
+                )
+                if inside_laptop and at_laptop_desk:
+                    continue
+                if at_laptop_desk and not both_wrists_close and pcy > (sh_mid_y + 0.55 * eff_torso_h) and curr[w_idx, 1] > (sh_mid_y + 0.15 * eff_torso_h):
+                    continue
+                for chk_w in (w_idx, 9, 10):
+                    if curr[chk_w, 2] >= conf_th:
+                        wx, wy = float(curr[chk_w, 0]), float(curr[chk_w, 1])
+                        if (px1 - pad_x) <= wx <= (px2 + pad_x) and (py1 - pad_y) <= wy <= (py2 + pad_y):
+                            holding_phone = True
+                            break
+                if holding_phone:
+                    break
+
+        two_hand_phone_posture = bool(both_wrists_close and looking_down and (holding_phone or not at_laptop_desk))
+
+        # --- Layer 2: 5-Class ONNX Temporal Sequence Classifier ---
+        raw_logits = self.predict_logits(arr)
+        probs = {cls_name: float(p) for cls_name, p in zip(ACTION_CLASSES, _softmax(raw_logits))}
+        if ignore_standing_veto:
+            seated_probs = {
+                cls_name: float(p)
+                for cls_name, p in zip(ACTION_CLASSES[:4], _softmax(raw_logits[:4]))
+            }
+            probs = {**seated_probs, "standing_or_walking": 0.0}
+            calling_prob = float(min(1.0, seated_probs.get("calling_waiter", 0.0) + gaze_boost))
+            predicted_class = max(seated_probs, key=seated_probs.get)
+            top_conf = float(seated_probs[predicted_class])
+        else:
+            calling_prob = float(min(1.0, probs.get("calling_waiter", 0.0) + gaze_boost))
+            predicted_class = max(probs, key=probs.get)
+            top_conf = float(probs[predicted_class])
+
+        # Determine kinematic gate pass & specific rejection reason
+        rejection_reason: Optional[str] = None
+        if not ignore_standing_veto and (
+            predicted_class == "standing_or_walking" or probs.get("standing_or_walking", 0.0) >= 0.55
+        ):
+            rejection_reason = "standing_or_walking"
+            predicted_class = "standing_or_walking"
+            top_conf = float(probs.get("standing_or_walking", top_conf))
+        elif two_hands_elevated:
+            rejection_reason = "two_hands_elevated"
+            if probs.get("stretching", 0.0) >= 0.15:
+                predicted_class = "stretching"
+                top_conf = float(probs.get("stretching", top_conf))
+        elif two_hand_phone_posture:
+            rejection_reason = "holding_phone"
+            predicted_class = "grooming_or_phone"
+            top_conf = float(max(probs.get("grooming_or_phone", 0.0), 0.84))
+        elif not (l_up_sh or r_up_sh):
+            rejection_reason = "wrist_not_raised"
+            if predicted_class == "grooming_or_phone" and not holding_phone and not inside_hair_crown:
+                predicted_class = "normal_sitting"
+                top_conf = float(max(probs.get("normal_sitting", 0.0), 0.78))
+            elif predicted_class == "stretching":
+                predicted_class = "normal_sitting"
+                top_conf = float(max(probs.get("normal_sitting", 0.0), 0.78))
+        elif holding_phone:
+            rejection_reason = "holding_phone"
+            predicted_class = "grooming_or_phone"
+            top_conf = float(max(probs.get("grooming_or_phone", 0.0), 0.82))
+        elif horizontal_desk_reach:
+            rejection_reason = "horizontal_desk_reach"
+            if predicted_class == "calling_waiter":
+                predicted_class = "normal_sitting"
+                top_conf = float(max(probs.get("normal_sitting", 0.0), 0.72))
+        elif not elbow_lifted:
+            rejection_reason = "elbow_dropped_phone_or_rest"
+            if predicted_class == "calling_waiter":
+                predicted_class = "grooming_or_phone"
+                top_conf = float(max(probs.get("grooming_or_phone", 0.0), 0.65))
+        elif not wrist_elevated:
+            rejection_reason = "wrist_below_call_height"
+        elif inside_hair_crown or (
+            min_head_dist_ratio is not None and min_head_dist_ratio < head_clearance_ratio
+        ):
+            rejection_reason = "too_close_to_head_or_hair"
+            if predicted_class == "calling_waiter":
+                predicted_class = "grooming_or_phone"
+                top_conf = float(max(probs.get("grooming_or_phone", 0.0), 0.65))
+        elif looking_down and not true_overhead_above_head:
+            rejection_reason = "looking_down"
+        elif wrist_jitter >= max_wrist_jitter:
+            rejection_reason = "excessive_wrist_jitter"
+            if predicted_class == "calling_waiter":
+                predicted_class = "grooming_or_phone"
+                top_conf = float(max(probs.get("grooming_or_phone", 0.0), 0.65))
+        elif calling_prob < action_confidence_threshold:
+            rejection_reason = "below_action_confidence_threshold"
+
+        is_waiter_call = rejection_reason is None
+        if not is_waiter_call and predicted_class == "stretching" and not two_hands_elevated:
+            predicted_class = "normal_sitting"
+            top_conf = float(max(probs.get("normal_sitting", 0.0), 0.78))
+        active_phone_use = bool(
+            not is_waiter_call
+            and (
+                holding_phone
+                or two_hand_phone_posture
+                or (
+                    predicted_class == "grooming_or_phone"
+                    and (l_up_sh or r_up_sh)
+                    and not inside_hair_crown
+                    and not elbow_lifted
+                    and min_head_dist_ratio is not None
+                    and min_head_dist_ratio < 0.55
+                )
+            )
+        )
+        active_grooming = bool(
+            not is_waiter_call
+            and not active_phone_use
+            and predicted_class == "grooming_or_phone"
+            and (inside_hair_crown or l_up_sh or r_up_sh)
+        )
+        seq_snapshot: Optional[list[list[list[float]]]] = None
+        if is_waiter_call:
+            predicted_class = "calling_waiter"
+            top_conf = calling_prob
+            seq_snapshot = np.round(resample_pose_sequence(arr), 5).tolist()
+
+        return ActionEvaluation(
+            predicted_class=predicted_class,
+            confidence=round(top_conf, 4),
+            probabilities={k: round(v, 4) for k, v in probs.items()},
+            is_waiter_call=is_waiter_call,
+            wrist_jitter=round(wrist_jitter, 5),
+            head_clearance_ratio=(
+                round(min_head_dist_ratio, 4) if min_head_dist_ratio is not None else None
+            ),
+            looking_down=looking_down,
+            two_hands_elevated=two_hands_elevated,
+            active_phone_use=active_phone_use,
+            active_grooming=active_grooming,
+            rejection_reason=rejection_reason,
+            pose_sequence=seq_snapshot,
+        )
+
+    def evaluate_track(
+        self,
+        track_id: int,
+        kps_norm: np.ndarray,
+        now: float,
+        pose_confidence: float = 0.25,
+        hand_raise_hold_seconds: float = 1.8,
+        hand_clearance_ratio: float = 0.28,
+        max_wrist_jitter: float = 0.035,
+        action_confidence_threshold: float = 0.62,
+        sequence_window_frames: int = 10,
+        sequence_window_seconds: float = 2.5,
+        phone_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        laptop_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        ignore_standing_veto: bool = False,
+        replace_last: bool = False,
+    ) -> tuple[bool, ActionEvaluation]:
+        """
+        Append (or replace in-place on the same timestamp) [17, 3] frame keypoints to
+        `track_id`'s sliding time-normalized buffer (`sequence_window_seconds`, independent of FPS).
+        """
+        buf = self._buffers.get(track_id)
+        if buf is None:
+            buf = deque(maxlen=64)
+            self._buffers[track_id] = buf
+
+        sample = (float(now), np.asarray(kps_norm, dtype=np.float32).copy())
+        if replace_last and len(buf) > 0:
+            buf[-1] = sample
+        else:
+            buf.append(sample)
+        self._last_seen[track_id] = now
+
+        cutoff = float(now) - max(0.8, float(sequence_window_seconds))
+        recent = [kp for ts, kp in buf if ts >= cutoff]
+        if not recent:
+            recent = [buf[-1][1]]
+        max_cap = max(4, int(sequence_window_frames))
+        if len(recent) > max_cap:
+            recent = recent[-max_cap:]
+
+        eval_res = self.classify_sequence(
+            np.stack(recent, axis=0),
+            pose_confidence=pose_confidence,
+            head_clearance_ratio=hand_clearance_ratio,
+            max_wrist_jitter=max_wrist_jitter,
+            action_confidence_threshold=action_confidence_threshold,
+            phone_boxes_norm=phone_boxes_norm,
+            laptop_boxes_norm=laptop_boxes_norm,
+            ignore_standing_veto=ignore_standing_veto,
+        )
+
+        if eval_res.is_waiter_call:
+            start = self._hold_start.get(track_id)
+            if start is None:
+                self._hold_start[track_id] = now
+                return False, eval_res
+            if (now - start) >= hand_raise_hold_seconds:
+                return True, eval_res
+            return False, eval_res
+        else:
+            self._hold_start[track_id] = None
+            return False, eval_res
+
+    def recheck_as_seated(
+        self,
+        track_id: int,
+        now: float,
+        pose_confidence: float = 0.25,
+        hand_clearance_ratio: float = 0.28,
+        max_wrist_jitter: float = 0.035,
+        action_confidence_threshold: float = 0.62,
+        sequence_window_frames: int = 10,
+        sequence_window_seconds: float = 2.5,
+        phone_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        laptop_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+    ) -> Optional[ActionEvaluation]:
+        """Re-evaluate buffered sequence without standing veto once seat posture is confirmed."""
+        buf = self._buffers.get(track_id)
+        if not buf:
+            return None
+        cutoff = float(now) - max(0.8, float(sequence_window_seconds))
+        recent = [kp for ts, kp in buf if ts >= cutoff]
+        if not recent:
+            recent = [buf[-1][1]]
+        max_cap = max(4, int(sequence_window_frames))
+        if len(recent) > max_cap:
+            recent = recent[-max_cap:]
+        return self.classify_sequence(
+            np.stack(recent, axis=0),
+            pose_confidence=pose_confidence,
+            head_clearance_ratio=hand_clearance_ratio,
+            max_wrist_jitter=max_wrist_jitter,
+            action_confidence_threshold=action_confidence_threshold,
+            phone_boxes_norm=phone_boxes_norm,
+            laptop_boxes_norm=laptop_boxes_norm,
+            ignore_standing_veto=True,
+        )
+
+    def reset_track_hold(self, track_id: int) -> None:
+        self._hold_start[track_id] = None
+
+    def prune_stale(self, active_track_ids: set[int], now: float, ttl_seconds: float = 60.0) -> None:
+        stale = [
+            tid
+            for tid, last_t in self._last_seen.items()
+            if tid not in active_track_ids and (now - last_t) > ttl_seconds
+        ]
+        for tid in stale:
+            self._buffers.pop(tid, None)
+            self._hold_start.pop(tid, None)
+            self._last_seen.pop(tid, None)

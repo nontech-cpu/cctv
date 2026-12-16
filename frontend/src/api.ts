@@ -1,0 +1,260 @@
+import type {
+  AlertEvent,
+  AttendanceLog,
+  AutoDetectMode,
+  AutoDetectResponse,
+  Camera,
+  Employee,
+  EmployeePhotoUploadOut,
+  EmployeeRole,
+  HardwareTelemetry,
+  KPIStats,
+  MagicSnapResponse,
+  RetrainActionResponse,
+  SystemSettings,
+  Zone,
+} from "./types";
+
+function isLocalhostUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+  } catch {
+    return url.includes("://localhost") || url.includes("://127.0.0.1");
+  }
+}
+
+function resolveDefaultApiBaseUrl(): string {
+  const envUrl = (import.meta.env.VITE_API_URL as string | undefined)
+    ?.trim()
+    .replace(/\/+$/, "");
+  if (typeof window !== "undefined" && window.location.hostname) {
+    const browserHost = window.location.hostname;
+    const isRemoteBrowser =
+      browserHost !== "localhost" && browserHost !== "127.0.0.1";
+    // Follow the Office PC / Tailscale IP automatically when opened from another device.
+    if (!envUrl || (isRemoteBrowser && isLocalhostUrl(envUrl))) {
+      const protocol = window.location.protocol === "https:" ? "https:" : "http:";
+      return `${protocol}//${browserHost}:8000`;
+    }
+  }
+  return envUrl || "http://localhost:8000";
+}
+
+function resolveDefaultWsBaseUrl(apiBase: string): string {
+  const envWs = (import.meta.env.VITE_WS_URL as string | undefined)
+    ?.trim()
+    .replace(/\/+$/, "");
+  if (typeof window !== "undefined" && window.location.hostname) {
+    const browserHost = window.location.hostname;
+    const isRemoteBrowser =
+      browserHost !== "localhost" && browserHost !== "127.0.0.1";
+    if (envWs && !(isRemoteBrowser && isLocalhostUrl(envWs))) {
+      return envWs;
+    }
+    return apiBase.replace(/^http/, "ws");
+  }
+  return envWs || apiBase.replace(/^http/, "ws");
+}
+
+export const API_BASE_URL = resolveDefaultApiBaseUrl();
+
+export const WS_BASE_URL = resolveDefaultWsBaseUrl(API_BASE_URL);
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    let msg = text;
+    try {
+      const parsed = JSON.parse(text);
+      msg = parsed.detail || parsed.message || text;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg || `HTTP ${res.status}`);
+  }
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getSettings: () => request<SystemSettings>("/api/settings"),
+  updateSettings: (data: Partial<SystemSettings>) =>
+    request<SystemSettings>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+
+  listCameras: () => request<Camera[]>("/api/cameras"),
+  createCamera: (data: {
+    name: string;
+    source: string;
+    location: string;
+    enabled: boolean;
+  }) =>
+    request<Camera>("/api/cameras", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  updateCamera: (id: number, data: Partial<Camera>) =>
+    request<Camera>(`/api/cameras/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+  deleteCamera: (id: number) =>
+    request<void>(`/api/cameras/${id}`, { method: "DELETE" }),
+
+  getSnapshotUrl: (cameraId: number) =>
+    `${API_BASE_URL}/api/cameras/${cameraId}/snapshot?t=${Date.now()}`,
+
+  getLiveStreamUrl: (cameraId: number, overlay = false, streamKey: number = Date.now()) =>
+    `${API_BASE_URL}/api/cameras/${cameraId}/live?overlay=${overlay ? "true" : "false"}&t=${streamKey}`,
+
+  autoDetectZones: (cameraId: number, mode: AutoDetectMode) =>
+    request<AutoDetectResponse>(`/api/cameras/${cameraId}/auto-detect`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+
+  magicSnapZone: (
+    cameraId: number,
+    x: number,
+    y: number,
+    mode: AutoDetectMode
+  ) =>
+    request<MagicSnapResponse>(`/api/cameras/${cameraId}/magic-snap`, {
+      method: "POST",
+      body: JSON.stringify({ x, y, mode }),
+    }),
+
+  listZones: (cameraId?: number) =>
+    request<Zone[]>(
+      cameraId !== undefined ? `/api/zones?camera_id=${cameraId}` : "/api/zones"
+    ),
+  createZone: (data: {
+    camera_id: number;
+    name: string;
+    zone_type: "table" | "desk" | "walkway";
+    points: [number, number][];
+  }) =>
+    request<Zone>("/api/zones", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  createZonesBatch: (
+    zones: {
+      camera_id: number;
+      name: string;
+      zone_type: "table" | "desk" | "walkway";
+      points: [number, number][];
+    }[]
+  ) =>
+    request<Zone[]>("/api/zones/batch", {
+      method: "POST",
+      body: JSON.stringify({ zones }),
+    }),
+  updateZone: (
+    id: number,
+    data: {
+      name?: string;
+      zone_type?: "table" | "desk" | "walkway";
+      points?: [number, number][];
+    }
+  ) =>
+    request<Zone>(`/api/zones/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+  deleteZone: (id: number) =>
+    request<void>(`/api/zones/${id}`, { method: "DELETE" }),
+  attendZone: (id: number, resolvedBy = "Waiter", isFalseAlarm = false) =>
+    request<Zone>(`/api/zones/${id}/attend`, {
+      method: "POST",
+      body: JSON.stringify({
+        resolved_by: resolvedBy,
+        is_false_alarm: isFalseAlarm,
+      }),
+    }),
+
+  retrainActionModel: () =>
+    request<RetrainActionResponse>("/api/model/retrain-action", {
+      method: "POST",
+    }),
+
+  listAlerts: (status?: string) =>
+    request<AlertEvent[]>(
+      status ? `/api/alerts?status=${encodeURIComponent(status)}` : "/api/alerts"
+    ),
+  resolveAlert: (alertId: number) =>
+    request<AlertEvent>(`/api/alerts/${alertId}/resolve`, {
+      method: "POST",
+    }),
+  getKpis: () => request<KPIStats>("/api/metrics/kpis"),
+  getHardware: () => request<HardwareTelemetry>("/api/hardware"),
+
+  listEmployees: () => request<Employee[]>("/api/employees"),
+  createEmployee: (data: {
+    name: string;
+    role: EmployeeRole;
+    department: string;
+    shift_start_time: string;
+    shift_end_time: string;
+    grace_minutes: number;
+    notify_owner_on_arrival: boolean;
+    active: boolean;
+  }) =>
+    request<Employee>("/api/employees", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  updateEmployee: (
+    id: number,
+    data: Partial<{
+      name: string;
+      role: EmployeeRole;
+      department: string;
+      shift_start_time: string;
+      shift_end_time: string;
+      grace_minutes: number;
+      notify_owner_on_arrival: boolean;
+      active: boolean;
+    }>
+  ) =>
+    request<Employee>(`/api/employees/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+  deleteEmployee: (id: number) =>
+    request<void>(`/api/employees/${id}`, { method: "DELETE" }),
+  uploadEmployeePhotos: (id: number, imagesB64: string[]) =>
+    request<EmployeePhotoUploadOut>(`/api/employees/${id}/photos`, {
+      method: "POST",
+      body: JSON.stringify({ images_b64: imagesB64 }),
+    }),
+  clearEmployeePhotos: (id: number) =>
+    request<Employee>(`/api/employees/${id}/photos`, { method: "DELETE" }),
+
+  listAttendance: (dateStr?: string, role?: string) => {
+    const params = new URLSearchParams();
+    if (dateStr) params.set("date_str", dateStr);
+    if (role && role !== "all") params.set("role", role);
+    const qs = params.toString();
+    return request<AttendanceLog[]>(qs ? `/api/attendance?${qs}` : "/api/attendance");
+  },
+  getAttendanceCsvUrl: (dateStr?: string, role?: string) => {
+    const params = new URLSearchParams();
+    if (dateStr) params.set("date_str", dateStr);
+    if (role && role !== "all") params.set("role", role);
+    const qs = params.toString();
+    return `${API_BASE_URL}/api/attendance/export${qs ? `?${qs}` : ""}`;
+  },
+};

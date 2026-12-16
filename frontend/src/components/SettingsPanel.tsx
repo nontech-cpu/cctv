@@ -1,0 +1,681 @@
+import { useEffect, useState } from "react";
+import { BrainCircuit, Plus, Save, Trash2, Video } from "lucide-react";
+import { api } from "../api";
+import type { Camera, RetrainActionResponse, SystemSettings } from "../types";
+
+interface Props {
+  cameras: Camera[];
+  onRefresh: () => Promise<void>;
+}
+
+export function SettingsPanel({ cameras, onRefresh }: Props) {
+  const [form, setForm] = useState<SystemSettings | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [newCamName, setNewCamName] = useState("");
+  const [newCamSource, setNewCamSource] = useState("");
+  const [newCamLocation, setNewCamLocation] = useState("Main Floor");
+  const [addingCam, setAddingCam] = useState(false);
+  const [retraining, setRetraining] = useState(false);
+  const [retrainResult, setRetrainResult] = useState<RetrainActionResponse | null>(null);
+
+  useEffect(() => {
+    void api.getSettings().then(setForm).catch(() => {});
+  }, []);
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!form) return;
+    setSaving(true);
+    setStatusMsg(null);
+    setErrorMsg(null);
+    try {
+      const updated = await api.updateSettings({
+        target_fps: form.target_fps,
+        inference_imgsz: form.inference_imgsz,
+        occupancy_dwell_seconds: form.occupancy_dwell_seconds,
+        hand_raise_hold_seconds: form.hand_raise_hold_seconds,
+        unattended_alert_seconds: form.unattended_alert_seconds,
+        dirty_table_alert_seconds: form.dirty_table_alert_seconds,
+        staff_zone_visit_threshold: form.staff_zone_visit_threshold,
+        staff_window_seconds: form.staff_window_seconds,
+        sitting_hip_knee_ratio: form.sitting_hip_knee_ratio,
+        pose_confidence: form.pose_confidence,
+        object_confidence: form.object_confidence,
+        staff_proximity_radius: form.staff_proximity_radius,
+        zone_padding_ratio: form.zone_padding_ratio,
+        furniture_detect_confidence: form.furniture_detect_confidence,
+        live_stream_max_seconds: form.live_stream_max_seconds,
+        hand_raise_head_clearance_ratio: form.hand_raise_head_clearance_ratio,
+        action_confidence_threshold: form.action_confidence_threshold,
+        max_wrist_jitter: form.max_wrist_jitter,
+        sequence_window_frames: form.sequence_window_frames,
+        vacate_grace_seconds: form.vacate_grace_seconds,
+        dishware_interval_seconds: form.dishware_interval_seconds,
+        staff_min_travel_norm: form.staff_min_travel_norm,
+        dwell_reset_grace_seconds: form.dwell_reset_grace_seconds,
+        stationary_staff_recovery_seconds: form.stationary_staff_recovery_seconds,
+        empty_baseline_seconds: form.empty_baseline_seconds,
+        baseline_prop_match_radius: form.baseline_prop_match_radius,
+        min_person_zone_overlap: form.min_person_zone_overlap,
+        enable_hires_call_fallback: form.enable_hires_call_fallback,
+        attendance_enabled: form.attendance_enabled,
+        face_match_threshold: form.face_match_threshold,
+        attendance_exit_grace_seconds: form.attendance_exit_grace_seconds,
+        attendance_recheck_seconds: form.attendance_recheck_seconds,
+        face_roi_recheck_seconds: form.face_roi_recheck_seconds,
+        face_min_pixel_size: form.face_min_pixel_size,
+        live_stream_max_dim: form.live_stream_max_dim,
+        live_stream_jpeg_quality: form.live_stream_jpeg_quality,
+        live_stream_sharpening: form.live_stream_sharpening,
+        enable_torso_reid: form.enable_torso_reid,
+        enable_chair_anchor_reattach: form.enable_chair_anchor_reattach,
+        standing_ankle_span_ratio: form.standing_ankle_span_ratio,
+      });
+      setForm(updated);
+      setStatusMsg(
+        "Settings saved to database and synced live to the Vision Engine."
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to save settings."
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAddCamera = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCamName.trim() || !newCamSource.trim()) return;
+    setAddingCam(true);
+    setErrorMsg(null);
+    try {
+      await api.createCamera({
+        name: newCamName.trim(),
+        source: newCamSource.trim(),
+        location: newCamLocation.trim() || "Main Floor",
+        enabled: true,
+      });
+      setNewCamName("");
+      setNewCamSource("");
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to add camera."
+      );
+    } finally {
+      setAddingCam(false);
+    }
+  };
+
+  const handleToggleCamera = async (cam: Camera) => {
+    await api.updateCamera(cam.id, { enabled: !cam.enabled });
+    await onRefresh();
+  };
+
+  const handleDeleteCamera = async (camId: number) => {
+    await api.deleteCamera(camId);
+    await onRefresh();
+  };
+
+  const numField = (
+    label: string,
+    key: keyof SystemSettings,
+    step = "1",
+    hint?: string
+  ) => {
+    if (!form) return null;
+    return (
+      <div>
+        <label className="mb-1 block text-xs font-medium text-slate-300">
+          {label}
+        </label>
+        <input
+          type="number"
+          step={step}
+          value={Number(form[key])}
+          onChange={(e) =>
+            setForm((prev) =>
+              prev ? { ...prev, [key]: Number(e.target.value) } : prev
+            )
+          }
+          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+        />
+        {hint && <p className="mt-1 text-[11px] text-slate-500">{hint}</p>}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="text-lg font-semibold text-white">
+          Dynamic Rules &amp; Hardware Settings
+        </h2>
+        <p className="text-xs text-slate-400">
+          All parameters are persisted in the database and dynamically pushed to
+          the Vision Engine with zero restarts.
+        </p>
+      </div>
+
+      {statusMsg && (
+        <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-4 py-2.5 text-sm text-emerald-200">
+          {statusMsg}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-4 py-2.5 text-sm text-rose-200">
+          {errorMsg}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        {/* Rule & Hardware Parameters */}
+        <form
+          onSubmit={(e) => void handleSaveSettings(e)}
+          className="space-y-5 rounded-xl border border-slate-800 bg-slate-900 p-5"
+        >
+          <h3 className="text-sm font-semibold text-white">
+            Inference &amp; Rule Thresholds
+          </h3>
+
+          {!form ? (
+            <div className="text-sm text-slate-400">Loading settings...</div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                {numField(
+                  "Target Processing FPS",
+                  "target_fps",
+                  "0.5",
+                  "Default 4 FPS for low CPU/GPU load"
+                )}
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                    Inference Resolution (imgsz)
+                  </label>
+                  <select
+                    value={form.inference_imgsz}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        inference_imgsz: Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value={480}>480 px (Fastest CPU/Laptop)</option>
+                    <option value={640}>640 px (Balanced / High Accuracy)</option>
+                  </select>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Snapshots remain full resolution in RAM
+                  </p>
+                </div>
+
+                {numField(
+                  "Occupancy Dwell (seconds)",
+                  "occupancy_dwell_seconds",
+                  "0.5",
+                  "Min seated dwell time before OCCUPIED"
+                )}
+                {numField(
+                  "Hand-Raise Hold (seconds)",
+                  "hand_raise_hold_seconds",
+                  "0.1",
+                  "Sustained wrist > shoulder duration"
+                )}
+                {numField(
+                  "Unattended Alert (seconds)",
+                  "unattended_alert_seconds",
+                  "5",
+                  "Alert if no STAFF approaches seated table"
+                )}
+                {numField(
+                  "Dirty Table Alert (seconds)",
+                  "dirty_table_alert_seconds",
+                  "5",
+                  "Escalate if dishware stays after vacate"
+                )}
+              </div>
+
+              <div className="border-t border-slate-800 pt-4">
+                <h4 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Anti-False-Positive Tuning
+                </h4>
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  {numField(
+                    "Staff Zone Visit Threshold",
+                    "staff_zone_visit_threshold",
+                    "1",
+                    "Distinct zones visited to tag ID as STAFF"
+                  )}
+                  {numField(
+                    "Staff Window (seconds)",
+                    "staff_window_seconds",
+                    "30",
+                    "Rolling movement history window (default 600s)"
+                  )}
+                  {numField(
+                    "Sitting Hip-Knee Ratio",
+                    "sitting_hip_knee_ratio",
+                    "0.05",
+                    "Max (knee_y - hip_y) / torso_h for sitting"
+                  )}
+                  {numField(
+                    "Staff Proximity Radius (0-1)",
+                    "staff_proximity_radius",
+                    "0.02",
+                    "Normalized distance to reset unattended timer"
+                  )}
+                  {numField(
+                    "Pose Confidence",
+                    "pose_confidence",
+                    "0.05",
+                    "Keypoint & skeleton threshold (default 0.25)"
+                  )}
+                  {numField(
+                    "Dishware Confidence",
+                    "object_confidence",
+                    "0.05"
+                  )}
+                  {numField(
+                    "Zone Padding Ratio",
+                    "zone_padding_ratio",
+                    "0.05",
+                    "Expands table bounds (default 0.10) to catch hips tightly"
+                  )}
+                  {numField(
+                    "Auto-Detect Confidence",
+                    "furniture_detect_confidence",
+                    "0.02",
+                    "Low threshold (default 0.20) catches empty & tucked chairs"
+                  )}
+                  {numField(
+                    "Live Stream Max Timeout (s)",
+                    "live_stream_max_seconds",
+                    "30",
+                    "Auto-stops forgotten Watch Live tabs (default 300s)"
+                  )}
+                  {numField(
+                    "Head Clearance Ratio",
+                    "hand_raise_head_clearance_ratio",
+                    "0.05",
+                    "Min wrist distance from head/hair crown (default 0.28)"
+                  )}
+                  {numField(
+                    "Action Confidence Threshold",
+                    "action_confidence_threshold",
+                    "0.02",
+                    "ONNX temporal classifier threshold (default 0.62)"
+                  )}
+                  {numField(
+                    "Max Wrist Jitter",
+                    "max_wrist_jitter",
+                    "0.005",
+                    "Rejects hair fixing / scratching jitter (default 0.035)"
+                  )}
+                  {numField(
+                    "Sequence Window (frames)",
+                    "sequence_window_frames",
+                    "1",
+                    "Temporal sliding pose buffer length (default 10)"
+                  )}
+                  {numField(
+                    "Vacate Grace Timer (seconds)",
+                    "vacate_grace_seconds",
+                    "0.5",
+                    "Continuous 0-occupant hold before OCCUPIED -> EMPTY (default 12.0s)"
+                  )}
+                  {numField(
+                    "Dishware Scan Interval (seconds)",
+                    "dishware_interval_seconds",
+                    "0.5",
+                    "Decouples yolo11n dishware pass for ~2-3x faster FPS (default 4.0s)"
+                  )}
+                  {numField(
+                    "Staff Walk Distance (0-1+)",
+                    "staff_min_travel_norm",
+                    "0.05",
+                    "Neck/shoulder travel span over 20s to tag Waiter/Staff (default 0.35)"
+                  )}
+                  {numField(
+                    "Dwell Reset Grace (seconds)",
+                    "dwell_reset_grace_seconds",
+                    "0.5",
+                    "Leaning/flicker tolerance inside a seat without wiping dwell timer (default 2.5s)"
+                  )}
+                  {numField(
+                    "Staff Stationary Recovery (s)",
+                    "stationary_staff_recovery_seconds",
+                    "1.0",
+                    "Auto-clears single-zone STAFF glitch if sitting still for N sec (default 10.0s)"
+                  )}
+                  {numField(
+                    "Empty Baseline Capture (s)",
+                    "empty_baseline_seconds",
+                    "1.0",
+                    "Continuous EMPTY duration before locking static table props (default 15.0s)"
+                  )}
+                  {numField(
+                    "Baseline Prop Match Radius (0-1)",
+                    "baseline_prop_match_radius",
+                    "0.01",
+                    "Normalized radius to subtract pre-existing tissue/condiment props (default 0.06)"
+                  )}
+                  {numField(
+                    "Min Person Zone Overlap (0-1)",
+                    "min_person_zone_overlap",
+                    "0.05",
+                    "Min fraction of person bbox inside chair polygon to prevent adjacent-seat hijack (default 0.25)"
+                  )}
+                  <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+                    <input
+                      id="enable-hires-call-fallback"
+                      type="checkbox"
+                      checked={Boolean(form.enable_hires_call_fallback)}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev
+                            ? { ...prev, enable_hires_call_fallback: e.target.checked }
+                            : prev
+                        )
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <label htmlFor="enable-hires-call-fallback" className="cursor-pointer">
+                      <span className="block text-xs font-medium text-slate-200">
+                        Enable Hi-Res Occupied Seat Hand-Raise Fallback (yolo11s-pose crop)
+                      </span>
+                      <span className="block text-[11px] text-slate-500">
+                        Round-robin 320px crop verification on occupied seats when fast nano pose drops bent/OSD wrists
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div className="border-t border-slate-800 pt-4">
+                <h4 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Office Face Attendance &amp; HD Live Feed
+                </h4>
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  {numField(
+                    "Face Match Cosine Threshold",
+                    "face_match_threshold",
+                    "0.02",
+                    "ArcFace 512-D similarity cutoff (default 0.34; lower = more lenient, higher = stricter)"
+                  )}
+                  {numField(
+                    "Attendance Exit Grace (seconds)",
+                    "attendance_exit_grace_seconds",
+                    "10",
+                    "Mark exit_at after employee leaves camera view for N sec (default 600s)"
+                  )}
+                  {numField(
+                    "Face Re-Check Interval (seconds)",
+                    "attendance_recheck_seconds",
+                    "0.5",
+                    "Seconds between re-verifying already-locked tracks (default 3s)"
+                  )}
+                  {numField(
+                    "Doorway / Unlocked ROI Cooldown (s)",
+                    "face_roi_recheck_seconds",
+                    "0.05",
+                    "Fast head-ROI recheck interval for new/doorway tracks (default 0.25s for <1s lock)"
+                  )}
+                  {numField(
+                    "Min Face Size (px)",
+                    "face_min_pixel_size",
+                    "1",
+                    "Minimum face width for upscaled SCRFD + ArcFace extraction (default 14px for doorway range)"
+                  )}
+                  {numField(
+                    "Standing Ankle Span Ratio",
+                    "standing_ankle_span_ratio",
+                    "0.05",
+                    "Top-down ankle spread cutoff to classify tall walkers as Standing (default 0.75)"
+                  )}
+                  {numField(
+                    "Live Stream Max Width (px)",
+                    "live_stream_max_dim",
+                    "80",
+                    "Full HD resolution for Watch Live modal (default 1920px, max 2560px)"
+                  )}
+                  {numField(
+                    "Live Stream JPEG Quality",
+                    "live_stream_jpeg_quality",
+                    "1",
+                    "MJPEG encoding sharpness 50-98 (default 88 for crisp live clarity)"
+                  )}
+                  <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+                    <input
+                      id="live-stream-sharpening-toggle"
+                      type="checkbox"
+                      checked={Boolean(form.live_stream_sharpening)}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, live_stream_sharpening: e.target.checked } : prev
+                        )
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <label htmlFor="live-stream-sharpening-toggle" className="cursor-pointer">
+                      <span className="block text-xs font-medium text-slate-200">
+                        Enable Watch Live Crispness Filter (Edge-Preserving Unsharp Mask)
+                      </span>
+                      <span className="block text-[11px] text-slate-500">
+                        Sharpens preview clarity in Watch Live without modifying raw AI frames
+                      </span>
+                    </label>
+                  </div>
+                  <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+                    <input
+                      id="attendance-enabled-toggle"
+                      type="checkbox"
+                      checked={Boolean(form.attendance_enabled)}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, attendance_enabled: e.target.checked } : prev
+                        )
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <label htmlFor="attendance-enabled-toggle" className="cursor-pointer">
+                      <span className="block text-xs font-medium text-slate-200">
+                        Enable Real-Time Face Attendance &amp; Owner Arrival Alerts
+                      </span>
+                      <span className="block text-[11px] text-slate-500">
+                        Matches enrolled team &amp; cleaning photos against live CCTV via InsightFace SCRFD + ArcFace 512-D ONNX
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={saving}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <Save className="h-4 w-4" />
+                {saving ? "Saving..." : "Save & Sync Rules"}
+              </button>
+
+              <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h4 className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                      <BrainCircuit className="h-4 w-4 text-emerald-400" />
+                      Active Learning: ONNX Action Classifier
+                    </h4>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Fine-tunes models/action_classifier.onnx on anonymized Waiter
+                      &ldquo;False Alarm&rdquo; &amp; &ldquo;Mark Attended&rdquo; pose tensors.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={retraining}
+                    onClick={() => {
+                      setRetraining(true);
+                      setErrorMsg(null);
+                      void api
+                        .retrainActionModel()
+                        .then((res) => {
+                          setRetrainResult(res);
+                          setStatusMsg(
+                            `Retrained action_classifier.onnx (${(
+                              res.validation_accuracy * 100
+                            ).toFixed(1)}% val acc, ${
+                              res.feedback_negatives
+                            } false alarms, ${res.feedback_positives} verified calls).`
+                          );
+                        })
+                        .catch((err) => {
+                          setErrorMsg(
+                            err instanceof Error
+                              ? err.message
+                              : "Failed to retrain action model."
+                          );
+                        })
+                        .finally(() => setRetraining(false));
+                    }}
+                    className="rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-600/30 disabled:opacity-50"
+                  >
+                    {retraining ? "Retraining ONNX..." : "Retrain Action Model"}
+                  </button>
+                </div>
+                {retrainResult && (
+                  <div className="mt-2.5 text-[11px] text-slate-400">
+                    Samples: <strong className="text-slate-200">{retrainResult.trained_samples}</strong> •
+                    Val Accuracy:{" "}
+                    <strong className="text-emerald-300">
+                      {(retrainResult.validation_accuracy * 100).toFixed(1)}%
+                    </strong>{" "}
+                    • Vision Hot-Reloaded:{" "}
+                    <strong className="text-slate-200">
+                      {retrainResult.vision_reloaded ? "Yes" : "On Next Connect"}
+                    </strong>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </form>
+
+        {/* Camera Source Management */}
+        <div className="space-y-5">
+          <form
+            onSubmit={(e) => void handleAddCamera(e)}
+            className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-5"
+          >
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Video className="h-4 w-4 text-indigo-400" />
+              Add Camera / Video Source
+            </h3>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">
+                  Camera Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Patio Cam 2"
+                  value={newCamName}
+                  onChange={(e) => setNewCamName(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">
+                  Location
+                </label>
+                <input
+                  type="text"
+                  placeholder="Main Floor / Office"
+                  value={newCamLocation}
+                  onChange={(e) => setNewCamLocation(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">
+                RTSP URL, Webcam Index (0, 1), or MP4 Path
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="0  or  rtsp://user:pass@192.168.1.50:554/stream1  or  C:\videos\test.mp4"
+                value={newCamSource}
+                onChange={(e) => setNewCamSource(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={addingCam}
+              className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              <Plus className="h-4 w-4" />
+              {addingCam ? "Adding..." : "Add Camera Source"}
+            </button>
+          </form>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-white">
+              Configured Cameras ({cameras.length})
+            </h3>
+            <div className="space-y-2.5">
+              {cameras.map((cam) => (
+                <div
+                  key={cam.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950 p-3"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium text-white text-sm">
+                        {cam.name}
+                      </span>
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                        {cam.location}
+                      </span>
+                    </div>
+                    <div className="truncate text-xs text-slate-400">
+                      Source: <code>{cam.source}</code>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleCamera(cam)}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
+                        cam.enabled
+                          ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                          : "bg-slate-800 text-slate-400 border border-slate-700"
+                      }`}
+                    >
+                      {cam.enabled ? "Enabled" : "Disabled"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteCamera(cam.id)}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-400"
+                      title="Delete camera"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

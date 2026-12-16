@@ -1,0 +1,618 @@
+"""State-machine rule engine for zone occupancy, hand-raise calls, unattended alerts, and dirty tables."""
+
+import json
+from datetime import datetime, timezone
+from typing import Any, Optional
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.models import AlertEvent, AttendanceLog, Employee, SystemSettings, Zone, utcnow
+from app.schemas import (
+    AttendanceLogOut,
+    AttendanceObservation,
+    EmployeeOut,
+    KPIStatsOut,
+    UnassignedCallObservation,
+    ZoneObservation,
+    ZoneOut,
+)
+
+
+def zone_to_out(zone: Zone) -> ZoneOut:
+    """Convert ORM Zone model to ZoneOut schema."""
+    try:
+        points = json.loads(zone.points_json)
+    except (json.JSONDecodeError, TypeError):
+        points = []
+    try:
+        track_ids = json.loads(zone.active_track_ids_json)
+    except (json.JSONDecodeError, TypeError):
+        track_ids = []
+    return ZoneOut(
+        id=zone.id,
+        camera_id=zone.camera_id,
+        name=zone.name,
+        zone_type=zone.zone_type,
+        points=points,
+        state=zone.state,
+        state_changed_at=zone.state_changed_at,
+        occupied_since=zone.occupied_since,
+        last_staff_visit_at=zone.last_staff_visit_at,
+        calling_since=zone.calling_since,
+        dirty_since=zone.dirty_since,
+        occupant_count=zone.occupant_count,
+        dishware_count=zone.dishware_count,
+        active_track_ids=track_ids,
+        updated_at=zone.updated_at,
+    )
+
+
+def _resolve_active_alerts(
+    db: Session,
+    zone_id: int,
+    event_types: Optional[set[str]],
+    now: datetime,
+    resolved_by: str,
+    calling_feedback_label: Optional[str] = None,
+) -> list[AlertEvent]:
+    """Resolve active alerts on a zone and compute staff response time."""
+    query = db.query(AlertEvent).filter(
+        AlertEvent.zone_id == zone_id,
+        AlertEvent.status == "ACTIVE",
+    )
+    if event_types:
+        query = query.filter(AlertEvent.event_type.in_(list(event_types)))
+    active_alerts = query.all()
+    for alert in active_alerts:
+        alert.status = "RESOLVED"
+        alert.resolved_at = now
+        alert.resolved_by = resolved_by
+        alert.response_time_seconds = round(
+            max(0.0, (now - alert.created_at).total_seconds()), 2
+        )
+        if calling_feedback_label and alert.event_type == "CALLING_WAITER":
+            alert.feedback_label = calling_feedback_label
+    return active_alerts
+
+
+def _create_alert_if_missing(
+    db: Session,
+    zone: Zone,
+    event_type: str,
+    severity: str,
+    message: str,
+    now: datetime,
+    pose_sequence: Optional[list[list[list[float]]]] = None,
+) -> Optional[AlertEvent]:
+    """Create a new ACTIVE alert if one of the same type is not already active on this zone."""
+    existing = (
+        db.query(AlertEvent)
+        .filter(
+            AlertEvent.zone_id == zone.id,
+            AlertEvent.event_type == event_type,
+            AlertEvent.status == "ACTIVE",
+        )
+        .first()
+    )
+    if existing:
+        return None
+    alert = AlertEvent(
+        zone_id=zone.id,
+        zone_name=zone.name,
+        camera_id=zone.camera_id,
+        event_type=event_type,
+        severity=severity,
+        message=message,
+        status="ACTIVE",
+        created_at=now,
+        pose_sequence_json=json.dumps(pose_sequence) if pose_sequence is not None else None,
+    )
+    db.add(alert)
+    db.flush()
+    return alert
+
+
+def apply_zone_observation(
+    db: Session,
+    zone: Zone,
+    obs: ZoneObservation,
+    settings: SystemSettings,
+    now: Optional[datetime] = None,
+) -> tuple[bool, list[AlertEvent]]:
+    """Evaluate state transitions for a single zone given vision observations.
+
+    Returns (state_or_counts_changed, newly_created_alerts).
+    """
+    now = now or utcnow()
+    prev_state = zone.state
+    prev_occ = zone.occupant_count
+    prev_dish = zone.dishware_count
+    created_alerts: list[AlertEvent] = []
+
+    zone.occupant_count = obs.occupant_count
+    zone.dishware_count = obs.dishware_count
+    zone.active_track_ids_json = json.dumps(obs.active_track_ids)
+
+    # Track staff attendance when staff approaches an occupied zone
+    if obs.staff_present_near_zone and zone.state in {
+        "OCCUPIED",
+        "CALLING_WAITER",
+        "UNATTENDED_ALERT",
+    }:
+        zone.last_staff_visit_at = now
+        if zone.state == "UNATTENDED_ALERT":
+            _resolve_active_alerts(
+                db, zone.id, {"UNATTENDED_ALERT"}, now, resolved_by="Staff Auto-Detected"
+            )
+            zone.state = "OCCUPIED"
+            zone.state_changed_at = now
+
+    if obs.occupied_confirmed:
+        # Transition EMPTY or NEEDS_CLEANING -> OCCUPIED when guests sit down
+        if zone.state in {"EMPTY", "NEEDS_CLEANING"}:
+            _resolve_active_alerts(
+                db, zone.id, {"NEEDS_CLEANING"}, now, resolved_by="Auto-Cleared"
+            )
+            zone.state = "OCCUPIED"
+            zone.state_changed_at = now
+            zone.occupied_since = now
+            zone.last_staff_visit_at = None
+            zone.calling_since = None
+            zone.dirty_since = None
+
+        # Hand-raise detection inside an occupied zone
+        if obs.hand_raise_confirmed and zone.state in {"OCCUPIED", "UNATTENDED_ALERT"}:
+            _resolve_active_alerts(
+                db, zone.id, {"UNATTENDED_ALERT"}, now, resolved_by="Escalated to Hand Raise"
+            )
+            zone.state = "CALLING_WAITER"
+            zone.state_changed_at = now
+            zone.calling_since = now
+            alert = _create_alert_if_missing(
+                db,
+                zone,
+                event_type="CALLING_WAITER",
+                severity="critical",
+                message=f"{zone.name} is calling for a waiter (hand raise detected).",
+                now=now,
+                pose_sequence=obs.pose_sequence,
+            )
+            if alert:
+                created_alerts.append(alert)
+
+        # Unattended table check if no STAFF tracking ID has approached since occupied
+        elif zone.state == "OCCUPIED" and zone.occupied_since is not None:
+            if zone.last_staff_visit_at is None:
+                elapsed = (now - zone.occupied_since).total_seconds()
+                if elapsed >= settings.unattended_alert_seconds:
+                    zone.state = "UNATTENDED_ALERT"
+                    zone.state_changed_at = now
+                    alert = _create_alert_if_missing(
+                        db,
+                        zone,
+                        event_type="UNATTENDED_ALERT",
+                        severity="warning",
+                        message=f"{zone.name} unattended for {int(elapsed)}s without staff visit.",
+                        now=now,
+                    )
+                    if alert:
+                        created_alerts.append(alert)
+
+    else:
+        # Zone is currently unoccupied
+        if zone.state in {"OCCUPIED", "CALLING_WAITER", "UNATTENDED_ALERT"}:
+            _resolve_active_alerts(
+                db,
+                zone.id,
+                {"CALLING_WAITER", "UNATTENDED_ALERT"},
+                now,
+                resolved_by="Guests Vacated",
+            )
+            zone.occupied_since = None
+            zone.last_staff_visit_at = None
+            zone.calling_since = None
+
+            if obs.dishware_count > 0:
+                zone.state = "NEEDS_CLEANING"
+                zone.state_changed_at = now
+                zone.dirty_since = now
+                if settings.dirty_table_alert_seconds <= 0:
+                    alert = _create_alert_if_missing(
+                        db,
+                        zone,
+                        event_type="NEEDS_CLEANING",
+                        severity="warning",
+                        message=f"{zone.name} vacated with {obs.dishware_count} dishware item(s) remaining.",
+                        now=now,
+                    )
+                    if alert:
+                        created_alerts.append(alert)
+            else:
+                zone.state = "EMPTY"
+                zone.state_changed_at = now
+                zone.dirty_since = None
+
+        elif zone.state == "NEEDS_CLEANING":
+            if obs.dishware_count == 0:
+                _resolve_active_alerts(
+                    db, zone.id, {"NEEDS_CLEANING"}, now, resolved_by="Table Cleared"
+                )
+                zone.state = "EMPTY"
+                zone.state_changed_at = now
+                zone.dirty_since = None
+            elif zone.dirty_since is not None:
+                dirty_elapsed = (now - zone.dirty_since).total_seconds()
+                if dirty_elapsed >= settings.dirty_table_alert_seconds:
+                    alert = _create_alert_if_missing(
+                        db,
+                        zone,
+                        event_type="NEEDS_CLEANING",
+                        severity="warning",
+                        message=f"{zone.name} has needed cleaning for {int(dirty_elapsed)}s ({obs.dishware_count} items).",
+                        now=now,
+                    )
+                    if alert:
+                        created_alerts.append(alert)
+
+    zone.updated_at = now
+    changed = (
+        zone.state != prev_state
+        or zone.occupant_count != prev_occ
+        or zone.dishware_count != prev_dish
+        or len(created_alerts) > 0
+    )
+    return changed, created_alerts
+
+
+def mark_zone_attended(
+    db: Session,
+    zone: Zone,
+    resolved_by: str = "Waiter",
+    now: Optional[datetime] = None,
+    is_false_alarm: bool = False,
+) -> tuple[Zone, list[AlertEvent]]:
+    """Mark a zone as attended/cleaned or flagged as false alarm for active learning."""
+    now = now or utcnow()
+    feedback_label = "grooming_or_phone" if is_false_alarm else "calling_waiter"
+    resolved_label = f"{resolved_by} (False Alarm)" if is_false_alarm else resolved_by
+    resolved = _resolve_active_alerts(
+        db,
+        zone.id,
+        None,
+        now,
+        resolved_by=resolved_label,
+        calling_feedback_label=feedback_label,
+    )
+
+    if zone.state == "NEEDS_CLEANING":
+        zone.state = "EMPTY"
+        zone.dirty_since = None
+        zone.dishware_count = 0
+    elif zone.state in {"CALLING_WAITER", "UNATTENDED_ALERT"}:
+        zone.state = "OCCUPIED" if zone.occupant_count > 0 else "EMPTY"
+        if not is_false_alarm:
+            zone.last_staff_visit_at = now
+        zone.calling_since = None
+    elif zone.state == "OCCUPIED" and not is_false_alarm:
+        zone.last_staff_visit_at = now
+
+    zone.state_changed_at = now
+    zone.updated_at = now
+    db.commit()
+    db.refresh(zone)
+    return zone, resolved
+
+
+def compute_daily_kpis(db: Session) -> KPIStatsOut:
+    """Compute today's operational KPIs from persisted zones and alerts."""
+    today_start = datetime.now(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0, tzinfo=None
+    )
+
+    total_hand_raises = (
+        db.query(func.count(AlertEvent.id))
+        .filter(
+            AlertEvent.event_type == "CALLING_WAITER",
+            AlertEvent.created_at >= today_start,
+            (AlertEvent.feedback_label.is_(None) | (AlertEvent.feedback_label != "grooming_or_phone")),
+        )
+        .scalar()
+        or 0
+    )
+
+    avg_resp, max_resp = (
+        db.query(
+            func.avg(AlertEvent.response_time_seconds),
+            func.max(AlertEvent.response_time_seconds),
+        )
+        .filter(
+            AlertEvent.status == "RESOLVED",
+            AlertEvent.response_time_seconds.isnot(None),
+            AlertEvent.created_at >= today_start,
+        )
+        .one()
+    )
+
+    active_alerts_count = (
+        db.query(func.count(AlertEvent.id))
+        .filter(AlertEvent.status == "ACTIVE")
+        .scalar()
+        or 0
+    )
+
+    zones = db.query(Zone).filter(Zone.zone_type != "walkway").all()
+    total_zones_count = len(zones)
+    occupied_zones_count = sum(
+        1 for z in zones if z.state in {"OCCUPIED", "CALLING_WAITER", "UNATTENDED_ALERT"}
+    )
+    needs_cleaning_count = sum(1 for z in zones if z.state == "NEEDS_CLEANING")
+
+    return KPIStatsOut(
+        total_hand_raises=int(total_hand_raises),
+        avg_response_time_seconds=round(float(avg_resp), 2) if avg_resp is not None else None,
+        slowest_response_time_seconds=round(float(max_resp), 2) if max_resp is not None else None,
+        active_alerts_count=int(active_alerts_count),
+        occupied_zones_count=occupied_zones_count,
+        total_zones_count=total_zones_count,
+        needs_cleaning_count=needs_cleaning_count,
+    )
+
+
+def employee_to_out(emp: Employee) -> EmployeeOut:
+    try:
+        embs = json.loads(emp.face_embeddings_json)
+    except (json.JSONDecodeError, TypeError):
+        embs = []
+    try:
+        thumbs = json.loads(emp.photo_thumbnails_json)
+    except (json.JSONDecodeError, TypeError):
+        thumbs = []
+    return EmployeeOut(
+        id=emp.id,
+        name=emp.name,
+        role=emp.role,
+        department=emp.department,
+        shift_start_time=emp.shift_start_time,
+        shift_end_time=emp.shift_end_time,
+        grace_minutes=emp.grace_minutes,
+        notify_owner_on_arrival=emp.notify_owner_on_arrival,
+        active=emp.active,
+        enrolled_photo_count=len(embs),
+        photo_thumbnails=thumbs,
+        created_at=emp.created_at,
+        updated_at=emp.updated_at,
+    )
+
+
+def attendance_to_out(log: AttendanceLog, emp: Employee) -> AttendanceLogOut:
+    active_sec = (
+        max(0.0, (log.last_seen_at - log.active_session_start).total_seconds())
+        if log.is_currently_present
+        else 0.0
+    )
+    total_mins = round((log.accumulated_seconds + active_sec) / 60.0, 1)
+    return AttendanceLogOut(
+        id=log.id,
+        employee_id=log.employee_id,
+        employee_name=emp.name,
+        employee_role=emp.role,
+        department=emp.department,
+        shift_start_time=emp.shift_start_time,
+        date_str=log.date_str,
+        camera_id=log.camera_id,
+        first_seen_at=log.first_seen_at,
+        last_seen_at=log.last_seen_at,
+        exit_at=log.exit_at,
+        is_currently_present=log.is_currently_present,
+        visit_count=log.visit_count,
+        status=log.status,
+        late_minutes=log.late_minutes,
+        total_present_minutes=total_mins,
+        match_confidence=round(log.match_confidence, 3),
+        owner_notified=log.owner_notified,
+    )
+
+
+def process_attendance_observations(
+    db: Session,
+    camera_id: int,
+    observations: list[AttendanceObservation],
+    settings: SystemSettings,
+    now: Optional[datetime] = None,
+    local_now_override: Optional[datetime] = None,
+) -> tuple[bool, list[AlertEvent]]:
+    """Update daily employee/cleaning arrival, continuous presence, and automatic exit logs."""
+    if not settings.attendance_enabled:
+        return False, []
+
+    now = now or utcnow()
+    local_now = local_now_override or now.replace(tzinfo=timezone.utc).astimezone()
+    date_str = local_now.strftime("%Y-%m-%d")
+
+    created_alerts: list[AlertEvent] = []
+    changed = False
+    seen_emp_ids: set[int] = set()
+
+    if observations:
+        obs_by_emp = {o.employee_id: o for o in observations}
+        emps_map = {
+            e.id: e
+            for e in db.query(Employee)
+            .filter(Employee.id.in_(list(obs_by_emp.keys())), Employee.active.is_(True))
+            .all()
+        }
+        existing_logs = {
+            row.employee_id: row
+            for row in db.query(AttendanceLog)
+            .filter(
+                AttendanceLog.date_str == date_str,
+                AttendanceLog.employee_id.in_(list(emps_map.keys())),
+            )
+            .all()
+        }
+
+        for emp_id, obs in obs_by_emp.items():
+            emp = emps_map.get(emp_id)
+            if emp is None:
+                continue
+            seen_emp_ids.add(emp_id)
+            log = existing_logs.get(emp_id)
+
+            if log is None:
+                try:
+                    hh_str, mm_str = emp.shift_start_time.split(":")
+                    shift_dt = local_now.replace(
+                        hour=int(hh_str), minute=int(mm_str), second=0, microsecond=0
+                    )
+                except Exception:
+                    shift_dt = local_now.replace(hour=10, minute=0, second=0, microsecond=0)
+
+                delta_mins = int((local_now - shift_dt).total_seconds() // 60)
+                if delta_mins > emp.grace_minutes:
+                    status = "LATE"
+                    late_mins = delta_mins
+                elif delta_mins < -15:
+                    status = "EARLY"
+                    late_mins = 0
+                else:
+                    status = "ON_TIME"
+                    late_mins = max(0, delta_mins)
+
+                log = AttendanceLog(
+                    employee_id=emp.id,
+                    date_str=date_str,
+                    camera_id=camera_id,
+                    first_seen_at=now,
+                    last_seen_at=now,
+                    active_session_start=now,
+                    exit_at=None,
+                    accumulated_seconds=0.0,
+                    is_currently_present=True,
+                    visit_count=1,
+                    status=status,
+                    late_minutes=late_mins,
+                    match_confidence=float(obs.confidence),
+                    owner_notified=bool(emp.notify_owner_on_arrival),
+                )
+                db.add(log)
+                changed = True
+
+                if emp.notify_owner_on_arrival:
+                    time_str = local_now.strftime("%I:%M %p").lstrip("0")
+                    role_tag = " (Cleaning)" if emp.role == "cleaning" else ""
+                    if status == "LATE":
+                        msg = f"{emp.name}{role_tag} reached office LATE at {time_str} (+{late_mins}m past {emp.shift_start_time})."
+                        sev = "warning"
+                    else:
+                        msg = f"{emp.name}{role_tag} has reached office at {time_str} ({status.replace('_', ' ')})."
+                        sev = "info"
+                    alert = AlertEvent(
+                        zone_id=None,
+                        zone_name=f"{emp.role.title()} Arrival",
+                        camera_id=camera_id,
+                        event_type="EMPLOYEE_ARRIVED",
+                        severity=sev,
+                        message=msg,
+                        status="ACTIVE",
+                        created_at=now,
+                    )
+                    db.add(alert)
+                    created_alerts.append(alert)
+            else:
+                if not log.is_currently_present:
+                    log.is_currently_present = True
+                    log.active_session_start = now
+                    log.exit_at = None
+                    log.visit_count += 1
+                    changed = True
+                log.last_seen_at = now
+                log.camera_id = camera_id
+                if float(obs.confidence) > log.match_confidence:
+                    log.match_confidence = float(obs.confidence)
+                log.updated_at = now
+
+    # Check active present records for automatic exit after attendance_exit_grace_seconds
+    exit_grace = max(5.0, float(settings.attendance_exit_grace_seconds))
+    present_rows = (
+        db.query(AttendanceLog)
+        .filter(
+            AttendanceLog.date_str == date_str,
+            AttendanceLog.is_currently_present.is_(True),
+        )
+        .all()
+    )
+    for row in present_rows:
+        if row.employee_id in seen_emp_ids:
+            continue
+        absent_sec = (now - row.last_seen_at).total_seconds()
+        if absent_sec >= exit_grace:
+            row.accumulated_seconds += max(0.0, (row.last_seen_at - row.active_session_start).total_seconds())
+            row.is_currently_present = False
+            row.exit_at = row.last_seen_at
+            row.updated_at = now
+            changed = True
+
+    if created_alerts or changed or seen_emp_ids:
+        db.commit()
+        for alert in created_alerts:
+            db.refresh(alert)
+
+    return changed, created_alerts
+
+
+def process_unassigned_call_alerts(
+    db: Session,
+    camera_id: int,
+    camera_name: str,
+    calls: list[UnassignedCallObservation],
+    now: Optional[datetime] = None,
+) -> list[AlertEvent]:
+    """Create a deduplicated CALLING_WAITER alert when no table zones exist on the camera."""
+    if not calls:
+        return []
+    has_zones = (
+        db.query(Zone.id)
+        .filter(Zone.camera_id == camera_id, Zone.zone_type != "walkway")
+        .first()
+        is not None
+    )
+    if has_zones:
+        return []
+    now = now or utcnow()
+    existing = (
+        db.query(AlertEvent)
+        .filter(
+            AlertEvent.camera_id == camera_id,
+            AlertEvent.zone_id.is_(None),
+            AlertEvent.event_type == "CALLING_WAITER",
+            AlertEvent.status == "ACTIVE",
+        )
+        .order_by(AlertEvent.created_at.desc())
+        .first()
+    )
+    if existing:
+        age_sec = (now - existing.created_at).total_seconds()
+        if age_sec < 45.0:
+            return []
+        # Auto-resolve stale un-zoned floor call (>45s old) so fresh hand raises always fire live alerts
+        existing.status = "RESOLVED"
+        existing.resolved_at = now
+        existing.resolved_by = "Auto-Refreshed"
+
+    call = calls[0]
+    pose_json = json.dumps(call.pose_sequence) if call.pose_sequence else None
+    alert = AlertEvent(
+        zone_id=None,
+        zone_name=f"{camera_name} (Floor Call)",
+        camera_id=camera_id,
+        event_type="CALLING_WAITER",
+        severity="critical",
+        message=f"{camera_name} detected hand raise (Track #{call.track_id}). Draw zones on /calibrate for seat names.",
+        status="ACTIVE",
+        pose_sequence_json=pose_json,
+        created_at=now,
+    )
+    db.add(alert)
+    db.commit()
+    db.refresh(alert)
+    return [alert]

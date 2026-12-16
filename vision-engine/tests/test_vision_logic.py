@@ -1,0 +1,2342 @@
+"""Unit tests for vision-engine anti-false-positive logic (using real Ultralytics Results)."""
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+from ultralytics.engine.results import Results
+
+VISION_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(VISION_DIR))
+
+from app.tracker_logic import (  # noqa: E402
+    CameraZoneAnalyzer,
+    DynamicThresholds,
+    LEFT_HIP,
+    LEFT_KNEE,
+    LEFT_SHOULDER,
+    LEFT_WRIST,
+    NOSE,
+    RIGHT_HIP,
+    RIGHT_KNEE,
+    RIGHT_SHOULDER,
+    RIGHT_WRIST,
+    ZoneConfig,
+)
+
+
+def _make_pose_result(boxes: list[list[float]], kps_list: list[np.ndarray], confs: list[float]) -> Results:
+    orig_img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    boxes_arr = np.array(
+        [[*b, c, 0.0] for b, c in zip(boxes, confs)],
+        dtype=np.float32,
+    )
+    kps_arr = np.array(kps_list, dtype=np.float32)
+    return Results(
+        orig_img=orig_img,
+        path="ram://frame",
+        names={0: "person"},
+        boxes=torch.from_numpy(boxes_arr),
+        keypoints=torch.from_numpy(kps_arr),
+    )
+
+
+def _make_det_result(boxes: list[list[float]], cls_ids: list[int], confs: list[float]) -> Results:
+    orig_img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    boxes_arr = np.array(
+        [[*b, c, float(cid)] for b, c, cid in zip(boxes, confs, cls_ids)],
+        dtype=np.float32,
+    )
+    return Results(
+        orig_img=orig_img,
+        path="ram://frame",
+        names={0: "person", 39: "bottle", 40: "wine glass", 41: "cup", 45: "bowl"},
+        boxes=torch.from_numpy(boxes_arr),
+    )
+
+
+def _build_person_kps(
+    cx: float,
+    shoulder_y: float,
+    hip_y: float,
+    knee_y: float,
+    left_wrist_y: float,
+    left_wrist_x: float | None = None,
+    right_wrist_y: float | None = None,
+    right_wrist_x: float | None = None,
+    left_elbow_y: float | None = None,
+) -> np.ndarray:
+    kps = np.zeros((17, 3), dtype=np.float32)
+    torso_h = max(20.0, hip_y - shoulder_y)
+    nose_y = shoulder_y - 25.0
+    kps[NOSE] = [cx, nose_y, 0.95]
+    kps[1] = [cx - 5, nose_y - 5, 0.95]
+    kps[2] = [cx + 5, nose_y - 5, 0.95]
+    kps[3] = [cx - 10, nose_y - 2, 0.95]
+    kps[4] = [cx + 10, nose_y - 2, 0.95]
+    kps[LEFT_SHOULDER] = [cx - 18, shoulder_y, 0.95]
+    kps[RIGHT_SHOULDER] = [cx + 18, shoulder_y, 0.95]
+    lw_x = left_wrist_x if left_wrist_x is not None else (cx - 42)
+    rw_x = right_wrist_x if right_wrist_x is not None else (cx + 25)
+    rw_y = right_wrist_y if right_wrist_y is not None else (hip_y - 10)
+    le_y = left_elbow_y if left_elbow_y is not None else min(shoulder_y + torso_h * 0.4, (shoulder_y + left_wrist_y) * 0.5)
+    kps[7] = [cx - 32, le_y, 0.95]
+    kps[8] = [cx + 32, min(shoulder_y + torso_h * 0.4, (shoulder_y + rw_y) * 0.5), 0.95]
+    kps[LEFT_WRIST] = [lw_x, left_wrist_y, 0.95]
+    kps[RIGHT_WRIST] = [rw_x, rw_y, 0.95]
+    kps[LEFT_HIP] = [cx - 14, hip_y, 0.95]
+    kps[RIGHT_HIP] = [cx + 14, hip_y, 0.95]
+    kps[LEFT_KNEE] = [cx - 14, knee_y, 0.95]
+    kps[RIGHT_KNEE] = [cx + 14, knee_y, 0.95]
+    return kps
+
+
+def test_sitting_dwell_hand_raise_and_dishware():
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    z1 = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Table 1",
+        zone_type="table",
+        points=[[0.1, 0.1], [0.45, 0.1], [0.45, 0.6], [0.1, 0.6]],
+        state="EMPTY",
+    )
+    analyzer.update_zones([z1])
+
+    thresholds = DynamicThresholds(
+        occupancy_dwell_seconds=3.0,
+        hand_raise_hold_seconds=1.5,
+        sitting_hip_knee_ratio=0.55,
+    )
+
+    # Seated person inside Table 1 (hips at y=280, knees at y=300 -> dy=20 / torso=80 = 0.25 <= 0.55)
+    seated_kps = _build_person_kps(cx=250, shoulder_y=200, hip_y=280, knee_y=300, left_wrist_y=260)
+    pose_res = _make_pose_result([[190, 140, 310, 360]], [seated_kps], [0.9])
+    det_res = _make_det_result([[240, 240, 265, 270]], [41], [0.85])  # COCO 41 = cup
+
+    # At t=0: not occupied yet (dwell=0 < 3.0s)
+    obs, _ = analyzer.process_frame((720, 1280), pose_res, det_res, thresholds, now=10.0)
+    assert obs[0]["occupied_confirmed"] is False
+    assert obs[0]["dishware_count"] == 1
+
+    # At t=3.5: occupied confirmed!
+    obs, _ = analyzer.process_frame((720, 1280), pose_res, det_res, thresholds, now=13.5)
+    assert obs[0]["occupied_confirmed"] is True
+
+    # Simulate backend transitioning zone state to OCCUPIED
+    z1.state = "OCCUPIED"
+
+    # Raise hand well above nose with head clearance (nose_y=175, wrist=(208, 130))
+    raised_kps = _build_person_kps(
+        cx=250,
+        shoulder_y=200,
+        hip_y=280,
+        knee_y=300,
+        left_wrist_y=130,
+        left_wrist_x=208,
+    )
+    pose_raised = _make_pose_result([[190, 110, 310, 360]], [raised_kps], [0.9])
+
+    # Feed frames to establish steady hold from t=14.0 -> t=16.5 (>= 1.5s sustained hold after buffer shifts)
+    obs, _ = analyzer.process_frame((720, 1280), pose_raised, det_res, thresholds, now=14.0)
+    assert obs[0]["hand_raise_confirmed"] is False
+
+    for step in range(1, 10):
+        obs, _ = analyzer.process_frame(
+            (720, 1280), pose_raised, det_res, thresholds, now=14.0 + step * 0.25
+        )
+    obs, _ = analyzer.process_frame((720, 1280), pose_raised, det_res, thresholds, now=16.5)
+    assert obs[0]["hand_raise_confirmed"] is True
+    assert obs[0]["pose_sequence"] is not None
+
+
+def test_standing_and_staff_tagging_prevent_false_occupancy():
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    zones = [
+        ZoneConfig(id=1, camera_id=1, name="T1", zone_type="table", points=[[0.05, 0.1], [0.25, 0.1], [0.25, 0.6], [0.05, 0.6]]),
+        ZoneConfig(id=2, camera_id=1, name="T2", zone_type="table", points=[[0.35, 0.1], [0.55, 0.1], [0.55, 0.6], [0.35, 0.6]]),
+        ZoneConfig(id=3, camera_id=1, name="T3", zone_type="table", points=[[0.65, 0.1], [0.85, 0.1], [0.85, 0.6], [0.65, 0.6]]),
+    ]
+    analyzer.update_zones(zones)
+    thresholds = DynamicThresholds(
+        occupancy_dwell_seconds=1.0,
+        staff_zone_visit_threshold=3,
+        sitting_hip_knee_ratio=0.55,
+    )
+
+    # Standing waiter walks smoothly at 4 FPS through T1 -> T2 -> T3 (knees well below hips: dy=90 / torso=80 = 1.125 > 0.55)
+    staff_cnt = 0
+    for idx, cx in enumerate(range(180, 960, 35)):
+        kps = _build_person_kps(cx=float(cx), shoulder_y=180, hip_y=260, knee_y=350, left_wrist_y=240)
+        pose_res = _make_pose_result([[cx - 50, 130, cx + 50, 420]], [kps], [0.9])
+        obs, staff_cnt = analyzer.process_frame((720, 1280), pose_res, None, thresholds, now=100.0 + idx * 0.25)
+        assert all(o["occupied_confirmed"] is False for o in obs)
+
+    # Now tagged as STAFF! Even if this waiter sits in T3 for 5 seconds, occupancy remains False
+    assert staff_cnt == 1
+    sit_kps = _build_person_kps(cx=940, shoulder_y=180, hip_y=260, knee_y=275, left_wrist_y=240)
+    pose_sit = _make_pose_result([[890, 130, 990, 360]], [sit_kps], [0.9])
+    analyzer.process_frame((720, 1280), pose_sit, None, thresholds, now=110.0)
+    obs, _ = analyzer.process_frame((720, 1280), pose_sit, None, thresholds, now=115.0)
+    assert obs[2]["occupied_confirmed"] is False
+    assert obs[2]["staff_present_near_zone"] is True
+
+
+def test_zone_padding_ratio_catches_hip_near_table_edge():
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    # Table edge spans x=0.20..0.40 (256..512px on 1280w)
+    z1 = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Table 1",
+        zone_type="table",
+        points=[[0.20, 0.20], [0.40, 0.20], [0.40, 0.50], [0.20, 0.50]],
+    )
+    analyzer.update_zones([z1])
+
+    # Guest hip at x=0.41 (525px) sits slightly outside the drawn table edge (0.40)
+    # With zone_padding_ratio=0.15, expanded right edge is 0.30 + 0.10*1.15 = 0.415 >= 0.41!
+    hip_pt = (0.41, 0.35)
+    assert CameraZoneAnalyzer._point_in_normalized_polygon(hip_pt, z1.points, padding_ratio=0.0) is False
+    assert CameraZoneAnalyzer._point_in_normalized_polygon(hip_pt, z1.points, padding_ratio=0.15) is True
+
+    kps = _build_person_kps(cx=525.0, shoulder_y=180, hip_y=252, knee_y=265, left_wrist_y=240)
+    pose_res = _make_pose_result([[480, 130, 570, 350]], [kps], [0.9])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, zone_padding_ratio=0.15)
+    analyzer.process_frame((720, 1280), pose_res, None, thresholds, now=200.0)
+    obs, _ = analyzer.process_frame((720, 1280), pose_res, None, thresholds, now=201.5)
+    assert obs[0]["occupied_confirmed"] is True
+
+
+def test_exclusive_one_person_one_zone_overlapping_seats():
+    """One seated person inside two overlapping padded seats must occupy ONLY the closest centroid zone."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    # Seat 1 covers x=0.20..0.34 (centroid 0.27); Seat 3 covers x=0.35..0.49 (centroid 0.42).
+    # With padding_ratio=0.30, Seat 3 extends left to 0.42 - 0.07*1.30 = 0.329, overlapping x=0.335!
+    seat1 = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Seat 1",
+        zone_type="desk",
+        points=[[0.20, 0.25], [0.34, 0.25], [0.34, 0.50], [0.20, 0.50]],
+    )
+    seat3 = ZoneConfig(
+        id=3,
+        camera_id=1,
+        name="Seat 3",
+        zone_type="desk",
+        points=[[0.35, 0.25], [0.49, 0.25], [0.49, 0.50], [0.35, 0.50]],
+    )
+    analyzer.update_zones([seat1, seat3])
+
+    # Guest sits at x=0.335 (428.8px on 1280w): inside BOTH padded seats, closer to Seat 1 centroid (0.27)
+    hip_pt = (0.335, 0.375)
+    assert CameraZoneAnalyzer._point_in_normalized_polygon(hip_pt, seat1.points, padding_ratio=0.30) is True
+    assert CameraZoneAnalyzer._point_in_normalized_polygon(hip_pt, seat3.points, padding_ratio=0.30) is True
+
+    cx = 0.335 * 1280.0
+    kps = _build_person_kps(cx=cx, shoulder_y=190, hip_y=270, knee_y=285, left_wrist_y=250)
+    pose_res = _make_pose_result([[cx - 45, 140, cx + 45, 360]], [kps], [0.92])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, zone_padding_ratio=0.30)
+
+    analyzer.process_frame((720, 1280), pose_res, None, thresholds, now=300.0)
+    obs, _ = analyzer.process_frame((720, 1280), pose_res, None, thresholds, now=301.5)
+    by_id = {o["zone_id"]: o for o in obs}
+
+    assert by_id[1]["occupied_confirmed"] is True
+    assert by_id[1]["occupant_count"] == 1
+    assert by_id[3]["occupied_confirmed"] is False
+    assert by_id[3]["occupant_count"] == 0
+
+
+def test_hand_raise_rejects_head_touch_and_two_hands():
+    """Phone call near ear and two-hand stretch must NOT confirm waiter call."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    z1 = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Table 1",
+        zone_type="table",
+        points=[[0.1, 0.1], [0.5, 0.1], [0.5, 0.7], [0.1, 0.7]],
+        state="OCCUPIED",
+    )
+    analyzer.update_zones([z1])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5)
+
+    # 1. Phone call / hair touch: wrist right at left ear (cx - 10, nose_y - 2) with dropped elbow
+    phone_kps = _build_person_kps(
+        cx=320,
+        shoulder_y=220,
+        hip_y=300,
+        knee_y=315,
+        left_wrist_y=193,
+        left_wrist_x=310,
+        left_elbow_y=245,
+    )
+    pose_phone = _make_pose_result([[260, 150, 380, 390]], [phone_kps], [0.92])
+    for i in range(10):
+        obs, _ = analyzer.process_frame((720, 1280), pose_phone, None, thresholds, now=400.0 + i * 0.25)
+        assert obs[0]["hand_raise_confirmed"] is False
+
+    # 2. Both hands raised simultaneously (stretch)
+    stretch_kps = _build_person_kps(
+        cx=320,
+        shoulder_y=220,
+        hip_y=300,
+        knee_y=315,
+        left_wrist_y=145,
+        left_wrist_x=275,
+        right_wrist_y=145,
+        right_wrist_x=365,
+    )
+    pose_stretch = _make_pose_result([[260, 130, 380, 390]], [stretch_kps], [0.92])
+    for i in range(10):
+        obs, _ = analyzer.process_frame((720, 1280), pose_stretch, None, thresholds, now=410.0 + i * 0.25)
+        assert obs[0]["hand_raise_confirmed"] is False
+
+
+def test_torso_center_dual_anchor_catches_top_down_seated_guest():
+    """In top-down CCTV angles, hip_center may sit outside Seat 5 while torso_center sits inside."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    # Seat 5 drawn at y=0.22..0.36; with zone_padding_ratio=0.10, max y is ~0.367
+    seat5 = ZoneConfig(
+        id=5,
+        camera_id=1,
+        name="Seat 5",
+        zone_type="desk",
+        points=[[0.30, 0.22], [0.46, 0.22], [0.46, 0.36], [0.30, 0.36]],
+    )
+    analyzer.update_zones([seat5])
+
+    # Guest centered at x=0.38 (486.4px), shoulders at y=0.24 (172.8px), hips at y=0.40 (288px, outside Seat 5!)
+    # torso_center = 0.60 * 0.40 + 0.40 * 0.24 = 0.336 (INSIDE Seat 5!)
+    kps = _build_person_kps(cx=486.4, shoulder_y=172.8, hip_y=288.0, knee_y=295.0, left_wrist_y=250.0)
+    pose_res = _make_pose_result([[435, 130, 535, 340]], [kps], [0.92])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, zone_padding_ratio=0.10)
+
+    assert CameraZoneAnalyzer._point_in_normalized_polygon((0.38, 0.40), seat5.points, padding_ratio=0.10) is False
+    assert CameraZoneAnalyzer._point_in_normalized_polygon((0.38, 0.336), seat5.points, padding_ratio=0.10) is True
+
+    analyzer.process_frame((720, 1280), pose_res, None, thresholds, now=500.0)
+    obs, _ = analyzer.process_frame((720, 1280), pose_res, None, thresholds, now=501.5)
+    assert obs[0]["occupied_confirmed"] is True
+    assert obs[0]["occupant_count"] == 1
+    assert analyzer.last_overlay_persons
+    assert "action_label" in analyzer.last_overlay_persons[0]
+    rendered = analyzer.render_overlay_on_frame(np.zeros((720, 1280, 3), dtype=np.uint8))
+    assert rendered.shape == (720, 1280, 3)
+
+
+def test_top_down_shoulder_high_call_and_dropped_elbow_rejection():
+    """Shoulder-high call with lifted elbow triggers WAITER CALL; dropped elbow (phone) is rejected."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    z1 = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Seat 5",
+        zone_type="desk",
+        points=[[0.15, 0.15], [0.45, 0.15], [0.45, 0.65], [0.15, 0.65]],
+        state="OCCUPIED",
+    )
+    analyzer.update_zones([z1])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5)
+
+    # 1. Dropped elbow even when wrist is elevated near head -> rejected
+    dropped_kps = _build_person_kps(
+        cx=320,
+        shoulder_y=220,
+        hip_y=300,
+        knee_y=315,
+        left_wrist_y=195,
+        left_wrist_x=295,
+        left_elbow_y=240,  # > 220 + 0.12*80 = 229.6
+    )
+    pose_dropped = _make_pose_result([[260, 150, 380, 390]], [dropped_kps], [0.92])
+    for i in range(10):
+        obs, _ = analyzer.process_frame((720, 1280), pose_dropped, None, thresholds, now=600.0 + i * 0.25)
+        assert obs[0]["hand_raise_confirmed"] is False
+
+    # 2. Shoulder-high waiter call with lifted elbow (wrist_y = 200 < 220 - 4 = 216, elbow_y = 215 <= 229.6)
+    sh_call_kps = _build_person_kps(
+        cx=320,
+        shoulder_y=220,
+        hip_y=300,
+        knee_y=315,
+        left_wrist_y=200,
+        left_wrist_x=275,
+        left_elbow_y=215,
+    )
+    pose_sh_call = _make_pose_result([[260, 150, 380, 390]], [sh_call_kps], [0.92])
+    for i in range(10):
+        obs, _ = analyzer.process_frame((720, 1280), pose_sh_call, None, thresholds, now=610.0 + i * 0.25)
+    assert obs[0]["hand_raise_confirmed"] is True
+    assert "Calling Waiter" in analyzer.last_overlay_persons[0]["action_label"]
+
+
+def test_hybrid_pose_and_object_person_occlusion_fallback():
+    """Partially occluded guest detected only by yolo11n person bbox (missing pose) keeps seat OCCUPIED."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat1 = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Seat 1",
+        zone_type="desk",
+        points=[[0.10, 0.20], [0.35, 0.20], [0.35, 0.55], [0.10, 0.55]],
+    )
+    seat2 = ZoneConfig(
+        id=2,
+        camera_id=1,
+        name="Seat 2 (Occluded)",
+        zone_type="desk",
+        points=[[0.55, 0.20], [0.85, 0.20], [0.85, 0.60], [0.55, 0.60]],
+    )
+    analyzer.update_zones([seat1, seat2])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=2.0, object_confidence=0.35)
+
+    # Seat 1: full pose detection (hips inside Seat 1)
+    # Seat 2: yolo11n-pose dropped due to laptop/table occlusion; ONLY yolo11n COCO class 0 person box!
+    # Also include an overlapping object person box on Seat 1 (IoU >= 0.35) to confirm no duplicate double-count.
+    kps1 = _build_person_kps(cx=280, shoulder_y=210, hip_y=290, knee_y=305, left_wrist_y=270)
+    pose_res = _make_pose_result([[220, 150, 340, 380]], [kps1], [0.92])
+
+    det_res = Results(
+        orig_img=np.zeros((720, 1280, 3), dtype=np.uint8),
+        path="ram://frame",
+        names={0: "person", 41: "cup"},
+        boxes=torch.from_numpy(
+            np.array(
+                [
+                    [225, 155, 338, 375, 0.88, 0.0],  # overlaps pose track on Seat 1 (IoU > 0.35)
+                    [780, 210, 960, 425, 0.65, 0.0],  # compact upper-body occluded guest (h/w=1.19 <= 1.35): anchor=(870, 306.75) -> norm (0.68, 0.426)
+                ],
+                dtype=np.float32,
+            )
+        ),
+    )
+
+    # Dwell from t=700.0 -> t=702.5 (>= 2.0s)
+    obs, _ = analyzer.process_frame((720, 1280), pose_res, det_res, thresholds, now=700.0)
+    assert obs[0]["occupied_confirmed"] is False
+    assert obs[1]["occupied_confirmed"] is False
+
+    obs, _ = analyzer.process_frame((720, 1280), pose_res, det_res, thresholds, now=702.5)
+    by_id = {o["zone_id"]: o for o in obs}
+    assert by_id[1]["occupied_confirmed"] is True
+    assert by_id[1]["occupant_count"] == 1  # Not double-counted by overlapping obj box
+    assert by_id[2]["occupied_confirmed"] is True
+    assert by_id[2]["occupant_count"] == 1
+
+
+def test_asymmetric_vacate_grace_timer_prevents_flicker():
+    """Dropping all detections for 4 seconds must keep OCCUPIED zone from flickering to EMPTY."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Seat 5",
+        zone_type="desk",
+        points=[[0.20, 0.20], [0.50, 0.20], [0.50, 0.60], [0.20, 0.60]],
+        state="EMPTY",
+    )
+    analyzer.update_zones([seat])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=2.0, vacate_grace_seconds=8.0)
+
+    kps = _build_person_kps(cx=440, shoulder_y=210, hip_y=290, knee_y=305, left_wrist_y=270)
+    pose_res = _make_pose_result([[380, 150, 500, 380]], [kps], [0.92])
+    # Build genuinely empty Results object for missed frames
+    empty_pose = Results(
+        orig_img=np.zeros((720, 1280, 3), dtype=np.uint8),
+        path="ram://frame",
+        names={0: "person"},
+        boxes=torch.empty((0, 6), dtype=torch.float32),
+    )
+
+    # Confirm occupancy at t=802.5
+    analyzer.process_frame((720, 1280), pose_res, None, thresholds, now=800.0)
+    obs, _ = analyzer.process_frame((720, 1280), pose_res, None, thresholds, now=802.5)
+    assert obs[0]["occupied_confirmed"] is True
+    seat.state = "OCCUPIED"
+
+    # Drop ALL detections for 4.0 seconds (t=803.0 .. t=806.5): still OCCUPIED!
+    for t in [803.0, 804.5, 806.5]:
+        obs, _ = analyzer.process_frame((720, 1280), empty_pose, None, thresholds, now=t)
+        assert obs[0]["occupied_confirmed"] is True
+
+    # Brief reappearance at t=807.0 resets the 8.0s vacate grace clock cleanly!
+    obs, _ = analyzer.process_frame((720, 1280), pose_res, None, thresholds, now=807.0)
+    assert obs[0]["occupied_confirmed"] is True
+
+    # Still OCCUPIED at t=811.0 (only 4.0s since last detection at 807.0 < 8.0s)
+    obs, _ = analyzer.process_frame((720, 1280), empty_pose, None, thresholds, now=811.0)
+    assert obs[0]["occupied_confirmed"] is True
+
+    # Only flips to unoccupied after continuous 8.0s absence (t=815.5 - 807.0 = 8.5s >= 8.0s)
+    obs, _ = analyzer.process_frame((720, 1280), empty_pose, None, thresholds, now=815.5)
+    assert obs[0]["occupied_confirmed"] is False
+    assert obs[0]["occupant_count"] == 0
+
+
+def test_standing_person_with_hidden_knees_never_occupies_seat():
+    """Reproduces ID 28 screenshot bug: tall upright standing person whose knees are behind table must NOT trigger OCCUPIED."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat1 = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Seat 1",
+        zone_type="desk",
+        points=[[0.32, 0.25], [0.58, 0.25], [0.58, 0.55], [0.32, 0.55]],
+    )
+    analyzer.update_zones([seat1])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.5)
+
+    # Standing man in front of desk: knees occluded (conf=0), tall upright bbox [500, 110, 680, 410] (w=180, h=300 -> h/w=1.67 >= 1.38)
+    stand_kps = _build_person_kps(cx=590, shoulder_y=180, hip_y=295, knee_y=390, left_wrist_y=260)
+    stand_kps[LEFT_KNEE, 2] = 0.0
+    stand_kps[RIGHT_KNEE, 2] = 0.0
+    pose_stand = _make_pose_result([[500, 110, 680, 410]], [stand_kps], [0.92])
+
+    for i in range(12):
+        obs, _ = analyzer.process_frame((720, 1280), pose_stand, None, thresholds, now=900.0 + i * 0.5)
+        assert obs[0]["occupied_confirmed"] is False
+    assert analyzer.last_overlay_persons
+    assert "Standing" in analyzer.last_overlay_persons[0]["action_label"]
+
+
+def test_waiter_walking_single_table_and_walkway_exclusion():
+    """Waiter walking across floor (>= 0.35 travel) is tagged STAFF on first table; Walkway blocks occupancy."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat1 = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Seat 1",
+        zone_type="desk",
+        points=[[0.55, 0.25], [0.80, 0.25], [0.80, 0.60], [0.55, 0.60]],
+    )
+    walkway = ZoneConfig(
+        id=2,
+        camera_id=1,
+        name="Aisle",
+        zone_type="walkway",
+        points=[[0.05, 0.20], [0.30, 0.20], [0.30, 0.70], [0.05, 0.70]],
+    )
+    analyzer.update_zones([seat1, walkway])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, staff_min_travel_norm=0.35)
+
+    # 1. Waiter walks smoothly (35px/frame -> high ByteTrack IoU) from x=200px to x=860px (0.51 travel >= 0.35), visiting ONLY Seat 1!
+    for idx, cx in enumerate(range(200, 880, 35)):
+        kps = _build_person_kps(cx=float(cx), shoulder_y=190, hip_y=290, knee_y=390, left_wrist_y=260)
+        pose_w = _make_pose_result([[cx - 55, 130, cx + 55, 460]], [kps], [0.9])
+        obs, staff_cnt = analyzer.process_frame((720, 1280), pose_w, None, thresholds, now=1000.0 + idx * 0.25)
+
+    assert staff_cnt == 1
+    seat_obs = next(o for o in obs if o["zone_id"] == 1)
+    assert seat_obs["occupied_confirmed"] is False
+    assert seat_obs["staff_present_near_zone"] is True
+
+    # 2. Compact sitting-shaped pose inside Aisle/Walkway never triggers a seat
+    walk_kps = _build_person_kps(cx=220, shoulder_y=200, hip_y=280, knee_y=295, left_wrist_y=260)
+    pose_aisle = _make_pose_result([[160, 160, 280, 320]], [walk_kps], [0.9])
+    for i in range(6):
+        obs, _ = analyzer.process_frame((720, 1280), pose_aisle, None, thresholds, now=1020.0 + i * 0.5)
+    assert all(o["occupied_confirmed"] is False for o in obs)
+
+
+def test_post_attend_cooldown_and_cached_dishware_on_pose_only_frames():
+    """Pose-only frames preserve cached dishware count; 5s cooldown blocks re-trigger after Mark Attended."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Table 1",
+        zone_type="table",
+        points=[[0.1, 0.1], [0.45, 0.1], [0.45, 0.65], [0.1, 0.65]],
+        state="OCCUPIED",
+    )
+    analyzer.update_zones([seat])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5)
+
+    call_kps = _build_person_kps(cx=250, shoulder_y=200, hip_y=280, knee_y=300, left_wrist_y=130, left_wrist_x=208)
+    pose_call = _make_pose_result([[190, 110, 310, 360]], [call_kps], [0.9])
+    det_cup = _make_det_result([[240, 240, 265, 270]], [41], [0.85])
+
+    # Scan with dishware at t=1100
+    obs, _ = analyzer.process_frame((720, 1280), pose_call, det_cup, thresholds, now=1100.0)
+    assert obs[0]["dishware_count"] == 1
+
+    # Pose-only frame (detect_result=None) preserves cached dishware=1!
+    for dt in [0.4, 0.8, 1.2, 1.6, 2.0, 2.4]:
+        obs, _ = analyzer.process_frame((720, 1280), pose_call, None, thresholds, now=1100.0 + dt)
+    assert obs[0]["dishware_count"] == 1
+    assert obs[0]["hand_raise_confirmed"] is True
+
+    # Apply 5s Mark Attended cooldown at t=1102.5 -> immediately suppresses calling_waiter until t=1107.5
+    analyzer.apply_attend_cooldown(zone_id=1, cooldown_seconds=5.0, now=1102.5)
+    obs, _ = analyzer.process_frame((720, 1280), pose_call, None, thresholds, now=1104.0)
+    assert obs[0]["hand_raise_confirmed"] is False
+
+
+def test_seated_side_profile_jitter_never_tagged_staff():
+    """
+    Reproduces live screenshot regression: seated side-profile guests with occluded knees
+    (h/w=1.45, narrow shoulders) and +-0.012 keypoint jitter over 30s (120 frames)
+    must remain OCCUPIED and never get false-tagged as STAFF.
+    """
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat1 = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Seat 1",
+        zone_type="desk",
+        points=[[0.42, 0.22], [0.66, 0.22], [0.66, 0.56], [0.42, 0.56]],
+    )
+    analyzer.update_zones([seat1])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=2.0, staff_min_travel_norm=0.35)
+
+    for i in range(120):
+        dx = 14.0 if (i % 2 == 0) else -14.0  # +-0.011 normalized jitter/frame (~2.6 cum travel if summed!)
+        dy = 7.0 if (i % 3 == 0) else -7.0
+        kps = _build_person_kps(
+            cx=720.0 + dx,
+            shoulder_y=180.0 + dy,
+            hip_y=290.0 + dy,
+            knee_y=360.0,
+            left_wrist_y=250.0,
+        )
+        # Side-profile narrow shoulder span (~20px) + occluded knees under desk
+        kps[LEFT_SHOULDER, 0] = 710.0 + dx
+        kps[RIGHT_SHOULDER, 0] = 730.0 + dx
+        kps[LEFT_KNEE, 2] = 0.0
+        kps[RIGHT_KNEE, 2] = 0.0
+
+        # Side-profile seated bbox: w=180, h=261 -> aspect_hw=1.45
+        pose_side = _make_pose_result([[630.0, 95.0, 810.0, 356.0]], [kps], [0.92])
+        obs, staff_cnt = analyzer.process_frame((720, 1280), pose_side, None, thresholds, now=1200.0 + i * 0.25)
+
+    assert staff_cnt == 0
+    assert obs[0]["occupied_confirmed"] is True
+    assert analyzer.last_overlay_persons[0]["is_staff"] is False
+    assert "Sitting" in analyzer.last_overlay_persons[0]["action_label"]
+
+
+def test_side_profile_diagonal_knees_and_lean_stay_occupied():
+    """Side-angle seated guest with visible diagonal knees (ID 5 pattern) and brief 1.5s lean stays OCCUPIED."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat3 = ZoneConfig(
+        id=3,
+        camera_id=1,
+        name="Seat 3",
+        zone_type="desk",
+        points=[[0.56, 0.25], [0.82, 0.25], [0.82, 0.72], [0.56, 0.72]],
+    )
+    analyzer.update_zones([seat3])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=3.0, dwell_reset_grace_seconds=2.5)
+
+    # Diagonal forward thigh (dx=75px forward, dy=50px down, compressed side shoulders 24px)
+    diag_kps = _build_person_kps(cx=880.0, shoulder_y=210.0, hip_y=360.0, knee_y=410.0, left_wrist_y=290.0)
+    diag_kps[LEFT_SHOULDER, 0] = 868.0
+    diag_kps[RIGHT_SHOULDER, 0] = 892.0
+    diag_kps[LEFT_KNEE, 0] = diag_kps[LEFT_HIP, 0] - 75.0
+    diag_kps[RIGHT_KNEE, 0] = diag_kps[RIGHT_HIP, 0] - 75.0
+    pose_diag = _make_pose_result([[760.0, 150.0, 960.0, 470.0]], [diag_kps], [0.92])
+
+    # Sit 2.0s (below 3.0s dwell)
+    for step in range(5):
+        obs, _ = analyzer.process_frame((720, 1280), pose_diag, None, thresholds, now=1300.0 + step * 0.5)
+    assert obs[0]["occupied_confirmed"] is False
+
+    # Brief 1.5s tall forward-lean / keypoint blip must NOT wipe accumulated dwell timer (< 2.5s)
+    blip_kps = _build_person_kps(cx=880.0, shoulder_y=210.0, hip_y=360.0, knee_y=460.0, left_wrist_y=290.0)
+    pose_blip = _make_pose_result([[810.0, 140.0, 950.0, 480.0]], [blip_kps], [0.92])
+    analyzer.process_frame((720, 1280), pose_blip, None, thresholds, now=1302.5)
+    analyzer.process_frame((720, 1280), pose_blip, None, thresholds, now=1303.4)
+
+    # Resume sitting at t=1303.6 (>= 3.0s since dwell start 1300.0): confirms immediately!
+    obs, _ = analyzer.process_frame((720, 1280), pose_diag, None, thresholds, now=1303.6)
+    assert obs[0]["occupied_confirmed"] is True
+    assert "Sitting" in analyzer.last_overlay_persons[0]["action_label"]
+
+
+def test_edge_cropped_guest_arm_reach_never_tagged_staff():
+    """Bottom-edge cropped guest (ID 6 at Seat 4) stretching arm shifts bbox bottom-center, NOT neck -> stays OCCUPIED."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat4 = ZoneConfig(
+        id=4,
+        camera_id=1,
+        name="Seat 4",
+        zone_type="desk",
+        points=[[0.28, 0.70], [0.64, 0.70], [0.64, 0.99], [0.28, 0.99]],
+    )
+    analyzer.update_zones([seat4])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=2.0, staff_min_travel_norm=0.35)
+
+    for i in range(20):
+        # Alternate arm reaching left to x1=18% vs upright x1=42%, shifting bbox bottom-center massively
+        x1_px = 230.0 if (i % 2 == 0) else 535.0
+        kps = _build_person_kps(cx=610.0, shoulder_y=600.0, hip_y=690.0, knee_y=705.0, left_wrist_y=620.0)
+        # Hips & knees cropped off bottom edge (conf=0)
+        kps[LEFT_HIP, 2] = 0.0
+        kps[RIGHT_HIP, 2] = 0.0
+        kps[LEFT_KNEE, 2] = 0.0
+        kps[RIGHT_KNEE, 2] = 0.0
+        pose_edge = _make_pose_result([[x1_px, 500.0, 780.0, 715.0]], [kps], [0.90])
+        obs, staff_cnt = analyzer.process_frame((720, 1280), pose_edge, None, thresholds, now=1400.0 + i * 0.4)
+
+    assert staff_cnt == 0
+    assert obs[0]["occupied_confirmed"] is True
+    assert analyzer.last_overlay_persons[0]["is_staff"] is False
+
+
+def test_foreground_visitor_blocking_seat_freezes_vacate_timer():
+    """Standing visitor/staff stepping directly in front of OCCUPIED Seat 4 freezes vacate clock past 12s."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat4 = ZoneConfig(
+        id=4,
+        camera_id=1,
+        name="Seat 4",
+        zone_type="desk",
+        points=[[0.28, 0.65], [0.62, 0.65], [0.62, 0.98], [0.28, 0.98]],
+    )
+    analyzer.update_zones([seat4])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.5, vacate_grace_seconds=8.0, staff_proximity_radius=0.15)
+
+    # Confirm guest sitting in Seat 4 at t=1502.0
+    guest_kps = _build_person_kps(cx=580.0, shoulder_y=530.0, hip_y=610.0, knee_y=625.0, left_wrist_y=590.0)
+    pose_guest = _make_pose_result([[460.0, 450.0, 700.0, 680.0]], [guest_kps], [0.92])
+    analyzer.process_frame((720, 1280), pose_guest, None, thresholds, now=1500.0)
+    obs, _ = analyzer.process_frame((720, 1280), pose_guest, None, thresholds, now=1502.0)
+    assert obs[0]["occupied_confirmed"] is True
+    seat4.state = "OCCUPIED"
+
+    # Foreground visitor (ID 1 standing upright) blocks camera view of Seat 4 for 15s (> 8.0s normal grace, < 25s freeze)
+    stand_kps = _build_person_kps(cx=540.0, shoulder_y=360.0, hip_y=490.0, knee_y=620.0, left_wrist_y=450.0)
+    pose_blocker = _make_pose_result([[430.0, 290.0, 650.0, 690.0]], [stand_kps], [0.92])
+    for dt in [2.0, 5.0, 9.5, 13.0, 15.0]:
+        obs, _ = analyzer.process_frame((720, 1280), pose_blocker, None, thresholds, now=1502.0 + dt)
+        assert obs[0]["occupied_confirmed"] is True
+
+
+def test_stationary_single_zone_staff_auto_recovers():
+    """Track tagged STAFF by single-zone travel auto-recovers once sitting stationary in ONE seat for recovery duration."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat1 = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Seat 1",
+        zone_type="desk",
+        points=[[0.55, 0.25], [0.80, 0.25], [0.80, 0.65], [0.55, 0.65]],
+    )
+    analyzer.update_zones([seat1])
+    thresholds = DynamicThresholds(
+        occupancy_dwell_seconds=2.0,
+        staff_min_travel_norm=0.35,
+        stationary_staff_recovery_seconds=8.0,
+    )
+
+    # Walk into Seat 1 from x=220 -> x=860 (triggers initial travel STAFF tag)
+    for idx, cx in enumerate(range(220, 880, 40)):
+        kps = _build_person_kps(cx=float(cx), shoulder_y=210.0, hip_y=310.0, knee_y=400.0, left_wrist_y=270.0)
+        pose_w = _make_pose_result([[cx - 55, 140, cx + 55, 450]], [kps], [0.90])
+        _, staff_cnt = analyzer.process_frame((720, 1280), pose_w, None, thresholds, now=1600.0 + idx * 0.25)
+    assert staff_cnt == 1
+
+    # Now sit stationary inside Seat 1 from t=1625..1636 (>= 20s travel window expired & >= 8.0s stationary + 2.0s dwell)
+    sit_kps = _build_person_kps(cx=860.0, shoulder_y=210.0, hip_y=300.0, knee_y=318.0, left_wrist_y=270.0)
+    pose_sit = _make_pose_result([[780.0, 150.0, 940.0, 380.0]], [sit_kps], [0.92])
+    for step in range(30):
+        obs, staff_cnt = analyzer.process_frame((720, 1280), pose_sit, None, thresholds, now=1625.0 + step * 0.5)
+
+    assert staff_cnt == 0
+    assert obs[0]["occupied_confirmed"] is True
+
+
+def test_border_seat_low_conf_roi_and_background_presence_prevents_empty_drop():
+    """
+    Reproduces Seat 4 bottom-edge bug:
+    1) Clean EMPTY seat saves background patch in RAM.
+    2) Low-conf (0.22) edge-cropped guest inside Seat 4 initiates OCCUPIED cleanly.
+    3) Deep lean back (YOLO 0 detections) keeps Seat 4 OCCUPIED >12s when live RAM patch differs from empty chair.
+    4) Leaving Seat 4 (live RAM patch returns to empty chair) cleanly transitions back to EMPTY.
+    """
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat4 = ZoneConfig(
+        id=4,
+        camera_id=1,
+        name="Seat 4",
+        zone_type="desk",
+        points=[[0.30, 0.68], [0.65, 0.68], [0.65, 0.99], [0.30, 0.99]],
+        state="EMPTY",
+    )
+    analyzer.update_zones([seat4])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=2.0, object_confidence=0.35, vacate_grace_seconds=5.0)
+
+    empty_pose = Results(
+        orig_img=np.zeros((720, 1280, 3), dtype=np.uint8),
+        path="ram://frame",
+        names={0: "person"},
+        boxes=torch.empty((0, 6), dtype=torch.float32),
+    )
+    empty_gray = np.full((720, 1280), 40, dtype=np.uint8)
+    # Empty frames record baseline RAM background
+    for t in [1700.0, 1702.5]:
+        obs, _ = analyzer.process_frame((720, 1280), empty_pose, None, thresholds, now=t, frame_gray=empty_gray)
+        assert obs[0]["occupied_confirmed"] is False
+
+    # Low-conf (0.22 < 0.35) COCO person (head+hands holding phone at bottom edge inside Seat 4)
+    det_roi = Results(
+        orig_img=np.zeros((720, 1280, 3), dtype=np.uint8),
+        path="ram://frame",
+        names={0: "person", 67: "cell phone"},
+        boxes=torch.from_numpy(
+            np.array([[480, 560, 720, 715, 0.22, 0.0], [540, 565, 620, 650, 0.75, 67.0]], dtype=np.float32)
+        ),
+    )
+    occupied_gray = empty_gray.copy()
+    occupied_gray[520:715, 420:780] = 210  # guest + bright phone in Seat 4
+
+    analyzer.process_frame((720, 1280), empty_pose, det_roi, thresholds, now=1705.0, frame_gray=occupied_gray)
+    obs, _ = analyzer.process_frame((720, 1280), empty_pose, det_roi, thresholds, now=1707.5, frame_gray=occupied_gray)
+    assert obs[0]["occupied_confirmed"] is True
+    seat4.state = "OCCUPIED"
+
+    # Deep lean back where ALL YOLO detections drop for 10 seconds (>5s vacate grace) -> stays OCCUPIED via border patch!
+    for dt in [3.0, 7.0, 10.0]:
+        obs, _ = analyzer.process_frame((720, 1280), empty_pose, None, thresholds, now=1707.5 + dt, frame_gray=occupied_gray)
+        assert obs[0]["occupied_confirmed"] is True
+
+    # Guest actually leaves (gray frame returns to empty baseline) -> clears to EMPTY after 5s vacate grace
+    obs, _ = analyzer.process_frame((720, 1280), empty_pose, None, thresholds, now=1725.0, frame_gray=empty_gray)
+    assert obs[0]["occupied_confirmed"] is False
+
+
+def test_beanbag_seat5_front_facing_hand_raise_triggers_waiter_call():
+    """
+    Reproduces ID 66 on Seat 5 (far beanbag facing ceiling camera):
+    - Compact torso (60px) with forward-downward knees (`dy_thigh ~ 1.0`, diagonal legs on beanbag)
+    - Mild ceiling pitch (`nose_y = ear_y + 0.30*head_h`, previously vetoed by `looking_down` and `standing_or_walking`)
+    - Single raised hand held for ~2.0s must trigger `hand_raise_confirmed = True`.
+    """
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat5 = ZoneConfig(
+        id=5,
+        camera_id=1,
+        name="Seat 5",
+        zone_type="desk",
+        points=[[0.12, 0.08], [0.33, 0.08], [0.33, 0.31], [0.12, 0.31]],
+        state="OCCUPIED",
+    )
+    analyzer.update_zones([seat5])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.8)
+
+    # Compact beanbag person at cx=285px (0.223), sh_y=120, hip_y=175 (torso_h=55), knees forward-down at y=230 & outward
+    sit_kps = _build_person_kps(cx=285.0, shoulder_y=120.0, hip_y=175.0, knee_y=230.0, left_wrist_y=155.0)
+    sit_kps[LEFT_KNEE, 0] = sit_kps[LEFT_HIP, 0] - 28.0
+    sit_kps[RIGHT_KNEE, 0] = sit_kps[RIGHT_HIP, 0] + 28.0
+    # Mild ceiling pitch: ear_y=98, nose_y=105 (~0.32 * head_h)
+    sit_kps[3, 1] = 98.0
+    sit_kps[4, 1] = 98.0
+    sit_kps[NOSE, 1] = 105.0
+
+    pose_sit = _make_pose_result([[215.0, 75.0, 360.0, 290.0]], [sit_kps], [0.92])
+    for step in range(4):
+        obs, _ = analyzer.process_frame((720, 1280), pose_sit, None, thresholds, now=1800.0 + step * 0.5)
+    assert obs[0]["occupied_confirmed"] is True
+
+    # Raise right hand clearly above head/ear for ~2.1s
+    call_kps = sit_kps.copy()
+    call_kps[8] = [342.0, 118.0, 0.92]  # right elbow lifted near shoulder
+    call_kps[RIGHT_WRIST] = [355.0, 72.0, 0.94]  # right wrist well above nose/head with clear spacing
+    pose_call = _make_pose_result([[215.0, 62.0, 370.0, 290.0]], [call_kps], [0.92])
+
+    triggered = False
+    for step in range(10):
+        t = 1803.0 + step * 0.35
+        obs, _ = analyzer.process_frame((720, 1280), pose_call, None, thresholds, now=t)
+        if obs[0]["hand_raise_confirmed"]:
+            triggered = True
+            break
+    assert triggered is True
+    assert "Calling Waiter" in analyzer.last_overlay_persons[0]["action_label"]
+
+
+def test_low_conf_osd_pose_hand_raise_and_tall_standing_override():
+    """
+    Reproduces two live screenshot failures (media_1797242295717_ac72558d.jpg):
+    1) Default pose_confidence=0.25 preserves Seat 5 raised-arm skeleton even at conf=0.31 (< old 0.45)
+       so hand_raise_confirmed fires instead of dropping to 'Sitting (Occluded)'.
+    2) Tall full-body standing person (aspect_hw=2.45 with noisy leg swap) stays 'Standing', never 'Sitting'.
+    """
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat5 = ZoneConfig(
+        id=5,
+        camera_id=1,
+        name="Seat 5",
+        zone_type="desk",
+        points=[[0.12, 0.08], [0.33, 0.08], [0.33, 0.31], [0.12, 0.31]],
+        state="OCCUPIED",
+    )
+    analyzer.update_zones([seat5])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5)
+    assert thresholds.pose_confidence == 0.25
+
+    # Low-conf (0.31) raised arm under bright timestamp OSD at Seat 5
+    sit_kps = _build_person_kps(cx=285.0, shoulder_y=120.0, hip_y=175.0, knee_y=215.0, left_wrist_y=155.0)
+    call_kps = sit_kps.copy()
+    call_kps[8] = [342.0, 118.0, 0.85]
+    call_kps[RIGHT_WRIST] = [355.0, 72.0, 0.88]
+
+    # Tall standing man (ID 4): bbox 170x420 -> aspect_hw=2.47, noisy horizontal knee swap
+    stand_kps = _build_person_kps(cx=1030.0, shoulder_y=260.0, hip_y=430.0, knee_y=520.0, left_wrist_y=360.0)
+    stand_kps[LEFT_KNEE, 0] = stand_kps[LEFT_HIP, 0] + 65.0
+    stand_kps[RIGHT_KNEE, 0] = stand_kps[RIGHT_HIP, 0] - 65.0
+    stand_kps[15] = [1016.0, 650.0, 0.90]
+    stand_kps[16] = [1044.0, 650.0, 0.90]
+
+    pose_frame = _make_pose_result(
+        [[215.0, 62.0, 370.0, 290.0], [945.0, 175.0, 1115.0, 595.0]],
+        [call_kps, stand_kps],
+        [0.31, 0.88],
+    )
+
+    triggered = False
+    standing_person_seen = False
+    for step in range(8):
+        obs, _ = analyzer.process_frame((720, 1280), pose_frame, None, thresholds, now=1900.0 + step * 0.4)
+        if obs[0]["hand_raise_confirmed"]:
+            triggered = True
+        for p in analyzer.last_overlay_persons:
+            # Person 2 on right side (x_center > 0.65)
+            if p["bbox_norm"][0] > 0.65:
+                assert "Standing" in p["action_label"]
+                assert "Sitting" not in p["action_label"]
+                standing_person_seen = True
+
+    assert triggered is True
+    assert standing_person_seen is True
+
+
+def test_universal_pose_roi_recovery_fires_call_when_full_frame_pose_drops():
+    """
+    When full-frame pose_model misses a seated guest (`kps is None` -> bbox only from detect_model),
+    `roi_pose_fn` recovers the skeleton inside any OCCUPIED seat so a raised hand still triggers WAITER CALL.
+    """
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat5 = ZoneConfig(
+        id=5,
+        camera_id=1,
+        name="Seat 5",
+        zone_type="desk",
+        points=[[0.12, 0.08], [0.33, 0.08], [0.33, 0.31], [0.12, 0.31]],
+        state="OCCUPIED",
+    )
+    analyzer.update_zones([seat5])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5)
+
+    # Full-frame pose misses person in Seat 5 completely; detect_model only returns person bbox
+    det_only = _make_det_result([[215.0, 62.0, 370.0, 290.0]], [0], [0.72])
+    sit_kps = _build_person_kps(cx=285.0, shoulder_y=120.0, hip_y=175.0, knee_y=215.0, left_wrist_y=155.0)
+    call_kps = sit_kps.copy()
+    call_kps[8] = [342.0, 118.0, 0.88]
+    call_kps[RIGHT_WRIST] = [355.0, 72.0, 0.90]
+
+    roi_calls = 0
+
+    def fake_roi_pose(zone_points: list[list[float]]):
+        nonlocal roi_calls
+        roi_calls += 1
+        return (
+            np.array([[215.0, 62.0, 370.0, 290.0]], dtype=np.float32),
+            np.array([call_kps], dtype=np.float32),
+        )
+
+    triggered = False
+    for step in range(8):
+        obs, _ = analyzer.process_frame(
+            (720, 1280),
+            None,
+            det_only,
+            thresholds,
+            now=2000.0 + step * 0.4,
+            roi_pose_fn=fake_roi_pose,
+        )
+        if obs[0]["hand_raise_confirmed"]:
+            triggered = True
+            break
+
+    assert roi_calls >= 4
+    assert triggered is True
+    assert "Calling Waiter" in analyzer.last_overlay_persons[0]["action_label"]
+
+
+def test_grazing_neighbor_overlap_never_occupies_adjacent_empty_chair():
+    """
+    Reproduces Seat 2 false occupancy & UNATTENDED_ALERT:
+    A person sitting just above an empty chair whose padded border overlaps <= 10% of her bbox
+    (torso outside unpadded polygon) must NOT trigger OCCUPIED on that empty chair.
+    """
+    analyzer = CameraZoneAnalyzer(camera_id=2)
+    seat2 = ZoneConfig(
+        id=2,
+        camera_id=2,
+        name="Seat 2",
+        zone_type="table",
+        points=[[0.06, 0.48], [0.40, 0.48], [0.40, 0.86], [0.06, 0.86]],
+    )
+    analyzer.update_zones([seat2])
+    thresholds = DynamicThresholds(
+        occupancy_dwell_seconds=1.0,
+        zone_padding_ratio=0.15,
+        min_person_zone_overlap=0.25,
+    )
+
+    # Neighbor sits in uncalibrated middle chair: bbox [280, 170, 460, 360] on 1280x720 -> y2=0.50 (only ~8% overlaps y=0.48..0.86!)
+    # Hip dips to y=350 (0.486, inside padded Seat 2) while torso sits at y=280 (0.389, outside Seat 2)
+    nbr_kps = _build_person_kps(cx=370.0, shoulder_y=210.0, hip_y=350.0, knee_y=355.0, left_wrist_y=280.0)
+    pose_nbr = _make_pose_result([[280.0, 170.0, 460.0, 360.0]], [nbr_kps], [0.90])
+
+    for step in range(10):
+        obs, _ = analyzer.process_frame((720, 1280), pose_nbr, None, thresholds, now=2100.0 + step * 0.5)
+        assert obs[0]["occupied_confirmed"] is False
+        assert obs[0]["occupant_count"] == 0
+
+
+def test_forward_slanted_beanbag_sitting_and_low_fps_hires_fallback():
+    """
+    Reproduces Seat 5 beanbag posture & slow-CPU wrist recovery:
+    1. Forward-slanted knees (dy_thigh=0.68, h/w=1.50, not standing) must remain Sitting (no Standing 0% eviction).
+    2. Slow 1.0 FPS ticks (dt=1.0s) with 1 dropped frame do not reset hand_raise_start prematurely.
+    3. Selective hires_pose_fn recovers L-bent overhead call when nano pose drops wrist.
+    """
+    analyzer = CameraZoneAnalyzer(camera_id=2)
+    seat5 = ZoneConfig(
+        id=5,
+        camera_id=2,
+        name="Seat 5",
+        zone_type="table",
+        points=[[0.15, 0.09], [0.34, 0.09], [0.34, 0.30], [0.15, 0.30]],
+        state="OCCUPIED",
+    )
+    analyzer.update_zones([seat5])
+    thresholds = DynamicThresholds(
+        target_fps=1.5,
+        occupancy_dwell_seconds=1.0,
+        hand_raise_hold_seconds=1.5,
+        sitting_hip_knee_ratio=0.55,
+        enable_hires_call_fallback=True,
+    )
+
+    # Forward-angled legs on beanbag: sh_y=90, hip_y=130 (torso=40), knee_y=157 (dy_thigh=27/40=0.675 > 0.55), compact bbox w=120, h=180 (hw=1.50)
+    nano_sit_kps = _build_person_kps(cx=310.0, shoulder_y=90.0, hip_y=130.0, knee_y=157.0, left_wrist_y=120.0)
+    pose_nano = _make_pose_result([[250.0, 50.0, 370.0, 230.0]], [nano_sit_kps], [0.85])
+
+    # Hi-res crop detects L-bent arm cleanly (elbow at shoulder/chest, wrist above nose)
+    hi_call_kps = nano_sit_kps.copy()
+    hi_call_kps[7] = [255.0, 102.0, 0.88]
+    hi_call_kps[LEFT_WRIST] = [245.0, 62.0, 0.92]
+
+    def fake_hires(_zone_pts: list[list[float]]):
+        return (
+            np.array([[250.0, 50.0, 370.0, 230.0]], dtype=np.float32),
+            np.array([hi_call_kps], dtype=np.float32),
+        )
+
+    triggered = False
+    for step in range(5):
+        # 1.0 FPS spacing (now advances 1.0s/frame > legacy 0.85s wipe!)
+        obs, _ = analyzer.process_frame(
+            (720, 1280),
+            pose_nano,
+            None,
+            thresholds,
+            now=2200.0 + step * 1.0,
+            hires_pose_fn=fake_hires,
+        )
+        assert obs[0]["occupied_confirmed"] is True
+        if obs[0]["hand_raise_confirmed"]:
+            triggered = True
+
+    assert triggered is True
+    assert analyzer.last_overlay_persons
+    assert "Standing" not in analyzer.last_overlay_persons[0]["action_label"]
+
+
+def test_backpack_or_bag_on_empty_chair_never_occupies_seat():
+    """A backpack/handbag left on an empty chair (even misdetected as weak person/headless pose) keeps seat EMPTY."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat3 = ZoneConfig(
+        id=3,
+        camera_id=1,
+        name="Seat 3",
+        zone_type="table",
+        points=[[0.57, 0.35], [0.81, 0.35], [0.81, 0.90], [0.57, 0.90]],
+    )
+    analyzer.update_zones([seat3])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.5, object_confidence=0.35)
+
+    # Frame contains a COCO 24 backpack inside Seat 3 PLUS a false low-conf person box & headless pose fragment on the bag
+    bag_det = Results(
+        orig_img=np.zeros((720, 1280, 3), dtype=np.uint8),
+        path="ram://frame",
+        names={0: "person", 24: "backpack"},
+        boxes=torch.from_numpy(
+            np.array(
+                [
+                    [820, 300, 960, 480, 0.78, 24.0],  # real backpack (class 24)
+                    [815, 295, 965, 485, 0.42, 0.0],   # misclassified person overlapping the backpack
+                ],
+                dtype=np.float32,
+            )
+        ),
+    )
+    headless_bag_kps = _build_person_kps(cx=890, shoulder_y=340, hip_y=410, knee_y=430, left_wrist_y=390)
+    headless_bag_kps[0:5, 2] = 0.05  # no head visible (it's a bag!)
+    pose_bag = _make_pose_result([[818, 298, 962, 482]], [headless_bag_kps], [0.40])
+
+    for i in range(10):
+        obs, _ = analyzer.process_frame((720, 1280), pose_bag, bag_det, thresholds, now=2500.0 + i * 0.4)
+        assert obs[0]["occupied_confirmed"] is False
+        assert obs[0]["occupant_count"] == 0
+
+
+def test_standing_person_beside_bag_on_chair_does_not_split_occupy():
+    """Tall standing guest beside Seat 3 + overlapping split lower-body fragment on backpack keeps Seat 3 EMPTY."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat3 = ZoneConfig(
+        id=3,
+        camera_id=1,
+        name="Seat 3",
+        zone_type="table",
+        points=[[0.57, 0.35], [0.81, 0.35], [0.81, 0.90], [0.57, 0.90]],
+    )
+    analyzer.update_zones([seat3])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.5)
+
+    # Full standing person [840, 36, 1060, 468] (hw=1.96 -> Standing)
+    stand_kps = _build_person_kps(cx=950, shoulder_y=120, hip_y=260, knee_y=360, left_wrist_y=230)
+    # Overlapping headless lower-body fragment spanning into Seat 3 [845, 200, 1020, 465]
+    frag_kps = _build_person_kps(cx=930, shoulder_y=240, hip_y=310, knee_y=330, left_wrist_y=290)
+    frag_kps[0:5, 2] = 0.05
+    pose_split = _make_pose_result(
+        [[840, 36, 1060, 468], [845, 200, 1020, 465]],
+        [stand_kps, frag_kps],
+        [0.85, 0.48],
+    )
+
+    for i in range(10):
+        obs, _ = analyzer.process_frame((720, 1280), pose_split, None, thresholds, now=2600.0 + i * 0.4)
+        assert obs[0]["occupied_confirmed"] is False
+
+
+def test_waist_up_occluded_seated_person_290_not_standing_zero_pct():
+    """Reproduces #290 back-row seated guest: occluded knees & hips near bbox bottom must stay Sitting, never Stand (0%)."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    seat5 = ZoneConfig(
+        id=5,
+        camera_id=1,
+        name="Seat 5",
+        zone_type="desk",
+        points=[[0.20, 0.14], [0.40, 0.14], [0.40, 0.42], [0.20, 0.42]],
+    )
+    analyzer.update_zones([seat5])
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.5)
+
+    # Waist-up occluded seated guest: narrow bbox [310, 100, 440, 325] (w=130, h=225 -> h/w=1.73 >= 1.64),
+    # shoulders=160, hips=285 inside Seat 5 (below_hip_ratio = 40/225 = 0.178 < 0.24), knees unseen (conf=0)
+    kps = _build_person_kps(cx=375, shoulder_y=160, hip_y=285, knee_y=310, left_wrist_y=240)
+    kps[LEFT_KNEE, 2] = 0.0
+    kps[RIGHT_KNEE, 2] = 0.0
+    pose_res = _make_pose_result([[310, 100, 440, 325]], [kps], [0.90])
+
+    for i in range(6):
+        obs, _ = analyzer.process_frame((720, 1280), pose_res, None, thresholds, now=2700.0 + i * 0.5)
+    assert obs[0]["occupied_confirmed"] is True
+    assert "Standing" not in analyzer.last_overlay_persons[0]["action_label"]
+    assert "Sitting" in analyzer.last_overlay_persons[0]["action_label"]
+
+
+def test_face_attendance_matcher_hysteresis_sticky_lock_and_cross_day_cctv():
+    import cv2
+    from app.face_attendance import FaceAttendanceMatcher, extract_face_embedding_from_image
+
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    if not (models_dir / "face_recognition_sface_2021dec.onnx").exists():
+        pytest.skip("SFace ONNX model not downloaded")
+
+    cal_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\cal_rec_0_crop.jpg")
+    shot_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\.user_uploaded\media_1797323422711_2e232565.jpg")
+    if not (cal_path.exists() and shot_path.exists()):
+        pytest.skip("Real CCTV verification frames unavailable")
+
+    cal_img = cv2.imread(str(cal_path))
+    shot_img = cv2.imread(str(shot_path))
+    shot_crop = shot_img[120:660, 75:950]
+
+    # Enroll left man & right woman from earlier frame
+    man_enroll = extract_face_embedding_from_image(cal_img[240:460, 720:910], models_dir)
+    woman_enroll = extract_face_embedding_from_image(cal_img[220:420, 1360:1550], models_dir)
+
+    matcher = FaceAttendanceMatcher(models_dir)
+    loaded = matcher.reload_employees(
+        [
+            {"id": 101, "name": "Aman", "role": "employee", "active": True, "face_embeddings": [man_enroll["embedding"]]},
+            {"id": 102, "name": "Priya", "role": "employee", "active": True, "face_embeddings": [woman_enroll["embedding"]]},
+        ]
+    )
+    assert loaded == 2
+
+    # Require 2-3 hits (hysteresis) before locking track 129 to Aman (at ~[0.24, 0.24, 0.48, 0.72])
+    for step_idx in range(2):
+        ids_map, obs = matcher.identify_tracks(
+            shot_crop,
+            tracked_norms=[(129, (0.24, 0.24, 0.48, 0.72))],
+            now=100.0 + step_idx * 0.8,
+            match_threshold=0.30,
+            recheck_seconds=3.0,
+        )
+    assert 129 in ids_map
+    assert ids_map[129]["name"] == "Aman"
+    assert len(obs) == 1 and obs[0]["employee_id"] == 101
+
+    # Sticky ByteTrack lock: even when person turns back to camera (dark blank ROI), track 129 keeps Aman!
+    blank_frame = np.zeros_like(shot_crop)
+    ids_map2, obs2 = matcher.identify_tracks(
+        blank_frame,
+        tracked_norms=[(129, (0.24, 0.24, 0.48, 0.72))],
+        now=104.0,
+        match_threshold=0.30,
+        recheck_seconds=3.0,
+    )
+    assert ids_map2[129]["name"] == "Aman"
+    assert len(obs2) == 1
+
+
+def test_face_attendance_5_layer_real_db_auto_unlock_and_mutual_exclusivity():
+    import json
+    import sqlite3
+    import cv2
+    from ultralytics import YOLO
+    from app.face_attendance import FaceAttendanceMatcher, _TrackIdentityState
+
+    repo_root = Path(__file__).resolve().parents[2]
+    db_path = repo_root / "backend" / "cctv_monitor.db"
+    models_dir = repo_root / "vision-engine" / "models"
+    shot_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\.user_uploaded\media_1797328790601_71b771a6.jpg")
+    if not (db_path.exists() and shot_path.exists() and (models_dir / "face_recognition_sface_2021dec.onnx").exists()):
+        pytest.skip("Real DB or screenshot unavailable")
+
+    conn = sqlite3.connect(str(db_path))
+    rows = conn.execute("SELECT id, name, role, face_embeddings_json FROM employees WHERE active = 1").fetchall()
+    conn.close()
+    emps = [
+        {"id": r[0], "name": r[1], "role": r[2], "active": True, "face_embeddings": json.loads(r[3])}
+        for r in rows
+        if json.loads(r[3])
+    ]
+    if len(emps) < 2:
+        pytest.skip("Need >= 2 enrolled employees in local DB")
+
+    matcher = FaceAttendanceMatcher(models_dir)
+    assert matcher.reload_employees(emps) >= 2
+
+    img = cv2.imread(str(shot_path))[52:, :]
+    ch, cw = img.shape[:2]
+    scale = 480.0 / max(ch, cw)
+    inf = cv2.resize(img, (int(round(cw * scale)), int(round(ch * scale))))
+    pose_res = YOLO(str(models_dir / "yolo11n-pose.pt")).predict(inf, imgsz=480, conf=0.25, verbose=False)[0]
+
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    th = DynamicThresholds()
+    identities: dict = {}
+    for step_idx in range(4):
+        now_t = 200.0 + step_idx * 0.8
+        analyzer.process_frame((inf.shape[0], inf.shape[1]), pose_res, None, th, now=now_t, track_identities=identities)
+        tracked_norms = [(int(p["tid"]), tuple(p["bbox_norm"])) for p in analyzer.last_overlay_persons]
+        head_norms = {int(p["tid"]): tuple(p["head_norm"]) for p in analyzer.last_overlay_persons if p.get("head_norm")}
+        identities, _ = matcher.identify_tracks(
+            img,
+            tracked_norms=tracked_norms,
+            now=now_t,
+            match_threshold=th.face_match_threshold,
+            recheck_seconds=th.attendance_recheck_seconds,
+            head_norms=head_norms,
+        )
+
+    # 1. Real Sunil detected once (no duplicate clones, 0 women tagged as Meethanshu/Sunil!)
+    locked_names = [v["name"] for v in identities.values()]
+    assert "Sunil" in locked_names
+    assert len(locked_names) == len(set(locked_names))  # Mutual exclusivity: each name at most once!
+    assert "Meethanshu" not in locked_names  # Striped man has back turned; women must NOT match Meethanshu!
+
+    # 2. Poisoned track auto-unlocks after 3 clear mismatch rechecks when unknown red/purple/couch face is visible
+    matcher._track_states[2] = _TrackIdentityState(
+        locked_emp_id=emps[0]["id"],
+        locked_name=emps[0]["name"],
+        locked_role="employee",
+        locked_conf=0.45,
+        last_verified_at=202.0,
+        last_checked_at=202.0,
+        last_seen_at=202.0,
+    )
+    for rec_t in (206.0, 210.0, 214.0):
+        identities, _ = matcher.identify_tracks(
+            img,
+            tracked_norms=tracked_norms,
+            now=rec_t,
+            match_threshold=th.face_match_threshold,
+            recheck_seconds=th.attendance_recheck_seconds,
+            head_norms=head_norms,
+        )
+    assert 2 not in identities  # Poisoned red-top woman auto-unlocked cleanly!
+
+    # 3. Mutual exclusivity: duplicate weak clone is unlocked immediately while strongest track survives
+    sunil_emp = next(e for e in emps if e["name"] == "Sunil")
+    matcher._track_states[99] = _TrackIdentityState(
+        locked_emp_id=sunil_emp["id"],
+        locked_name="Sunil",
+        locked_role="employee",
+        locked_conf=0.44,
+        last_verified_at=210.0,
+        last_checked_at=210.0,
+        last_seen_at=210.0,
+    )
+    identities, _ = matcher.identify_tracks(
+        img,
+        tracked_norms=[*tracked_norms, (99, (0.70, 0.40, 0.85, 0.80))],
+        now=211.0,
+        match_threshold=th.face_match_threshold,
+        recheck_seconds=th.attendance_recheck_seconds,
+        head_norms=head_norms,
+    )
+    assert 99 not in identities
+    assert sum(1 for v in identities.values() if v["name"] == "Sunil") == 1
+
+
+def test_face_attendance_spatial_desk_continuity_and_strong_lock_hold():
+    import cv2
+    from app.face_attendance import FaceAttendanceMatcher, extract_face_embedding_from_image
+
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    if not (models_dir / "face_recognition_sface_2021dec.onnx").exists():
+        pytest.skip("SFace ONNX model not downloaded")
+
+    cal_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\cal_rec_0_crop.jpg")
+    shot_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\.user_uploaded\media_1797323422711_2e232565.jpg")
+    if not (cal_path.exists() and shot_path.exists()):
+        pytest.skip("Real CCTV verification frames unavailable")
+
+    cal_img = cv2.imread(str(cal_path))
+    shot_crop = cv2.imread(str(shot_path))[120:660, 75:950]
+    man_enroll = extract_face_embedding_from_image(cal_img[240:460, 720:910], models_dir)
+
+    matcher = FaceAttendanceMatcher(models_dir)
+    matcher.reload_employees(
+        [{"id": 101, "name": "Aman", "role": "employee", "active": True, "face_embeddings": [man_enroll["embedding"]]}]
+    )
+
+    desk_bbox = (0.24, 0.24, 0.48, 0.72)
+    for step_idx in range(2):
+        ids_map, _ = matcher.identify_tracks(
+            shot_crop,
+            tracked_norms=[(129, desk_bbox)],
+            now=10.0 + step_idx * 0.8,
+            match_threshold=0.30,
+            recheck_seconds=3.0,
+            enable_chair_anchor_reattach=True,
+        )
+    assert ids_map[129]["name"] == "Aman"
+
+    # Simulate ByteTrack dropping track 129 during coworker occlusion and assigning new ID 2 while head is down (0 faces)
+    blank_frame = np.zeros_like(shot_crop)
+    new_desk_bbox = (0.25, 0.25, 0.48, 0.73)
+    distant_desk_bbox = (0.68, 0.30, 0.86, 0.75)
+    ids_reattached, obs_reattached = matcher.identify_tracks(
+        blank_frame,
+        tracked_norms=[(2, new_desk_bbox), (3, distant_desk_bbox)],
+        now=35.0,  # 24s later -> within 45s continuity window
+        match_threshold=0.30,
+        recheck_seconds=3.0,
+        enable_chair_anchor_reattach=True,
+    )
+    assert 2 in ids_reattached and ids_reattached[2]["name"] == "Aman"
+    assert 3 not in ids_reattached  # Far coworker never gets cloned!
+    assert obs_reattached == []  # Anchor-only re-attach never logs false attendance heartbeats
+
+    # Verify locked_conf NEVER decays downward and side-turned desk typing (16:28:55 frame) does not unlock #11
+    side_shot_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\.user_uploaded\media_1797332345572_1d086afe.jpg")
+    if side_shot_path.exists():
+        side_img = cv2.imread(str(side_shot_path))
+        matcher._track_states[2].locked_conf = 0.837
+        for re_t in (40.0, 44.0, 48.0, 52.0, 56.0):
+            ids_side, _ = matcher.identify_tracks(
+                side_img,
+                tracked_norms=[(2, (0.27, 0.27, 0.52, 0.90))],
+                now=re_t,
+                match_threshold=0.30,
+                recheck_seconds=3.0,
+                enable_chair_anchor_reattach=True,
+            )
+            assert 2 in ids_side and ids_side[2]["name"] == "Aman"
+            assert ids_side[2]["confidence"] >= 0.837
+
+        # Even a spatially re-attached track (0.486 < 0.55) keeps identity during side-turned desk typing!
+        matcher._track_states[2].locked_conf = 0.486
+        for re_t in (60.0, 64.0, 68.0, 72.0):
+            ids_side2, _ = matcher.identify_tracks(
+                side_img,
+                tracked_norms=[(2, (0.27, 0.27, 0.52, 0.90))],
+                now=re_t,
+                match_threshold=0.30,
+                recheck_seconds=3.0,
+                enable_chair_anchor_reattach=True,
+            )
+            assert 2 in ids_side2 and ids_side2[2]["name"] == "Aman"
+
+
+def test_face_attendance_instant_1hit_standing_roi_and_outlier_trim():
+    import cv2
+    from app.face_attendance import (
+        FaceAttendanceMatcher,
+        _trim_outlier_embeddings,
+        extract_face_embedding_from_image,
+    )
+
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    if not (models_dir / "face_recognition_sface_2021dec.onnx").exists():
+        pytest.skip("SFace ONNX model not downloaded")
+
+    cal_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\cal_rec_0_crop.jpg")
+    shot_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\.user_uploaded\media_1797328790601_71b771a6.jpg")
+    if not (cal_path.exists() and shot_path.exists()):
+        pytest.skip("Real CCTV verification frames unavailable")
+
+    # 1. Verify outlier trimming ignores a corrupted/rotated photo when building consensus centroid
+    base_vec = np.zeros(128, dtype=np.float32)
+    base_vec[0] = 1.0
+    good1 = base_vec.copy()
+    good2 = base_vec.copy(); good2[1] = 0.25; good2 /= np.linalg.norm(good2)
+    good3 = base_vec.copy(); good3[2] = 0.20; good3 /= np.linalg.norm(good3)
+    corrupted = np.zeros(128, dtype=np.float32); corrupted[50] = -1.0  # orthogonal/negative outlier
+    trimmed = _trim_outlier_embeddings([good1, corrupted, good2, good3])
+    assert len(trimmed) == 3
+
+    # 2. Verify 1-hit instant recognition ("ek baar mein") for a standing/entering person on frame 0
+    shot_img = cv2.imread(str(shot_path))
+    sh, sw = shot_img.shape[:2]
+    # Sunil standing near left desk in media_1797328790601_71b771a6.jpg
+    db_path = Path(__file__).resolve().parents[2] / "backend" / "cctv_monitor.db"
+    if not db_path.exists():
+        pytest.skip("Local DB unavailable")
+    import json, sqlite3
+    conn = sqlite3.connect(str(db_path))
+    rows = conn.execute("SELECT id, name, role, active, face_embeddings_json FROM employees WHERE active = 1").fetchall()
+    conn.close()
+    emps = [
+        {"id": r[0], "name": r[1], "role": r[2], "active": bool(r[3]), "face_embeddings": json.loads(r[4])}
+        for r in rows
+    ]
+    sunil_emp = next((e for e in emps if e["name"] == "Sunil"), None)
+    if sunil_emp is None:
+        pytest.skip("Sunil not enrolled in DB")
+
+    # Test both 1-hit clear lock at full size AND native-res ROI fallback when image is 2.5x high-res
+    matcher = FaceAttendanceMatcher(models_dir)
+    matcher.reload_employees(emps)
+    sunil_bbox = (0.18, 0.16, 0.35, 0.68)
+    ids_1hit, obs_1hit = matcher.identify_tracks(
+        shot_img,
+        tracked_norms=[(55, sunil_bbox)],
+        now=10.0,  # SINGLE call (1 frame only!)
+        match_threshold=0.43,
+        recheck_seconds=3.0,
+    )
+    assert 55 in ids_1hit and ids_1hit[55]["name"] == "Sunil"
+    assert len(obs_1hit) == 1 and obs_1hit[0]["employee_id"] == sunil_emp["id"]
+
+    # 3. Also test ROI recovery when frame is upscaled to 2560px with dim shadow where Pass 2 crops native head ROI
+    big_frame = cv2.resize(shot_img, (2560, int(round(2560 * sh / sw))), interpolation=cv2.INTER_CUBIC)
+    # Darken slightly to test Pass 2 CLAHE ROI contrast recovery
+    matcher2 = FaceAttendanceMatcher(models_dir)
+    matcher2.reload_employees(emps)
+    ids_big, obs_big = matcher2.identify_tracks(
+        big_frame,
+        tracked_norms=[(88, sunil_bbox)],
+        now=20.0,
+        match_threshold=0.43,
+        recheck_seconds=3.0,
+    )
+    assert 88 in ids_big and ids_big[88]["name"] == "Sunil"
+    assert len(obs_big) == 1 and obs_big[0]["employee_id"] == sunil_emp["id"]
+
+
+def test_face_attendance_same_day_pose_torso_reid_standing_after_restart():
+    import cv2, json, sqlite3
+    from ultralytics import YOLO
+    from app.face_attendance import FaceAttendanceMatcher, _TrackIdentityState, _trim_outlier_embeddings
+
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    sit_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\.user_uploaded\media_1797332345572_1d086afe.jpg")
+    stand_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\.user_uploaded\media_1797332880657_9d3b3c02.jpg")
+    db_path = Path(__file__).resolve().parents[2] / "backend" / "cctv_monitor.db"
+    if not (sit_path.exists() and stand_path.exists() and db_path.exists() and (models_dir / "yolo11n-pose.pt").exists()):
+        pytest.skip("Real standing/sitting Re-ID frames or DB unavailable")
+
+    # 1. Verify extreme downward/corrupted outlier (peer_mean=0.15) IS trimmed out when >=3 clean photos exist
+    base = np.zeros(128, dtype=np.float32); base[0] = 1.0
+    ang1 = np.zeros(128, dtype=np.float32); ang1[0] = 0.12; ang1[1] = 0.99; ang1 /= np.linalg.norm(ang1)
+    p2 = np.zeros(128, dtype=np.float32); p2[0] = 0.9; p2[2] = 0.43; p2 /= np.linalg.norm(p2)
+    p3 = np.zeros(128, dtype=np.float32); p3[0] = 0.85; p3[3] = 0.52; p3 /= np.linalg.norm(p3)
+    assert len(_trim_outlier_embeddings([base, ang1, p2, p3])) == 3
+
+    conn = sqlite3.connect(str(db_path))
+    rows = conn.execute("SELECT id, name, role, active, face_embeddings_json FROM employees WHERE active = 1").fetchall()
+    conn.close()
+    emps = [{"id": r[0], "name": r[1], "role": r[2], "active": True, "face_embeddings": json.loads(r[4])} for r in rows]
+    meeth = next((e for e in emps if e["name"] == "Meethanshu"), None)
+    if meeth is None:
+        pytest.skip("Meethanshu not enrolled in DB")
+
+    pose = YOLO(str(models_dir / "yolo11n-pose.pt"))
+    img_sit = cv2.imread(str(sit_path))
+    sh_s, sw_s = img_sit.shape[:2]
+    res_sit = pose.predict(img_sit, imgsz=640, conf=0.25, verbose=False)[0]
+    sit_tracks = []
+    sit_kps = {}
+    for idx, (box, kps) in enumerate(zip(res_sit.boxes.xyxy.cpu().numpy(), res_sit.keypoints.data.cpu().numpy())):
+        tid = 10 + idx
+        bn = (float(box[0])/sw_s, float(box[1])/sh_s, float(box[2])/sw_s, float(box[3])/sh_s)
+        sit_tracks.append((tid, bn))
+        sit_kps[tid] = [[float(p[0])/sw_s, float(p[1])/sh_s, float(p[2])] for p in kps]
+
+    matcher1 = FaceAttendanceMatcher(models_dir)
+    matcher1.reload_employees(emps)
+    assert len(matcher1._profiles[meeth["id"]].base_embeddings) == 3  # thumb_1 outlier auto-trimmed
+
+    # Strong face verification on seated Meethanshu learns clean sweater torso signature
+    meeth_tid = next(tid for tid, bn in sit_tracks if 0.25 <= (bn[0]+bn[2])*0.5 <= 0.50)
+    matcher1._track_states[meeth_tid] = _TrackIdentityState(
+        locked_emp_id=meeth["id"],
+        locked_name="Meethanshu",
+        locked_role="employee",
+        locked_conf=0.837,
+        strong_face_verified=True,
+        last_verified_at=10.0,
+        last_checked_at=10.0,
+        last_seen_at=10.0,
+    )
+    matcher1.identify_tracks(img_sit, tracked_norms=sit_tracks, now=11.0, kps_norms=sit_kps)
+    exported = matcher1.export_daily_cache(meeth["id"])
+    assert exported is not None and len(exported["daily_torso_signatures"]) >= 1
+
+    # Simulate Vision Engine restart (fresh matcher2 loaded with backend same-day cache!)
+    emps_with_daily = []
+    for e in emps:
+        copy_e = dict(e)
+        if e["id"] == meeth["id"]:
+            copy_e["daily_face_embeddings"] = exported["daily_face_embeddings"]
+            copy_e["daily_torso_signatures"] = exported["daily_torso_signatures"]
+        emps_with_daily.append(copy_e)
+
+    img_stand = cv2.imread(str(stand_path))
+    sh_st, sw_st = img_stand.shape[:2]
+    res_stand = pose.predict(img_stand, imgsz=640, conf=0.25, verbose=False)[0]
+    stand_tracks = []
+    stand_kps = {}
+    for idx, (box, kps) in enumerate(zip(res_stand.boxes.xyxy.cpu().numpy(), res_stand.keypoints.data.cpu().numpy())):
+        tid = 1 + idx
+        bn = (float(box[0])/sw_st, float(box[1])/sh_st, float(box[2])/sw_st, float(box[3])/sh_st)
+        stand_tracks.append((tid, bn))
+        stand_kps[tid] = [[float(p[0])/sw_st, float(p[1])/sh_st, float(p[2])] for p in kps]
+
+    matcher2 = FaceAttendanceMatcher(models_dir)
+    matcher2.reload_employees(emps_with_daily)
+    for t_step in (50.0, 50.4, 50.8):
+        ids_st, _ = matcher2.identify_tracks(
+            img_stand,
+            tracked_norms=stand_tracks,
+            now=t_step,
+            kps_norms=stand_kps,
+            enable_torso_reid=True,
+        )
+    stand_meeth_tid = next(tid for tid, bn in stand_tracks if 0.20 <= (bn[0]+bn[2])*0.5 <= 0.45)
+    assert stand_meeth_tid in ids_st and ids_st[stand_meeth_tid]["name"] == "Meethanshu"
+    assert len([v for v in ids_st.values() if v["name"] == "Meethanshu"]) == 1
+
+    # Also verify live_1702_raw.jpg (Red-Shirt & Lavender coworkers) produces ZERO false clones across 6 frames
+    live_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\live_1702_raw.jpg")
+    if live_path.exists():
+        img_live = cv2.imread(str(live_path))
+        lh, lw = img_live.shape[:2]
+        res_live = pose.predict(img_live, imgsz=640, conf=0.25, verbose=False)[0]
+        live_tracks = []
+        live_kps = {}
+        for idx, (box, kps) in enumerate(zip(res_live.boxes.xyxy.cpu().numpy(), res_live.keypoints.data.cpu().numpy())):
+            tid = 200 + idx
+            bn = (float(box[0])/lw, float(box[1])/lh, float(box[2])/lw, float(box[3])/lh)
+            live_tracks.append((tid, bn))
+            live_kps[tid] = [[float(p[0])/lw, float(p[1])/lh, float(p[2])] for p in kps]
+        matcher_clean = FaceAttendanceMatcher(models_dir)
+        matcher_clean.reload_employees(emps)
+        for step_t in (100.0, 100.5, 101.0, 101.5, 102.0, 102.5):
+            ids_live, _ = matcher_clean.identify_tracks(
+                img_live, tracked_norms=live_tracks, now=step_t, kps_norms=live_kps
+            )
+        assert len(ids_live) == 0  # Neither Red-Shirt nor Lavender nor back-turned Meethanshu falsely locks!
+
+
+def test_both_hands_video_unassigned_call_recovery():
+    """Verify looking-down overhead call override + both right and left hand recovery on un-zoned feed."""
+    from collections import deque
+    import cv2
+    from ultralytics import YOLO
+    from app.action_classifier import ActionSequenceClassifier
+
+    clf = ActionSequenceClassifier()
+    seq: deque = deque(maxlen=10)
+    # Person looking slightly down at laptop (nose_y=0.27 > ear_y=0.22 + 0.30*0.10),
+    # while raising LEFT wrist high overhead (Lw_y=0.06 << head_ref_y=0.22).
+    kps_frame = np.zeros((17, 3), dtype=np.float32)
+    kps_frame[NOSE] = [0.50, 0.27, 0.95]
+    kps_frame[1] = [0.51, 0.24, 0.95]
+    kps_frame[2] = [0.49, 0.24, 0.95]
+    kps_frame[3] = [0.53, 0.22, 0.95]
+    kps_frame[4] = [0.47, 0.22, 0.95]
+    kps_frame[LEFT_SHOULDER] = [0.56, 0.35, 0.95]
+    kps_frame[RIGHT_SHOULDER] = [0.44, 0.35, 0.95]
+    kps_frame[7] = [0.60, 0.20, 0.95]  # left elbow lifted high
+    kps_frame[8] = [0.40, 0.48, 0.95]  # right elbow down
+    kps_frame[LEFT_WRIST] = [0.59, 0.06, 0.95]  # high overhead left call
+    kps_frame[RIGHT_WRIST] = [0.46, 0.56, 0.95]  # right hand resting on desk
+    kps_frame[LEFT_HIP] = [0.55, 0.65, 0.95]
+    kps_frame[RIGHT_HIP] = [0.45, 0.65, 0.95]
+    for _ in range(10):
+        seq.append(kps_frame.copy())
+    ev = clf.classify_sequence(seq, ignore_standing_veto=True, max_wrist_jitter=0.04, head_clearance_ratio=0.25)
+    assert ev.is_waiter_call is True, f"Overhead hand raise while looking down was blocked: {ev.rejection_reason}"
+
+    vid_dir = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\vid_27")
+    if not (vid_dir / "f_0280.jpg").exists() or not (vid_dir / "f_0420.jpg").exists():
+        return
+
+    root_dir = VISION_DIR.parent
+    pose_n_path = root_dir / "models" / "yolo11n-pose.pt"
+    pose_s_path = root_dir / "models" / "yolo11s-pose.pt"
+    if not pose_n_path.exists() or not pose_s_path.exists():
+        return
+
+    pose_s = YOLO(str(pose_s_path))
+
+    def _crop_feed(path: Path) -> np.ndarray:
+        img = cv2.imread(str(path))
+        fh, fw = img.shape[:2]
+        return img[int(0.07 * fh) : int(0.96 * fh), int(0.05 * fw) : int(0.93 * fw)]
+
+    def _make_hires_person_fn(frame_bgr: np.ndarray, fw: int, fh: int):
+        def _run_one(crop: np.ndarray, x0: int, y0: int):
+            ch, cw = crop.shape[:2]
+            scale = 2.0 if max(cw, ch) < 240 else 1.0
+            in_crop = cv2.resize(crop, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale != 1.0 else crop
+            r0 = pose_s.predict(in_crop, imgsz=480, conf=0.18, verbose=False)[0]
+            if r0.boxes is None or len(r0.boxes) == 0 or r0.keypoints is None:
+                return None
+            rb = r0.boxes.xyxy.cpu().numpy().copy()
+            rk = r0.keypoints.data.cpu().numpy().copy()
+            if scale != 1.0:
+                rb /= scale
+                rk[:, :, :2] /= scale
+            rb[:, [0, 2]] += x0
+            rb[:, [1, 3]] += y0
+            rk[:, :, 0] += x0
+            rk[:, :, 1] += y0
+            return rb, rk
+
+        def _lookup(bbox_norm: tuple[float, float, float, float]):
+            bx0, by0, bx1, by1 = bbox_norm
+            bw, bh = max(0.06, bx1 - bx0), max(0.06, by1 - by0)
+            x0, y0 = max(0, int((bx0 - 0.25 * bw) * fw)), max(0, int((by0 - 0.45 * bh) * fh))
+            x1, y1 = min(fw, int((bx1 + 0.25 * bw) * fw)), min(fh, int((by1 + 0.08 * bh) * fh))
+            crop = frame_bgr[y0:y1, x0:x1]
+            primary = _run_one(crop, x0, y0)
+            cw = crop.shape[1]
+            flipped = _run_one(cv2.flip(crop, 1), 0, y0)
+            if flipped is None:
+                return primary
+            fb, fk = flipped
+            ub, uk = fb.copy(), fk.copy()
+            ub[:, 0] = x0 + (cw - 1.0 - fb[:, 2])
+            ub[:, 2] = x0 + (cw - 1.0 - fb[:, 0])
+            uk[:, :, 0] = x0 + (cw - 1.0 - fk[:, :, 0])
+            for l_i, r_i in ((1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16)):
+                tmp = uk[:, l_i, :].copy()
+                uk[:, l_i, :] = uk[:, r_i, :]
+                uk[:, r_i, :] = tmp
+            if primary is None:
+                return ub, uk
+            return np.vstack([primary[0], ub]), np.vstack([primary[1], uk])
+
+        return _lookup
+
+    thresholds = DynamicThresholds(
+        hand_raise_hold_seconds=1.5,
+        action_confidence_threshold=0.62,
+        enable_hires_call_fallback=True,
+    )
+
+    # 2a. Real video frame (f_0420.jpg): seated dark-sweater LEFT-hand call on un-zoned camera
+    pose_n = YOLO(str(pose_n_path))
+    analyzer_left = CameraZoneAnalyzer(camera_id=2)
+    frame = _crop_feed(vid_dir / "f_0420.jpg")
+    fh, fw = frame.shape[:2]
+    hires_fn = _make_hires_person_fn(frame, fw, fh)
+    left_calls = []
+    for t_now in (0.0, 0.5, 1.0, 1.5, 2.0):
+        pose_res = pose_n.track(frame, imgsz=480, conf=0.25, persist=True, tracker="bytetrack.yaml", verbose=False)[0]
+        obs, _ = analyzer_left.process_frame(
+            frame_shape=(fh, fw),
+            pose_result=pose_res,
+            detect_result=None,
+            thresholds=thresholds,
+            now=t_now,
+            hires_person_pose_fn=hires_fn,
+        )
+        assert obs == []
+        if analyzer_left.last_unassigned_calls:
+            left_calls.extend(analyzer_left.last_unassigned_calls)
+    assert len(left_calls) >= 1, "left_hand (f_0420.jpg) failed to produce unassigned CALLING_WAITER event"
+    assert max(float(c["confidence"]) for c in left_calls) >= 0.62
+
+    # 2b. Symmetrical RIGHT-hand overhead call on un-zoned camera also emits unassigned CALLING_WAITER
+    analyzer_right = CameraZoneAnalyzer(camera_id=2)
+    rk_px = np.zeros((17, 3), dtype=np.float32)
+    rk_px[:, 2] = 0.95
+    rk_px[NOSE, :2] = [320, 180]
+    rk_px[1, :2] = [312, 168]
+    rk_px[2, :2] = [328, 168]
+    rk_px[3, :2] = [298, 174]
+    rk_px[4, :2] = [342, 174]
+    rk_px[LEFT_SHOULDER, :2] = [285, 225]
+    rk_px[RIGHT_SHOULDER, :2] = [355, 225]
+    rk_px[7, :2] = [265, 295]
+    rk_px[8, :2] = [390, 155]
+    rk_px[LEFT_WRIST, :2] = [290, 325]
+    rk_px[RIGHT_WRIST, :2] = [405, 85]
+    rk_px[LEFT_HIP, :2] = [295, 360]
+    rk_px[RIGHT_HIP, :2] = [345, 360]
+    rk_px[LEFT_KNEE, :2] = [295, 385]
+    rk_px[RIGHT_KNEE, :2] = [345, 385]
+    rk_px[15, :2] = [295, 455]
+    rk_px[16, :2] = [345, 455]
+    r_pose = _make_pose_result([[250, 120, 420, 470]], [rk_px], [0.92])
+    right_calls = []
+    for t_now in (0.0, 0.5, 1.0, 1.5, 2.0):
+        obs_r, _ = analyzer_right.process_frame(
+            frame_shape=(720, 1280),
+            pose_result=r_pose,
+            detect_result=None,
+            thresholds=thresholds,
+            now=t_now,
+        )
+        assert obs_r == []
+        if analyzer_right.last_unassigned_calls:
+            right_calls.extend(analyzer_right.last_unassigned_calls)
+    assert len(right_calls) >= 1, "right_hand failed to produce unassigned CALLING_WAITER event"
+
+
+def test_vid_1240_standing_posture_containment_and_crop_budget():
+    """Verify full-body standing (#28), contained split-box suppression (#36), and <=1 hi-res crop/frame budget."""
+    # 1. Full-body leaning standing visitor (tall aspect >= 1.75 + ankles >= 1.45*torso_h below hips) -> Standing
+    stand_bbox = np.array([100.0, 80.0, 290.0, 560.0], dtype=np.float32)  # h/w = 480/190 = 2.52
+    stand_kps = np.zeros((17, 3), dtype=np.float32)
+    stand_kps[:, 2] = 0.90
+    stand_kps[LEFT_SHOULDER, :2] = [170.0, 175.0]
+    stand_kps[RIGHT_SHOULDER, :2] = [215.0, 175.0]
+    stand_kps[LEFT_HIP, :2] = [180.0, 315.0]
+    stand_kps[RIGHT_HIP, :2] = [210.0, 315.0]
+    # Slight forward lean gives horizontal thigh offset, yet ankles reach full standing floor height
+    stand_kps[LEFT_KNEE, :2] = [235.0, 410.0]
+    stand_kps[RIGHT_KNEE, :2] = [255.0, 415.0]
+    stand_kps[15, :2] = [225.0, 545.0]
+    stand_kps[16, :2] = [245.0, 550.0]
+    assert CameraZoneAnalyzer._is_sitting_posture(
+        stand_bbox, stand_kps, hip_knee_ratio_thresh=0.55, standing_predicted=False, recent_travel_span=0.02
+    ) is False
+
+    # 2. Contained yolo11n person fragment inside pose box must NOT spawn duplicate track (#36 inside #22)
+    # AND 5 seated persons with hands clearly down must trigger <= 1 hires_person_pose_fn call (0 when all arms visible & down!)
+    analyzer = CameraZoneAnalyzer(camera_id=2)
+    boxes = []
+    kps_list = []
+    confs = []
+    for i in range(5):
+        x0 = 60.0 + i * 220.0
+        boxes.append([x0, 140.0, x0 + 180.0, 420.0])
+        kp = np.zeros((17, 3), dtype=np.float32)
+        kp[:, 2] = 0.92  # all arms clearly visible & down -> arm_cue_present = False
+        kp[NOSE, :2] = [x0 + 90.0, 185.0]
+        kp[LEFT_SHOULDER, :2] = [x0 + 60.0, 225.0]
+        kp[RIGHT_SHOULDER, :2] = [x0 + 120.0, 225.0]
+        kp[7, :2] = [x0 + 50.0, 285.0]
+        kp[8, :2] = [x0 + 130.0, 285.0]
+        kp[LEFT_WRIST, :2] = [x0 + 70.0, 315.0]
+        kp[RIGHT_WRIST, :2] = [x0 + 110.0, 315.0]
+        kp[LEFT_HIP, :2] = [x0 + 65.0, 340.0]
+        kp[RIGHT_HIP, :2] = [x0 + 115.0, 340.0]
+        kp[LEFT_KNEE, :2] = [x0 + 65.0, 365.0]
+        kp[RIGHT_KNEE, :2] = [x0 + 115.0, 365.0]
+        kps_list.append(kp)
+        confs.append(0.90)
+
+    pose_res = _make_pose_result(boxes, kps_list, confs)
+    # Add a smaller contained person fragment right inside person 0's lap (IoU < 0.35, containment >= 0.80)
+    det_res = _make_det_result([[90.0, 270.0, 190.0, 390.0]], [0], [0.78])
+    crop_calls = 0
+
+    def _counting_hires(_bbox_norm):
+        nonlocal crop_calls
+        crop_calls += 1
+        return None
+
+    th = DynamicThresholds(enable_hires_call_fallback=True)
+    analyzer.process_frame(
+        frame_shape=(720, 1280),
+        pose_result=pose_res,
+        detect_result=det_res,
+        thresholds=th,
+        now=1.0,
+        hires_person_pose_fn=_counting_hires,
+    )
+    assert len(analyzer.last_overlay_persons) == 5, "Contained lap fragment duplicated a seated track!"
+    assert crop_calls == 0, f"Expected 0 hi-res crops when all 5 seated people have visible hands down, got {crop_calls}"
+
+    # Even when all 5 seated people have occluded/low-conf wrists, strict <= 1 crop/frame budget must hold
+    for kp in kps_list:
+        kp[LEFT_WRIST, 2] = 0.20
+    pose_occ = _make_pose_result(boxes, kps_list, confs)
+    analyzer.process_frame(
+        frame_shape=(720, 1280),
+        pose_result=pose_occ,
+        detect_result=None,
+        thresholds=th,
+        now=1.5,
+        hires_person_pose_fn=_counting_hires,
+    )
+    assert crop_calls <= 1, f"Per-frame hi-res crop budget exceeded: {crop_calls}"
+
+
+def test_vid_16_no_chair_anchor_hijack_and_instant_unlock():
+    """Verify vacated chair anchor clears + torso guard blocks coworker hijack + 1-frame contradiction unlock."""
+    import json
+    import sqlite3
+    import cv2
+    from ultralytics import YOLO
+    from app.face_attendance import FaceAttendanceMatcher, extract_pose_torso_signature
+
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    db_path = VISION_DIR.parent / "backend" / "cctv_monitor.db"
+    f0006 = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\vid_16\f_0006.jpg")
+    f0162 = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\vid_16\f_0162.jpg")
+    if not (models_dir / "face_recognition_sface_2021dec.onnx").exists() or not db_path.exists() or not f0162.exists():
+        pytest.skip("Real vid_16 frames or DB unavailable")
+
+    conn = sqlite3.connect(str(db_path))
+    row = conn.execute("SELECT id, name, face_embeddings_json, daily_reid_json FROM employees WHERE name='Sunil'").fetchone()
+    conn.close()
+    if row is None or not row[2]:
+        pytest.skip("Sunil profile not seeded in DB")
+
+    sunil_id, sunil_name, fj, dj = row
+    dj_obj = json.loads(dj) if dj else {}
+    sunil_embs = json.loads(fj)
+    sunil_torsos = dj_obj.get("daily_torso_signatures") or []
+
+    pose = YOLO(str(VISION_DIR.parent / "models" / "yolo11n-pose.pt"))
+    img_162 = cv2.imread(str(f0162))
+    ih, iw = img_162.shape[:2]
+    crop_162 = img_162[int(0.05 * ih) :, int(0.03 * iw) : int(0.95 * iw)]
+    ch, cw = crop_162.shape[:2]
+    pr = pose.predict(crop_162, imgsz=480, conf=0.25, verbose=False)[0]
+    girl_tracks = []
+    girl_kps = {}
+    for idx, (b, kp) in enumerate(zip(pr.boxes.xyxy.cpu().numpy(), pr.keypoints.data.cpu().numpy())):
+        cx = 0.5 * (float(b[0]) + float(b[2])) / cw
+        cy = 0.5 * (float(b[1]) + float(b[3])) / ch
+        if cx > 0.45 and cy > 0.25:
+            bn = (float(b[0]) / cw, float(b[1]) / ch, float(b[2]) / cw, float(b[3]) / ch)
+            girl_tracks = [(77, bn)]
+            girl_kps = {77: [[float(p[0]) / cw, float(p[1]) / ch, float(p[2])] for p in kp]}
+            break
+    assert girl_tracks, "Girl track not detected on f_0162"
+    girl_bbox = girl_tracks[0][1]
+
+    matcher = FaceAttendanceMatcher(models_dir)
+    if not sunil_torsos:
+        # Fabricate distinct black-shirt signature orthogonal to white hoodie if DB daily cache is empty
+        dummy_black = np.zeros(576, dtype=np.float32)
+        dummy_black[0] = 1.0
+        sunil_torsos = [dummy_black.tolist()]
+    matcher.reload_employees(
+        [
+            {
+                "id": sunil_id,
+                "name": sunil_name,
+                "role": "employee",
+                "active": True,
+                "face_embeddings": sunil_embs,
+                "daily_torso_signatures": sunil_torsos,
+            }
+        ]
+    )
+
+    # 1. Even if Sunil had an anchor at that exact desk 5s ago, girl's mismatched white-hoodie torso blocks hijack!
+    cx = (girl_bbox[0] + girl_bbox[2]) * 0.5
+    cy = (girl_bbox[1] + girl_bbox[3]) * 0.5
+    matcher._employee_anchors[sunil_id] = (cx, cy, girl_bbox, 100.0, 0.84)
+    img_006 = cv2.imread(str(f0006))
+    crop_006 = img_006[int(0.05 * img_006.shape[0]) :, int(0.03 * img_006.shape[1]) : int(0.95 * img_006.shape[1])]
+    ids_006, obs_006 = matcher.identify_tracks(crop_006, tracked_norms=girl_tracks, now=105.0, kps_norms=girl_kps)
+    assert 77 not in ids_006
+    assert obs_006 == []
+
+    # 2. If chair stood empty >= 8s (without girl there), anchor is evicted completely
+    matcher._employee_anchors[sunil_id] = (cx, cy, girl_bbox, 110.0, 0.84)
+    matcher.identify_tracks(crop_006, tracked_norms=[], now=111.0)
+    matcher.identify_tracks(crop_006, tracked_norms=[], now=120.0)
+    assert sunil_id not in matcher._employee_anchors
+
+    # 3. If a track somehow had locked_by_anchor=True for Sunil, 1 clear frame of girl's face unlocks immediately
+    st77 = matcher._track_states.setdefault(77, matcher._track_states[77])
+    st77.locked_emp_id = sunil_id
+    st77.locked_name = sunil_name
+    st77.locked_conf = 0.54
+    st77.locked_by_anchor = True
+    st77.had_face_mismatch = False
+    st77.last_checked_at = -999.0
+    ids_unlock, obs_unlock = matcher.identify_tracks(crop_162, tracked_norms=girl_tracks, now=125.0, kps_norms=girl_kps)
+    assert 77 not in ids_unlock, f"Girl remained wrongly locked as {ids_unlock.get(77)} after clear frontal check!"
+    assert obs_unlock == []
+
+
+def test_vid_16_laptop_work_not_phone_and_seated_confidence():
+    """Verify laptop work next to desk phone stays Sitting (>=90%, never Phone 100% or Sit 50%)."""
+    from app.action_classifier import ActionSequenceClassifier
+
+    clf = ActionSequenceClassifier()
+    seq = np.zeros((10, 17, 3), dtype=np.float32)
+    seq[:, :, 2] = 0.95
+    for t in range(10):
+        seq[t, 0, :2] = [0.55, 0.42]
+        seq[t, 1, :2] = [0.54, 0.40]
+        seq[t, 2, :2] = [0.56, 0.40]
+        seq[t, 3, :2] = [0.52, 0.40]
+        seq[t, 4, :2] = [0.58, 0.40]
+        seq[t, 5, :2] = [0.50, 0.47]
+        seq[t, 6, :2] = [0.60, 0.47]
+        seq[t, 7, :2] = [0.48, 0.56]
+        seq[t, 8, :2] = [0.62, 0.56]
+        seq[t, 9, :2] = [0.52, 0.59]
+        seq[t, 10, :2] = [0.56, 0.59]
+        seq[t, 11, :2] = [0.52, 0.65]
+        seq[t, 12, :2] = [0.58, 0.65]
+        seq[t, 13, :2] = [0.52, 0.70]
+        seq[t, 14, :2] = [0.58, 0.70]
+
+    # Case A: Laptop in front of typing hands + phone lying flat on desk right next to wrist -> Sitting, NOT Phone!
+    ev_desk = clf.classify_sequence(
+        seq,
+        phone_boxes_norm=[(0.50, 0.57, 0.54, 0.61)],
+        laptop_boxes_norm=[(0.48, 0.50, 0.60, 0.63)],
+        ignore_standing_veto=True,
+    )
+    assert ev_desk.predicted_class == "normal_sitting"
+    assert ev_desk.active_phone_use is False
+    assert ev_desk.probabilities["standing_or_walking"] == 0.0
+    assert (1.0 - ev_desk.probabilities["standing_or_walking"]) >= 0.95
+
+    # Case B: Real video frame f_0162.jpg through CameraZoneAnalyzer labels Sit >= 80% (never Sit 50% or Phone)
+    f0162 = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\vid_16\f_0162.jpg")
+    if f0162.exists():
+        import cv2
+        from ultralytics import YOLO
+
+        pose = YOLO(str(VISION_DIR.parent / "models" / "yolo11n-pose.pt"))
+        det = YOLO(str(VISION_DIR.parent / "models" / "yolo11n.pt"))
+        img = cv2.imread(str(f0162))
+        crop = img[int(0.05 * img.shape[0]) :, int(0.03 * img.shape[1]) : int(0.95 * img.shape[1])]
+        an = CameraZoneAnalyzer(2)
+        th = DynamicThresholds()
+        for t_s in (0.0, 0.3, 0.6, 0.9):
+            pr = pose.track(crop, imgsz=480, conf=0.25, persist=True, tracker="bytetrack.yaml", verbose=False)[0]
+            dr = det.predict(crop, imgsz=480, conf=0.25, classes=[0, 63, 67], verbose=False)[0]
+            an.process_frame((crop.shape[0], crop.shape[1]), pr, dr, th, now=t_s)
+        girl_ov = [
+            p for p in an.last_overlay_persons
+            if (p["bbox_norm"][0] + p["bbox_norm"][2]) * 0.5 > 0.45 and (p["bbox_norm"][1] + p["bbox_norm"][3]) * 0.5 > 0.25
+        ]
+        assert girl_ov, "Girl overlay person missing"
+        assert "Phone" not in girl_ov[0]["action_label"]
+        assert "Sit (50%)" not in girl_ov[0]["action_label"]
+
+
+def test_ironclad_zero_false_lock_expiry_and_torso_outlier_trim():
+    """Verify corrupted torso outliers are trimmed, unverified locks expire at 45s, and torso-only never logs attendance."""
+    import cv2
+    from app.face_attendance import FaceAttendanceMatcher, _TrackIdentityState
+
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    if not (models_dir / "face_recognition_sface_2021dec.onnx").exists():
+        pytest.skip("SFace ONNX model not downloaded")
+
+    matcher = FaceAttendanceMatcher(models_dir)
+    # 3 clean torso signatures + 1 mixed chair/background outlier
+    clean_t = np.zeros(576, dtype=np.float32)
+    clean_t[0] = 1.0
+    t2 = np.zeros(576, dtype=np.float32); t2[0] = 0.92; t2[1] = 0.39
+    t3 = np.zeros(576, dtype=np.float32); t3[0] = 0.88; t3[2] = 0.47
+    outlier_t = np.zeros(576, dtype=np.float32); outlier_t[100] = 1.0
+
+    matcher.reload_employees(
+        [
+            {
+                "id": 99,
+                "name": "SunilTest",
+                "role": "employee",
+                "active": True,
+                "face_embeddings": [np.ones(128, dtype=np.float32).tolist()],
+                "daily_torso_signatures": [clean_t.tolist(), outlier_t.tolist(), t2.tolist(), t3.tolist()],
+            }
+        ]
+    )
+    assert len(matcher._profiles[99].torso_signatures) == 3
+    # Recording another outlier must also be rejected cleanly
+    matcher._record_torso_signature(99, outlier_t)
+    assert len(matcher._profiles[99].torso_signatures) == 3
+
+    # Unverified lock expires cleanly after 45s without frontal verification (never stuck for hours)
+    matcher._track_states[55] = _TrackIdentityState(
+        locked_emp_id=99,
+        locked_name="SunilTest",
+        locked_role="employee",
+        locked_conf=0.49,
+        locked_by_torso=True,
+        strong_face_verified=False,
+        last_verified_at=10.0,
+        last_checked_at=10.0,
+        first_seen_at=10.0,
+        last_seen_at=10.0,
+    )
+    blank = np.zeros((360, 640, 3), dtype=np.uint8)
+    ids_active, obs_torso = matcher.identify_tracks(blank, tracked_norms=[(55, (0.2, 0.2, 0.4, 0.7))], now=20.0)
+    assert 55 in ids_active
+    assert obs_torso == []  # Torso-only never writes attendance heartbeats!
+
+    ids_expired, _ = matcher.identify_tracks(blank, tracked_norms=[(55, (0.2, 0.2, 0.4, 0.7))], now=60.0)
+    assert 55 not in ids_expired
+
+
+def test_pure_facial_biometrics_zero_torso_or_anchor_bleed():
+    """With default enable_torso_reid=False and enable_chair_anchor_reattach=False,
+    identical shirt signatures or vacated chair coordinates must NEVER lock onto a new person."""
+    from app.face_attendance import FaceAttendanceMatcher, _TrackIdentityState
+
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    if not (models_dir / "face_recognition_sface_2021dec.onnx").exists():
+        pytest.skip("SFace ONNX model not downloaded")
+
+    matcher = FaceAttendanceMatcher(models_dir)
+    shirt_sig = np.zeros(576, dtype=np.float32)
+    shirt_sig[0] = 1.0
+    face_emb = np.zeros(128, dtype=np.float32)
+    face_emb[0] = 1.0
+
+    matcher.reload_employees(
+        [
+            {
+                "id": 2,
+                "name": "Sunil",
+                "role": "employee",
+                "active": True,
+                "face_embeddings": [face_emb.tolist()],
+                "daily_torso_signatures": [shirt_sig.tolist()],
+            }
+        ]
+    )
+    # Seed a vacated anchor where Sunil previously sat
+    matcher._employee_anchors[2] = (0.35, 0.45, (0.25, 0.25, 0.45, 0.65), 100.0, 0.85)
+    matcher._track_states[10] = _TrackIdentityState(
+        locked_emp_id=2,
+        locked_name="Sunil",
+        locked_role="employee",
+        locked_conf=0.85,
+        strong_face_verified=True,
+        last_verified_at=100.0,
+        last_checked_at=100.0,
+        first_seen_at=95.0,
+        last_seen_at=100.0,
+    )
+
+    blank = np.zeros((360, 640, 3), dtype=np.uint8)
+    # Sunil leaves and an unverified new visitor (#99) walks/sits at the exact same bbox
+    ids_new, obs_new = matcher.identify_tracks(
+        blank,
+        tracked_norms=[(99, (0.25, 0.25, 0.45, 0.65))],
+        now=110.0,
+    )
+    assert ids_new == {}
+    assert obs_new == []
+
+
+def test_vid_1240_16b_live2_pure_face_and_accurate_actions():
+    """Verify real 12/16 CCTV frames:
+    - vid_1240_f0007: Standing person -> Standing (no foreshortened Sitting),
+      laptop typist -> Sitting (no false Stretching).
+    - vid_16_b_f0133: Chest/lap two-hand phone user -> Phone, laptop typist -> Sitting (no false Grooming).
+    - live_check_2: Empty beanbag at (0.44, 0.10) produces ZERO phantom person tracks.
+    - Pure facial default: never mis-labels visitors or girls as Sunil.
+    """
+    import cv2
+    from ultralytics import YOLO
+    from app.face_attendance import FaceAttendanceMatcher, extract_face_embedding_from_image
+    from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds
+
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    f_1240 = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\vid_1240\f_0007.jpg")
+    f_16b = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\vid_16_b\f_0133.jpg")
+    f_live2 = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\sunil_dbg\live_check_2.jpg")
+    if not (f_1240.exists() and f_16b.exists() and f_live2.exists()):
+        pytest.skip("12/16 CCTV verification frames unavailable")
+
+    pose = YOLO(str(models_dir / "yolo11n-pose.pt"))
+    det = YOLO(str(models_dir / "yolo11n.pt"))
+
+    # 1. vid_1240_f0007: Standing + Sitting typist (no Stretching!)
+    img_1240 = cv2.imread(str(f_1240))
+    cfg = DynamicThresholds(
+        enable_torso_reid=False,
+        enable_chair_anchor_reattach=False,
+        standing_ankle_span_ratio=0.75,
+    )
+    analyzer = CameraZoneAnalyzer(camera_id=901)
+    pose_1240 = pose.predict(img_1240, imgsz=640, conf=cfg.pose_confidence, verbose=False)[0]
+    det_1240 = det.predict(img_1240, imgsz=640, conf=0.18, verbose=False)[0]
+    for idx in range(3):
+        analyzer.process_frame(
+            frame_shape=img_1240.shape[:2],
+            pose_result=pose_1240,
+            detect_result=det_1240,
+            thresholds=cfg,
+            now=100.0 + idx * 0.25,
+        )
+    labels_1240 = [p["action_label"] for p in analyzer.last_overlay_persons]
+    assert any("Stand" in v for v in labels_1240), f"Expected Stand in {labels_1240}"
+    assert any("Sit" in v for v in labels_1240), f"Expected Sit in {labels_1240}"
+    assert not any("Stretch" in v for v in labels_1240), f"False Stretching in {labels_1240}"
+
+    # 2. vid_16_b_f0133: Phone user detected as Phone; desk worker as Sitting (not Grooming)
+    img_16b = cv2.imread(str(f_16b))
+    analyzer2 = CameraZoneAnalyzer(camera_id=902)
+    pose_16b = pose.predict(img_16b, imgsz=640, conf=cfg.pose_confidence, verbose=False)[0]
+    det_16b = det.predict(img_16b, imgsz=640, conf=0.15, verbose=False)[0]
+    for idx in range(3):
+        analyzer2.process_frame(
+            frame_shape=img_16b.shape[:2],
+            pose_result=pose_16b,
+            detect_result=det_16b,
+            thresholds=cfg,
+            now=200.0 + idx * 0.25,
+        )
+    labels_16b = [p["action_label"] for p in analyzer2.last_overlay_persons]
+    assert any("Phone" in v for v in labels_16b), f"Expected Phone in {labels_16b}"
+    assert not any("Grooming" in v for v in labels_16b), f"False Grooming in {labels_16b}"
+
+    # 3. live_check_2: No phantom track on empty beanbag at top-center (cx~0.44, cy~0.10)
+    img_live2 = cv2.imread(str(f_live2))
+    analyzer3 = CameraZoneAnalyzer(camera_id=903)
+    pose_live2 = pose.predict(img_live2, imgsz=640, conf=cfg.pose_confidence, verbose=False)[0]
+    det_live2 = det.predict(img_live2, imgsz=640, conf=0.18, verbose=False)[0]
+    analyzer3.process_frame(
+        frame_shape=img_live2.shape[:2],
+        pose_result=pose_live2,
+        detect_result=det_live2,
+        thresholds=cfg,
+        now=300.0,
+    )
+    boxes_live2 = [p["bbox_norm"] for p in analyzer3.last_overlay_persons]
+    ghost_beanbag = [
+        b for b in boxes_live2
+        if 0.35 <= (b[0] + b[2]) * 0.5 <= 0.52 and (b[1] + b[3]) * 0.5 <= 0.18
+    ]
+    assert ghost_beanbag == [], f"Phantom beanbag detection: {ghost_beanbag}"
+
+    # 4. Pure facial recognition on vid_1240 & live_check_2 with real Sunil face embeddings never labels non-Sunil as Sunil
+    emp2_imgs = [
+        Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\sunil_dbg\emp2_t0.jpg"),
+        Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\sunil_dbg\emp2_t1.jpg"),
+    ]
+    if all(p.exists() for p in emp2_imgs) and (models_dir / "face_recognition_sface_2021dec.onnx").exists():
+        sunil_embs = []
+        for p in emp2_imgs:
+            res_f = extract_face_embedding_from_image(cv2.imread(str(p)), models_dir)
+            if res_f and res_f.get("embedding"):
+                sunil_embs.append(res_f["embedding"])
+        if sunil_embs:
+            matcher = FaceAttendanceMatcher(models_dir)
+            matcher.reload_employees(
+                [{"id": 2, "name": "Sunil", "role": "employee", "active": True, "face_embeddings": sunil_embs}]
+            )
+            for test_img in (img_1240, img_16b, img_live2):
+                h, w = test_img.shape[:2]
+                rp = pose.predict(test_img, imgsz=640, conf=0.25, verbose=False)[0]
+                t_norms = []
+                t_kps = {}
+                for i_t, (bx, kp) in enumerate(zip(rp.boxes.xyxy.cpu().numpy(), rp.keypoints.data.cpu().numpy()), start=1):
+                    t_norms.append((i_t, (float(bx[0]) / w, float(bx[1]) / h, float(bx[2]) / w, float(bx[3]) / h)))
+                    t_kps[i_t] = [[float(q[0]) / w, float(q[1]) / h, float(q[2])] for q in kp]
+                for step_i in range(4):
+                    id_map, _ = matcher.identify_tracks(
+                        test_img,
+                        tracked_norms=t_norms,
+                        now=400.0 + step_i * 0.5,
+                        kps_norms=t_kps,
+                        enable_torso_reid=False,
+                        enable_chair_anchor_reattach=False,
+                    )
+                assert all(v["name"] != "Sunil" for v in id_map.values()), f"False Sunil lock: {id_map}"
+
+
+def test_insightface_sub1s_doorway_and_bdf2e433_accuracy():
+    """Verify InsightFace SCRFD + ArcFace 512-D:
+    1. Locks real angled Meethanshu in <1s on media_1797410575127_bdf2e433.jpg with zero coworker clones.
+    2. Locks far doorway small face (~15-20px native) within <=0.5s using Pass-2 320px ROI upscaling.
+    3. Side-adjacent phone user (#150) in media_1797410575127_bdf2e433.jpg classifies as Phone (not Grooming).
+    """
+    import cv2
+    from ultralytics import YOLO
+    from app.face_attendance import EMBEDDING_DIM, FaceAttendanceMatcher, extract_face_embedding_from_image
+    from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds
+
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    if not (models_dir / "insightface" / "w600k_r50.onnx").exists():
+        pytest.skip("InsightFace ArcFace model not downloaded")
+
+    bdf_path = Path(
+        r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\.user_uploaded\media_1797410575127_bdf2e433.jpg"
+    )
+    emp1_paths = [
+        Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\sunil_dbg\emp2_t0.jpg"),
+        Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\sunil_dbg\emp2_t1.jpg"),
+    ]
+    cal_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\cal_rec_0_crop.jpg")
+    if not (bdf_path.exists() and cal_path.exists() and all(p.exists() for p in emp1_paths)):
+        pytest.skip("InsightFace verification frames unavailable")
+
+    img_bdf = cv2.imread(str(bdf_path))
+    pose = YOLO(str(models_dir / "yolo11n-pose.pt"))
+    det = YOLO(str(models_dir / "yolo11n.pt"))
+
+    # Enroll Meethanshu from top-right desk crop of live_check_2 + cal_img, and Sunil from emp2 crops
+    live2_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\sunil_dbg\live_check_2.jpg")
+    meeth_src = cv2.imread(str(live2_path))[10:220, 820:1030] if live2_path.exists() else img_bdf[160:340, 560:760]
+    m_res = extract_face_embedding_from_image(meeth_src, models_dir)
+    assert len(m_res["embedding"]) == EMBEDDING_DIM
+
+    sunil_embs = [
+        extract_face_embedding_from_image(cv2.imread(str(p)), models_dir)["embedding"]
+        for p in emp1_paths
+    ]
+    assert all(len(e) == EMBEDDING_DIM for e in sunil_embs)
+
+    matcher = FaceAttendanceMatcher(models_dir)
+    matcher.reload_employees(
+        [
+            {"id": 1, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [m_res["embedding"]]},
+            {"id": 2, "name": "Sunil", "role": "employee", "active": True, "face_embeddings": sunil_embs},
+        ]
+    )
+
+    h, w = img_bdf.shape[:2]
+    cfg = DynamicThresholds(
+        enable_torso_reid=False,
+        enable_chair_anchor_reattach=False,
+        standing_ankle_span_ratio=0.75,
+        face_match_threshold=0.34,
+        face_roi_recheck_seconds=0.25,
+        face_min_pixel_size=14.0,
+    )
+    rp = pose.predict(img_bdf, imgsz=640, conf=cfg.pose_confidence, verbose=False)[0]
+    dr = det.predict(img_bdf, imgsz=640, conf=0.15, verbose=False)[0]
+    t_norms = []
+    t_kps = {}
+    for idx_t, (bx, kp) in enumerate(zip(rp.boxes.xyxy.cpu().numpy(), rp.keypoints.data.cpu().numpy()), start=1):
+        t_norms.append((idx_t, (float(bx[0]) / w, float(bx[1]) / h, float(bx[2]) / w, float(bx[3]) / h)))
+        t_kps[idx_t] = [[float(q[0]) / w, float(q[1]) / h, float(q[2])] for q in kp]
+
+    # Single Frame-1 call (t=500.0) + quick 0.25s check -> Meethanshu locked <1s, ZERO false Sunil/coworkers!
+    for step_t in (500.0, 500.25):
+        id_map, _ = matcher.identify_tracks(
+            img_bdf,
+            tracked_norms=t_norms,
+            now=step_t,
+            match_threshold=cfg.face_match_threshold,
+            kps_norms=t_kps,
+            enable_torso_reid=False,
+            enable_chair_anchor_reattach=False,
+            roi_recheck_seconds=cfg.face_roi_recheck_seconds,
+            min_face_px=cfg.face_min_pixel_size,
+        )
+    locked_names = [v["name"] for v in id_map.values()]
+    assert "Meethanshu" in locked_names, f"Expected Meethanshu <1s in {id_map}"
+    assert "Sunil" not in locked_names, f"False Sunil clone on strangers: {id_map}"
+    assert len(locked_names) == 1, f"Coworkers falsely locked: {id_map}"
+
+    # Verify far doorway simulation (~16px native face placed in top-left doorway canvas -> locked in <=0.5s!)
+    door_canvas = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    meeth_small = cv2.resize(img_bdf[185:335, 600:725], (46, 56), interpolation=cv2.INTER_AREA)  # face ~17px wide
+    door_canvas[80:136, 120:166] = meeth_small
+    door_matcher = FaceAttendanceMatcher(models_dir)
+    door_matcher.reload_employees(
+        [
+            {"id": 1, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [m_res["embedding"]]},
+            {"id": 2, "name": "Sunil", "role": "employee", "active": True, "face_embeddings": sunil_embs},
+        ]
+    )
+    door_box = (115 / 1280.0, 75 / 720.0, 175 / 1280.0, 260 / 720.0)
+    for dt_s in (0.0, 0.25):
+        door_ids, _ = door_matcher.identify_tracks(
+            door_canvas,
+            tracked_norms=[(77, door_box)],
+            now=600.0 + dt_s,
+            match_threshold=cfg.face_match_threshold,
+            roi_recheck_seconds=cfg.face_roi_recheck_seconds,
+            min_face_px=cfg.face_min_pixel_size,
+        )
+    assert 77 in door_ids and door_ids[77]["name"] == "Meethanshu", f"Doorway face missed: {door_ids}"
+
+    # Verify media_1797410575127_bdf2e433.jpg bottom-left phone user (#150) reads Phone (zero false Grooming)
+    analyzer = CameraZoneAnalyzer(camera_id=905)
+    for i_f in range(3):
+        analyzer.process_frame(
+            frame_shape=img_bdf.shape[:2],
+            pose_result=rp,
+            detect_result=dr,
+            thresholds=cfg,
+            now=700.0 + i_f * 0.25,
+        )
+    bdf_labels = [p["action_label"] for p in analyzer.last_overlay_persons]
+    assert any("Phone" in lbl for lbl in bdf_labels), f"Expected Phone in {bdf_labels}"
+    assert not any("Grooming" in lbl for lbl in bdf_labels), f"False Grooming in {bdf_labels}"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

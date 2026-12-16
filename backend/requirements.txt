@@ -1,0 +1,11 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+sqlalchemy>=2.0.35
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+python-dotenv>=1.0.1
+psycopg2-binary>=2.9.10
+websockets>=13.0
+opencv-python-headless>=4.10.0
+onnx>=1.16.0
+onnxruntime>=1.18.0

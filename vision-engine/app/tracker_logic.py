@@ -1,0 +1,2034 @@
+"""Anti-False-Positive CV Tracker Logic (Hip-Center PiP, Sitting, STAFF Tagging, Hand-Raise, Dishware)."""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any, Callable, Optional
+
+import cv2
+import numpy as np
+import supervision as sv
+
+from .action_classifier import ActionSequenceClassifier
+
+# COCO 17-Keypoint indices
+NOSE = 0
+LEFT_SHOULDER = 5
+RIGHT_SHOULDER = 6
+LEFT_WRIST = 9
+RIGHT_WRIST = 10
+LEFT_HIP = 11
+RIGHT_HIP = 12
+LEFT_KNEE = 13
+RIGHT_KNEE = 14
+LEFT_ANKLE = 15
+RIGHT_ANKLE = 16
+
+# COCO Dishware class IDs (bottle, wine glass, cup, bowl)
+DISHWARE_CLASS_IDS = {39, 40, 41, 45}
+# COCO Bag / Luggage class IDs (backpack, handbag, suitcase) - must never fake person occupancy
+BAG_CLASS_IDS = {24, 26, 28}
+# Explicitly excluded permanent cutlery / menu props (fork, knife, spoon, book/menu)
+EXCLUDED_TABLE_PROP_CLASS_IDS = {42, 43, 44, 73}
+
+
+@dataclass
+class ZoneConfig:
+    id: int
+    camera_id: int
+    name: str
+    zone_type: str
+    points: list[list[float]]  # Normalized [[x, y], ...] in 0.0..1.0
+    state: str = "EMPTY"
+
+
+@dataclass
+class DynamicThresholds:
+    target_fps: float = 4.0
+    inference_imgsz: int = 480
+    occupancy_dwell_seconds: float = 5.0
+    hand_raise_hold_seconds: float = 1.8
+    unattended_alert_seconds: float = 120.0
+    dirty_table_alert_seconds: float = 180.0
+    staff_zone_visit_threshold: int = 3
+    staff_window_seconds: float = 600.0
+    sitting_hip_knee_ratio: float = 0.55
+    pose_confidence: float = 0.25
+    object_confidence: float = 0.35
+    staff_proximity_radius: float = 0.15
+    zone_padding_ratio: float = 0.10
+    furniture_detect_confidence: float = 0.20
+    hand_raise_head_clearance_ratio: float = 0.28
+    action_confidence_threshold: float = 0.62
+    max_wrist_jitter: float = 0.035
+    sequence_window_frames: int = 10
+    vacate_grace_seconds: float = 12.0
+    dishware_interval_seconds: float = 4.0
+    staff_min_travel_norm: float = 0.35
+    dwell_reset_grace_seconds: float = 2.5
+    stationary_staff_recovery_seconds: float = 10.0
+    empty_baseline_seconds: float = 15.0
+    baseline_prop_match_radius: float = 0.06
+    min_person_zone_overlap: float = 0.25
+    enable_hires_call_fallback: bool = True
+    attendance_enabled: bool = True
+    face_match_threshold: float = 0.34
+    attendance_exit_grace_seconds: float = 600.0
+    attendance_recheck_seconds: float = 3.0
+    face_roi_recheck_seconds: float = 0.25
+    face_min_pixel_size: float = 14.0
+    live_stream_max_dim: int = 1920
+    live_stream_jpeg_quality: int = 88
+    live_stream_sharpening: bool = True
+    enable_torso_reid: bool = False
+    enable_chair_anchor_reattach: bool = False
+    standing_ankle_span_ratio: float = 0.75
+
+
+@dataclass
+class TrackHistory:
+    zone_visits: list[tuple[int, float]] = field(default_factory=list)
+    is_staff: bool = False
+    staff_from_multi_zone: bool = False
+    # Rolling neck/shoulder positions (x_norm, y_norm, ts) immune to arm/edge-crop bbox drift
+    motion_history: list[tuple[float, float, float]] = field(default_factory=list)
+    staff_stationary_since: dict[int, float] = field(default_factory=dict)
+    # Per-zone continuous dwell start timestamp (for sitting guests)
+    zone_dwell_start: dict[int, float] = field(default_factory=dict)
+    zone_last_seen: dict[int, float] = field(default_factory=dict)
+    # Continuous hand-raise start timestamp per zone
+    hand_raise_start: dict[int, float] = field(default_factory=dict)
+    hand_raise_last_seen: dict[int, float] = field(default_factory=dict)
+
+
+def _bbox_iou(box_a: np.ndarray, box_b: np.ndarray) -> float:
+    ax1, ay1, ax2, ay2 = float(box_a[0]), float(box_a[1]), float(box_a[2]), float(box_a[3])
+    bx1, by1, bx2, by2 = float(box_b[0]), float(box_b[1]), float(box_b[2]), float(box_b[3])
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1.0, (ax2 - ax1) * (ay2 - ay1))
+    area_b = max(1.0, (bx2 - bx1) * (by2 - by1))
+    return inter / (area_a + area_b - inter)
+
+
+def _bbox_containment(box_a: np.ndarray, box_b: np.ndarray) -> float:
+    """Intersection area divided by the smaller box area (catches bags inside larger person boxes)."""
+    ax1, ay1, ax2, ay2 = float(box_a[0]), float(box_a[1]), float(box_a[2]), float(box_a[3])
+    bx1, by1, bx2, by2 = float(box_b[0]), float(box_b[1]), float(box_b[2]), float(box_b[3])
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    min_area = max(1.0, min((ax2 - ax1) * (ay2 - ay1), (bx2 - bx1) * (by2 - by1)))
+    return inter / min_area
+
+
+def _match_keypoints_to_tracks(
+    tracked_boxes: np.ndarray,
+    raw_boxes: np.ndarray,
+    raw_kps: Optional[np.ndarray],
+) -> list[Optional[np.ndarray]]:
+    """Match each ByteTrack bbox back to its raw YOLO pose keypoints via highest IoU."""
+    if raw_kps is None or len(raw_boxes) == 0 or len(tracked_boxes) == 0:
+        return [None] * len(tracked_boxes)
+
+    matched: list[Optional[np.ndarray]] = []
+    for tb in tracked_boxes:
+        tx1, ty1, tx2, ty2 = tb
+        best_iou = 0.3
+        best_idx = -1
+        t_area = max(1.0, (tx2 - tx1) * (ty2 - ty1))
+        for idx, rb in enumerate(raw_boxes):
+            rx1, ry1, rx2, ry2 = rb
+            ix1 = max(tx1, rx1)
+            iy1 = max(ty1, ry1)
+            ix2 = min(tx2, rx2)
+            iy2 = min(ty2, ry2)
+            iw = max(0.0, ix2 - ix1)
+            ih = max(0.0, iy2 - iy1)
+            inter = iw * ih
+            if inter <= 0.0:
+                continue
+            r_area = max(1.0, (rx2 - rx1) * (ry2 - ry1))
+            iou = inter / (t_area + r_area - inter)
+            if iou > best_iou:
+                best_iou = iou
+                best_idx = idx
+        matched.append(raw_kps[best_idx] if best_idx >= 0 else None)
+    return matched
+
+
+class _DetectionsBoxesAdapter:
+    """Minimal NumPy-backed Boxes adapter compatible with ultralytics BYTETracker.update."""
+
+    def __init__(self, xyxy: np.ndarray, conf: np.ndarray, cls: np.ndarray) -> None:
+        self.xyxy = xyxy
+        self.conf = conf
+        self.cls = cls
+        w = xyxy[:, 2] - xyxy[:, 0]
+        h = xyxy[:, 3] - xyxy[:, 1]
+        cx = xyxy[:, 0] + w * 0.5
+        cy = xyxy[:, 1] + h * 0.5
+        self.xywh = np.stack([cx, cy, w, h], axis=1) if len(xyxy) > 0 else np.empty((0, 4), dtype=np.float32)
+
+    def __len__(self) -> int:
+        return len(self.xyxy)
+
+    def __getitem__(self, mask: np.ndarray) -> "_DetectionsBoxesAdapter":
+        return _DetectionsBoxesAdapter(self.xyxy[mask], self.conf[mask], self.cls[mask])
+
+
+class _ByteTrackWrapper:
+    """Uses supervision.ByteTrack if present, otherwise ultralytics BYTETracker."""
+
+    def __init__(self, frame_rate: int = 4) -> None:
+        self._frame_rate = max(1, int(round(frame_rate)))
+        self._sv_tracker = None
+        self._ul_tracker = None
+        self._init_tracker(self._frame_rate)
+
+    def _init_tracker(self, frame_rate: int) -> None:
+        buf_frames = max(24, int(round(frame_rate * 12.0)))
+        if hasattr(sv, "ByteTrack"):
+            self._sv_tracker = sv.ByteTrack(
+                track_activation_threshold=0.15,
+                lost_track_buffer=buf_frames,
+                minimum_matching_threshold=0.85,
+                frame_rate=frame_rate,
+            )
+            self._ul_tracker = None
+        else:
+            from ultralytics.trackers.byte_tracker import BYTETracker
+
+            args = SimpleNamespace(
+                track_high_thresh=0.15,
+                track_low_thresh=0.10,
+                new_track_thresh=0.15,
+                track_buffer=buf_frames,
+                match_thresh=0.85,
+                fuse_score=True,
+            )
+            self._sv_tracker = None
+            self._ul_tracker = BYTETracker(args)
+
+    def update_frame_rate(self, target_fps: float) -> None:
+        fps_int = max(1, int(round(target_fps)))
+        if fps_int != self._frame_rate:
+            self._frame_rate = fps_int
+            self._init_tracker(fps_int)
+
+    def update_with_detections(self, dets: sv.Detections) -> sv.Detections:
+        if self._sv_tracker is not None:
+            return self._sv_tracker.update_with_detections(dets)
+        assert self._ul_tracker is not None
+        if len(dets) == 0:
+            return sv.Detections.empty()
+        adapter = _DetectionsBoxesAdapter(
+            xyxy=dets.xyxy.astype(np.float32),
+            conf=(dets.confidence if dets.confidence is not None else np.ones(len(dets))).astype(np.float32),
+            cls=(dets.class_id if dets.class_id is not None else np.zeros(len(dets))).astype(np.float32),
+        )
+        tracks_out = self._ul_tracker.update(adapter)
+        if tracks_out is None or len(tracks_out) == 0:
+            empty = sv.Detections.empty()
+            empty.tracker_id = np.empty((0,), dtype=int)
+            return empty
+        res = sv.Detections(
+            xyxy=tracks_out[:, :4].astype(np.float32),
+            confidence=tracks_out[:, 5].astype(np.float32),
+            class_id=tracks_out[:, 6].astype(int),
+        )
+        res.tracker_id = tracks_out[:, 4].astype(int)
+        return res
+
+
+class CameraZoneAnalyzer:
+    """Evaluates tracked persons, sitting posture, STAFF behavior, hand-raises, and dishware."""
+
+    def __init__(self, camera_id: int, action_onnx_path: Optional[str] = None) -> None:
+        self.camera_id = camera_id
+        self.byte_tracker = _ByteTrackWrapper()
+        self.tracks: dict[int, TrackHistory] = {}
+        self.zones: list[ZoneConfig] = []
+        self._polygon_cache_dims: Optional[tuple[int, int]] = None
+        self._dishware_zones: dict[int, sv.PolygonZone] = {}
+        self._zone_masks: dict[int, np.ndarray] = {}
+        self.last_overlay_persons: list[dict[str, Any]] = []
+        self._zone_occupied_latch: dict[int, bool] = {}
+        self._zone_last_occupied_at: dict[int, float] = {}
+        self._zone_last_occupant_count: dict[int, int] = {}
+        self._zone_cooldown_until: dict[int, float] = {}
+        self._last_dishware_counts: dict[int, int] = {}
+        self._empty_zone_patches: dict[int, np.ndarray] = {}
+        self._last_zone_bg_update: dict[int, float] = {}
+        self._zone_empty_since: dict[int, float] = {}
+        self._empty_scan_counts: dict[int, int] = {}
+        self._zone_baseline_candidates: dict[int, list[tuple[float, float, int, int]]] = {}
+        self._zone_baseline_props: dict[int, list[tuple[float, float, int]]] = {}
+        self._dirty_clear_since: dict[int, float] = {}
+        self._last_process_now: Optional[float] = None
+        self._hires_round_robin_cursor: int = 0
+        self._person_sitting_last_true: dict[int, float] = {}
+        self._unassigned_raise_start: dict[int, float] = {}
+        self._unassigned_raise_last: dict[int, float] = {}
+        self.last_unassigned_calls: list[dict[str, Any]] = []
+        self.action_classifier = ActionSequenceClassifier(
+            onnx_path=action_onnx_path,
+            auto_bootstrap=True,
+        )
+
+    def reload_action_model(self) -> None:
+        self.action_classifier.reload_model()
+
+    def update_tracker_fps(self, target_fps: float) -> None:
+        self.byte_tracker.update_frame_rate(target_fps)
+
+    def apply_attend_cooldown(
+        self,
+        zone_id: int,
+        cooldown_seconds: float = 5.0,
+        now: Optional[float] = None,
+    ) -> None:
+        """Pause hand-raise re-triggering for a short window after Waiter Mark Attended / False Alarm."""
+        cur_now = now if now is not None else time.monotonic()
+        self._zone_cooldown_until[zone_id] = cur_now + max(0.0, cooldown_seconds)
+        for tid, hist in self.tracks.items():
+            if zone_id in hist.hand_raise_start:
+                hist.hand_raise_start.pop(zone_id, None)
+                self.action_classifier.reset_track_hold(tid)
+
+    def wants_immediate_dishware_check(self, now: float, grace_seconds: float = 12.0) -> bool:
+        """True if an occupied zone has lost occupants and needs immediate fallback scan."""
+        for zid, latched in self._zone_occupied_latch.items():
+            if not latched:
+                continue
+            last_occ = self._zone_last_occupied_at.get(zid)
+            if last_occ is not None and 0.25 < (now - last_occ) <= max(1.5, grace_seconds):
+                return True
+        return False
+
+    @staticmethod
+    def _extract_zone_gray_patch(frame_gray: np.ndarray, points: list[list[float]]) -> Optional[np.ndarray]:
+        """Extract a compact 24x24 blurred grayscale crop strictly in RAM for empty-seat visual check."""
+        if frame_gray is None or len(points) < 3:
+            return None
+        fh, fw = frame_gray.shape[:2]
+        if fh <= 4 or fw <= 4:
+            return None
+        xs = [float(p[0]) for p in points]
+        ys = [float(p[1]) for p in points]
+        x1 = max(0, min(fw - 2, int(round(min(xs) * fw))))
+        y1 = max(0, min(fh - 2, int(round(min(ys) * fh))))
+        x2 = max(x1 + 2, min(fw, int(round(max(xs) * fw))))
+        y2 = max(y1 + 2, min(fh, int(round(max(ys) * fh))))
+        crop = frame_gray[y1:y2, x1:x2]
+        if crop.size == 0:
+            return None
+        resized = cv2.resize(crop, (24, 24), interpolation=cv2.INTER_AREA)
+        return cv2.GaussianBlur(resized, (3, 3), 0).astype(np.float32)
+
+    @staticmethod
+    def _is_border_zone(points: list[list[float]], margin: float = 0.06) -> bool:
+        if not points:
+            return False
+        xs = [float(p[0]) for p in points]
+        ys = [float(p[1]) for p in points]
+        return (
+            min(xs) <= margin
+            or max(xs) >= (1.0 - margin)
+            or min(ys) <= margin
+            or max(ys) >= (1.0 - margin)
+        )
+
+    def update_zones(self, zones: list[ZoneConfig]) -> None:
+        self.zones = zones
+        self._polygon_cache_dims = None
+        self._dishware_zones.clear()
+        valid_ids = {z.id for z in zones}
+        for zid in list(self._zone_occupied_latch.keys()):
+            if zid not in valid_ids:
+                self._zone_occupied_latch.pop(zid, None)
+                self._zone_last_occupied_at.pop(zid, None)
+                self._zone_last_occupant_count.pop(zid, None)
+                self._zone_cooldown_until.pop(zid, None)
+                self._last_dishware_counts.pop(zid, None)
+        for zid in list(self._empty_zone_patches.keys()):
+            if zid not in valid_ids:
+                self._empty_zone_patches.pop(zid, None)
+                self._last_zone_bg_update.pop(zid, None)
+        for cache in (
+            self._zone_empty_since,
+            self._empty_scan_counts,
+            self._zone_baseline_candidates,
+            self._zone_baseline_props,
+            self._dirty_clear_since,
+        ):
+            for zid in list(cache.keys()):
+                if zid not in valid_ids:
+                    cache.pop(zid, None)
+
+    @staticmethod
+    def _filter_baseline_props(
+        raw_items: list[tuple[float, float, int]],
+        baseline_props: list[tuple[float, float, int]],
+        match_radius: float,
+    ) -> list[tuple[float, float, int]]:
+        """1-to-1 class-aware greedy subtraction of pre-existing static table props."""
+        if not raw_items or not baseline_props:
+            return raw_items
+
+        same_r = max(match_radius, match_radius * 1.25)
+        diff_r = match_radius * 0.50
+        pairs: list[tuple[float, int, int]] = []
+        for d_idx, (dx, dy, d_cls) in enumerate(raw_items):
+            for b_idx, (bx, by, b_cls) in enumerate(baseline_props):
+                dist = math.hypot(dx - bx, dy - by)
+                limit = same_r if d_cls == b_cls else diff_r
+                if dist <= limit:
+                    pairs.append((dist, d_idx, b_idx))
+
+        pairs.sort(key=lambda item: item[0])
+        used_det: set[int] = set()
+        used_base: set[int] = set()
+        for _, d_idx, b_idx in pairs:
+            if d_idx not in used_det and b_idx not in used_base:
+                used_det.add(d_idx)
+                used_base.add(b_idx)
+
+        return [item for idx, item in enumerate(raw_items) if idx not in used_det]
+
+    def _update_empty_baseline_props(
+        self,
+        zone_id: int,
+        raw_items: list[tuple[float, float, int]],
+        now: float,
+        empty_baseline_seconds: float,
+        match_radius: float,
+    ) -> None:
+        """Record stationary table props once a zone stays cleanly EMPTY for empty_baseline_seconds."""
+        self._zone_empty_since.setdefault(zone_id, now)
+        scan_count = self._empty_scan_counts.get(zone_id, 0) + 1
+        self._empty_scan_counts[zone_id] = scan_count
+
+        prev_cands = self._zone_baseline_candidates.get(zone_id, [])
+        new_cands: list[tuple[float, float, int, int]] = []
+        used_prev: set[int] = set()
+        for dx, dy, d_cls in raw_items:
+            best_idx: Optional[int] = None
+            best_dist = 999.0
+            for idx, (cx, cy, c_cls, _) in enumerate(prev_cands):
+                if idx in used_prev or c_cls != d_cls:
+                    continue
+                dist = math.hypot(dx - cx, dy - cy)
+                if dist <= max(match_radius, 0.04) and dist < best_dist:
+                    best_dist = dist
+                    best_idx = idx
+            if best_idx is not None:
+                used_prev.add(best_idx)
+                _, _, _, hits = prev_cands[best_idx]
+                new_cands.append((dx, dy, d_cls, hits + 1))
+            else:
+                new_cands.append((dx, dy, d_cls, 1))
+        self._zone_baseline_candidates[zone_id] = new_cands
+
+        if (now - self._zone_empty_since[zone_id]) >= empty_baseline_seconds:
+            min_hits = 2 if scan_count >= 2 else 1
+            self._zone_baseline_props[zone_id] = [
+                (cx, cy, c_cls) for cx, cy, c_cls, hits in new_cands if hits >= min_hits
+            ]
+
+    def _ensure_polygon_zones(self, width: int, height: int) -> None:
+        if (
+            self._polygon_cache_dims == (width, height)
+            and len(self._dishware_zones) == len(self.zones)
+            and len(self._zone_masks) == len(self.zones)
+        ):
+            return
+        self._dishware_zones.clear()
+        self._zone_masks.clear()
+        grid = 100
+        for z in self.zones:
+            if len(z.points) < 3:
+                continue
+            poly = np.array(
+                [[int(round(px * width)), int(round(py * height))] for px, py in z.points],
+                dtype=np.int32,
+            )
+            self._dishware_zones[z.id] = sv.PolygonZone(
+                polygon=poly,
+                triggering_anchors=(sv.Position.CENTER,),
+            )
+            mask = np.zeros((grid, grid), dtype=np.uint8)
+            poly_grid = np.array(
+                [[int(round(px * (grid - 1))), int(round(py * (grid - 1)))] for px, py in z.points],
+                dtype=np.int32,
+            )
+            cv2.fillPoly(mask, [poly_grid], 1)
+            self._zone_masks[z.id] = mask
+        self._polygon_cache_dims = (width, height)
+
+    def _bbox_polygon_overlap_ratio(
+        self,
+        bbox: np.ndarray,
+        zone_id: int,
+        frame_w: int,
+        frame_h: int,
+    ) -> float:
+        """Compute fraction of person bbox area overlapping the unpadded zone polygon."""
+        mask = self._zone_masks.get(zone_id)
+        if mask is None:
+            return 0.0
+        grid = mask.shape[0]
+        ix1 = max(0, min(grid - 1, int(math.floor(float(bbox[0]) / max(1, frame_w) * grid))))
+        iy1 = max(0, min(grid - 1, int(math.floor(float(bbox[1]) / max(1, frame_h) * grid))))
+        ix2 = max(ix1 + 1, min(grid, int(math.ceil(float(bbox[2]) / max(1, frame_w) * grid))))
+        iy2 = max(iy1 + 1, min(grid, int(math.ceil(float(bbox[3]) / max(1, frame_h) * grid))))
+        b_area = max(1, (ix2 - ix1) * (iy2 - iy1))
+        inter = int(mask[iy1:iy2, ix1:ix2].sum())
+        return float(inter) / float(b_area)
+
+    @staticmethod
+    def _compute_hip_center_norm(
+        bbox: np.ndarray,
+        kps: Optional[np.ndarray],
+        frame_w: int,
+        frame_h: int,
+        kp_conf_thresh: float = 0.28,
+    ) -> tuple[float, float]:
+        """Compute normalized (0..1) Hip-Center keypoint, falling back to bbox bottom-center."""
+        if kps is not None and len(kps) > RIGHT_HIP:
+            lh = kps[LEFT_HIP]
+            rh = kps[RIGHT_HIP]
+            lh_ok = float(lh[2]) >= kp_conf_thresh and (lh[0] > 0 or lh[1] > 0)
+            rh_ok = float(rh[2]) >= kp_conf_thresh and (rh[0] > 0 or rh[1] > 0)
+            if lh_ok and rh_ok:
+                hx = (float(lh[0]) + float(rh[0])) * 0.5 / frame_w
+                hy = (float(lh[1]) + float(rh[1])) * 0.5 / frame_h
+                return (min(1.0, max(0.0, hx)), min(1.0, max(0.0, hy)))
+            if lh_ok or rh_ok:
+                pt = lh if lh_ok else rh
+                return (
+                    min(1.0, max(0.0, float(pt[0]) / frame_w)),
+                    min(1.0, max(0.0, float(pt[1]) / frame_h)),
+                )
+
+        # Fallback: bounding-box bottom-center
+        x1, _, x2, y2 = bbox
+        bx = ((float(x1) + float(x2)) * 0.5) / frame_w
+        by = float(y2) / frame_h
+        return (min(1.0, max(0.0, bx)), min(1.0, max(0.0, by)))
+
+    @staticmethod
+    def _compute_motion_anchor_norm(
+        bbox: np.ndarray,
+        kps: Optional[np.ndarray],
+        frame_w: int,
+        frame_h: int,
+        kp_conf_thresh: float = 0.25,
+    ) -> tuple[float, float]:
+        """Compute normalized (0..1) Neck/Upper-Body anchor stable against arm extension & bottom-edge clipping."""
+        if kps is not None and len(kps) > RIGHT_SHOULDER:
+            ls = kps[LEFT_SHOULDER]
+            rs = kps[RIGHT_SHOULDER]
+            ls_ok = float(ls[2]) >= kp_conf_thresh and (ls[0] > 0 or ls[1] > 0)
+            rs_ok = float(rs[2]) >= kp_conf_thresh and (rs[0] > 0 or rs[1] > 0)
+            if ls_ok and rs_ok:
+                mx = (float(ls[0]) + float(rs[0])) * 0.5 / max(1, frame_w)
+                my = (float(ls[1]) + float(rs[1])) * 0.5 / max(1, frame_h)
+                return (min(1.0, max(0.0, mx)), min(1.0, max(0.0, my)))
+            if ls_ok or rs_ok:
+                pt = ls if ls_ok else rs
+                return (
+                    min(1.0, max(0.0, float(pt[0]) / max(1, frame_w))),
+                    min(1.0, max(0.0, float(pt[1]) / max(1, frame_h))),
+                )
+            nose = kps[NOSE]
+            if float(nose[2]) >= kp_conf_thresh and (nose[0] > 0 or nose[1] > 0):
+                return (
+                    min(1.0, max(0.0, float(nose[0]) / max(1, frame_w))),
+                    min(1.0, max(0.0, float(nose[1]) / max(1, frame_h))),
+                )
+        x1, y1, x2, y2 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+        cx = ((x1 + x2) * 0.5) / max(1, frame_w)
+        uy = (y1 + 0.30 * max(0.0, y2 - y1)) / max(1, frame_h)
+        return (min(1.0, max(0.0, cx)), min(1.0, max(0.0, uy)))
+
+    @staticmethod
+    def _compute_occluded_upper_torso_norm(
+        bbox: np.ndarray,
+        frame_w: int,
+        frame_h: int,
+    ) -> tuple[float, float]:
+        """Compute upper-torso anchor (x_center, y1 + 0.45 * height) for occluded person bboxes."""
+        x1, y1, x2, y2 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+        cx = ((x1 + x2) * 0.5) / max(1, frame_w)
+        uy = (y1 + 0.45 * max(0.0, y2 - y1)) / max(1, frame_h)
+        return (min(1.0, max(0.0, cx)), min(1.0, max(0.0, uy)))
+
+    @staticmethod
+    def _compute_torso_center_norm(
+        hip_pt: tuple[float, float],
+        kps: Optional[np.ndarray],
+        frame_w: int,
+        frame_h: int,
+        kp_conf_thresh: float = 0.28,
+    ) -> tuple[float, float]:
+        """Compute normalized (0..1) Torso-Center = 0.60 * hip_center + 0.40 * shoulder_center."""
+        if kps is not None and len(kps) > RIGHT_SHOULDER:
+            ls = kps[LEFT_SHOULDER]
+            rs = kps[RIGHT_SHOULDER]
+            ls_ok = float(ls[2]) >= kp_conf_thresh and (ls[0] > 0 or ls[1] > 0)
+            rs_ok = float(rs[2]) >= kp_conf_thresh and (rs[0] > 0 or rs[1] > 0)
+            if ls_ok and rs_ok:
+                sx = (float(ls[0]) + float(rs[0])) * 0.5 / frame_w
+                sy = (float(ls[1]) + float(rs[1])) * 0.5 / frame_h
+                tx = 0.60 * hip_pt[0] + 0.40 * sx
+                ty = 0.60 * hip_pt[1] + 0.40 * sy
+                return (min(1.0, max(0.0, tx)), min(1.0, max(0.0, ty)))
+            if ls_ok or rs_ok:
+                pt = ls if ls_ok else rs
+                sx = float(pt[0]) / frame_w
+                sy = float(pt[1]) / frame_h
+                tx = 0.60 * hip_pt[0] + 0.40 * sx
+                ty = 0.60 * hip_pt[1] + 0.40 * sy
+                return (min(1.0, max(0.0, tx)), min(1.0, max(0.0, ty)))
+        return hip_pt
+
+    @staticmethod
+    def _expand_polygon_norm(
+        polygon_pts: list[list[float]], padding_ratio: float = 0.0
+    ) -> np.ndarray:
+        poly_arr = np.array(polygon_pts, dtype=np.float32)
+        if padding_ratio <= 0.0 or len(poly_arr) < 3:
+            return poly_arr
+        centroid = poly_arr.mean(axis=0)
+        expanded = centroid + (poly_arr - centroid) * (1.0 + float(padding_ratio))
+        return np.clip(expanded, 0.0, 1.0).astype(np.float32)
+
+    @classmethod
+    def _point_in_normalized_polygon(
+        cls,
+        pt: tuple[float, float],
+        polygon_pts: list[list[float]],
+        padding_ratio: float = 0.0,
+    ) -> bool:
+        if len(polygon_pts) < 3:
+            return False
+        poly_arr = cls._expand_polygon_norm(polygon_pts, padding_ratio)
+        return cv2.pointPolygonTest(poly_arr, (float(pt[0]), float(pt[1])), False) >= 0
+
+    @staticmethod
+    def _polygon_centroid_norm(polygon_pts: list[list[float]]) -> tuple[float, float]:
+        poly_arr = np.asarray(polygon_pts, dtype=np.float32)
+        return float(poly_arr[:, 0].mean()), float(poly_arr[:, 1].mean())
+
+    @staticmethod
+    def _distance_to_polygon_norm(pt: tuple[float, float], polygon_pts: list[list[float]]) -> float:
+        if len(polygon_pts) < 3:
+            return 999.0
+        poly_arr = np.array(polygon_pts, dtype=np.float32)
+        signed_dist = cv2.pointPolygonTest(poly_arr, (float(pt[0]), float(pt[1])), True)
+        if signed_dist >= 0:
+            return 0.0
+        return abs(float(signed_dist))
+
+    @staticmethod
+    def _is_sitting_posture(
+        bbox: np.ndarray,
+        kps: Optional[np.ndarray],
+        hip_knee_ratio_thresh: float,
+        standing_predicted: bool = False,
+        recent_travel_span: float = 0.0,
+        standing_ankle_span_ratio: float = 0.75,
+    ) -> bool:
+        """
+        5-Pillar Angle-Invariant Sitting vs. Standing verification:
+        - Active recent walking span (>= 0.16 over 4s) -> Standing/Walking.
+        - Visible knees: evaluate thigh projection angle (forward/diagonal dx_thigh vs vertical dy_thigh)
+          with leaning-safe spine height so side-angle & forward-leaning seated guests stay Seated.
+        - Occluded knees (behind table/desk): allow stationary side-profile seated silhouettes (h/w < 1.64),
+          while rejecting tall upright standing silhouettes (h/w >= 1.64).
+        """
+        bw = max(1.0, float(bbox[2] - bbox[0]))
+        bh = max(1.0, float(bbox[3] - bbox[1]))
+        aspect_hw = bh / bw
+
+        if recent_travel_span >= 0.16:
+            return False
+
+        if kps is None or len(kps) <= RIGHT_KNEE:
+            return aspect_hw <= 1.62
+
+        lh, rh = kps[LEFT_HIP], kps[RIGHT_HIP]
+        lk, rk = kps[LEFT_KNEE], kps[RIGHT_KNEE]
+        ls, rs = kps[LEFT_SHOULDER], kps[RIGHT_SHOULDER]
+
+        hip_ys = [float(p[1]) for p in (lh, rh) if float(p[2]) >= 0.25]
+        shoulder_ys = [float(p[1]) for p in (ls, rs) if float(p[2]) >= 0.25]
+        knee_ys = [float(p[1]) for p in (lk, rk) if float(p[2]) >= 0.25]
+
+        if not hip_ys:
+            return aspect_hw <= 1.62
+
+        hip_y = sum(hip_ys) / len(hip_ys)
+        raw_torso_h = (hip_y - (sum(shoulder_ys) / len(shoulder_ys))) if shoulder_ys else (bh * 0.35)
+        # Floor spine height against bbox so leaning forward over a laptop doesn't shrink torso_h near 0
+        eff_torso_h = max(12.0, raw_torso_h, bh * 0.32)
+
+        if not knee_ys:
+            if not shoulder_ys:
+                return False
+            # Waist-up occluded seated guest (e.g., behind another diner or high desk edge: hips sit near bbox bottom)
+            below_hip_ratio = max(0.0, float(bbox[3]) - hip_y) / bh
+            if aspect_hw >= 1.64:
+                if below_hip_ratio < 0.24 and aspect_hw < 1.85 and recent_travel_span < 0.08:
+                    return True
+                return False
+            return True
+
+        knee_y = sum(knee_ys) / len(knee_ys)
+        dy_thigh = max(0.0, knee_y - hip_y) / eff_torso_h
+
+        # Measure horizontal/forward thigh extension (side-angle seated knees project horizontally, standing drops straight down)
+        dx_samples: list[float] = []
+        for hp, kp in ((lh, lk), (rh, rk)):
+            if float(hp[2]) >= 0.25 and float(kp[2]) >= 0.25:
+                dx_samples.append(abs(float(kp[0]) - float(hp[0])) / eff_torso_h)
+        dx_thigh = (sum(dx_samples) / len(dx_samples)) if dx_samples else 0.0
+
+        # Extended standing ankle check blocks noisy knee swaps on full-body upright visitors
+        if len(kps) > RIGHT_ANKLE:
+            ankle_ys = [float(p[1]) for p in (kps[LEFT_ANKLE], kps[RIGHT_ANKLE]) if float(p[2]) >= 0.25]
+            if ankle_ys:
+                ankle_span = (sum(ankle_ys) / len(ankle_ys) - hip_y) / eff_torso_h
+                if aspect_hw >= 1.85 and knee_y >= hip_y and ankle_span >= standing_ankle_span_ratio:
+                    return False
+                if ankle_span >= 1.45 and aspect_hw >= 1.75:
+                    return False
+                if ankle_span >= 1.25 and (standing_predicted or dx_thigh < 0.50 * max(dy_thigh, 0.05)):
+                    return False
+
+        diagonal_forward_leg = dx_thigh >= 0.42 * max(dy_thigh, 0.05)
+        bent_knees = dy_thigh <= hip_knee_ratio_thresh
+        # Forward-angled legs on beanbags / low lounge chairs project toward the camera with slightly higher dy_thigh
+        compact_forward_sit = bool(
+            dy_thigh <= max(hip_knee_ratio_thresh, 0.78)
+            and aspect_hw < 1.65
+            and not standing_predicted
+            and recent_travel_span < 0.16
+        )
+
+        if bent_knees or diagonal_forward_leg or compact_forward_sit:
+            # Reject noisy horizontal knee-swap false-sitting on clearly tall full-body standing silhouettes
+            if not bent_knees and aspect_hw >= 1.85:
+                return False
+            # Only let ONNX standing prediction veto when aspect ratio or thigh drop is borderline tall (not compact seated silhouettes)
+            if (
+                standing_predicted
+                and dy_thigh > 0.48
+                and not diagonal_forward_leg
+                and (aspect_hw >= 1.65 or dy_thigh > 0.78 or recent_travel_span >= 0.14)
+            ):
+                return False
+            return True
+
+        return False
+
+    @staticmethod
+    def _is_hand_raised(kps: Optional[np.ndarray], kp_conf_thresh: float = 0.28) -> bool:
+        """Detect left or right wrist raised above shoulder/nose level."""
+        if kps is None or len(kps) <= RIGHT_WRIST:
+            return False
+
+        nose = kps[NOSE]
+        nose_ok = float(nose[2]) >= kp_conf_thresh
+
+        for wrist_idx, shoulder_idx in ((LEFT_WRIST, LEFT_SHOULDER), (RIGHT_WRIST, RIGHT_SHOULDER)):
+            wrist = kps[wrist_idx]
+            shoulder = kps[shoulder_idx]
+            if float(wrist[2]) >= kp_conf_thresh and float(shoulder[2]) >= kp_conf_thresh:
+                # Y increases downward in image space -> wrist_y < shoulder_y means raised above shoulder
+                if float(wrist[1]) < float(shoulder[1]):
+                    return True
+                if nose_ok and float(wrist[1]) < float(nose[1]):
+                    return True
+        return False
+
+    def process_frame(
+        self,
+        frame_shape: tuple[int, int],
+        pose_result: Any,
+        detect_result: Any,
+        thresholds: DynamicThresholds,
+        now: Optional[float] = None,
+        frame_gray: Optional[np.ndarray] = None,
+        roi_pose_fn: Optional[
+            Callable[[list[list[float]]], Optional[tuple[np.ndarray, np.ndarray]]]
+        ] = None,
+        hires_pose_fn: Optional[
+            Callable[[list[list[float]]], Optional[tuple[np.ndarray, np.ndarray]]]
+        ] = None,
+        hires_person_pose_fn: Optional[
+            Callable[[tuple[float, float, float, float]], Optional[tuple[np.ndarray, np.ndarray]]]
+        ] = None,
+        track_identities: Optional[dict[int, dict[str, Any]]] = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Run tracking, anti-false-positive rules, and dishware counts for all zones in this camera.
+
+        Returns (list of ZoneObservation dicts, active_staff_count).
+        """
+        now = now if now is not None else time.monotonic()
+        default_dt = 1.0 / max(0.5, thresholds.target_fps)
+        observed_dt = (
+            min(3.0, max(0.15, now - self._last_process_now))
+            if self._last_process_now is not None
+            else default_dt
+        )
+        self._last_process_now = now
+        frame_h, frame_w = frame_shape
+        self._ensure_polygon_zones(frame_w, frame_h)
+
+        walkway_zones = [z for z in self.zones if z.zone_type == "walkway"]
+        seat_zones = [z for z in self.zones if z.zone_type != "walkway"]
+
+        # 1. Extract dishware, phone boxes (COCO 67), bag boxes (24/26/28) & ROI-boosted person object detections
+        dishware_sv = sv.Detections.empty()
+        obj_person_sv = sv.Detections.empty()
+        phone_boxes_norm: list[tuple[float, float, float, float]] = []
+        laptop_boxes_norm: list[tuple[float, float, float, float]] = []
+        bag_boxes_px: list[np.ndarray] = []
+        bag_centers_norm: list[tuple[float, float]] = []
+        if detect_result is not None and detect_result.boxes is not None and len(detect_result.boxes) > 0:
+            sv_det = sv.Detections.from_ultralytics(detect_result)
+            class_mask = np.isin(sv_det.class_id, list(DISHWARE_CLASS_IDS)) & (
+                ~np.isin(sv_det.class_id, list(EXCLUDED_TABLE_PROP_CLASS_IDS))
+            )
+            conf_mask = sv_det.confidence >= thresholds.object_confidence
+            dishware_sv = sv_det[class_mask & conf_mask]
+
+            laptop_mask = (sv_det.class_id == 63) & (sv_det.confidence >= 0.25)
+            for l_box in sv_det[laptop_mask].xyxy:
+                laptop_boxes_norm.append(
+                    (
+                        float(l_box[0]) / max(1, frame_w),
+                        float(l_box[1]) / max(1, frame_h),
+                        float(l_box[2]) / max(1, frame_w),
+                        float(l_box[3]) / max(1, frame_h),
+                    )
+                )
+
+            phone_mask = (sv_det.class_id == 67) & (sv_det.confidence >= 0.18)
+            for p_box in sv_det[phone_mask].xyxy:
+                pb_norm = (
+                    float(p_box[0]) / max(1, frame_w),
+                    float(p_box[1]) / max(1, frame_h),
+                    float(p_box[2]) / max(1, frame_w),
+                    float(p_box[3]) / max(1, frame_h),
+                )
+                phone_boxes_norm.append(pb_norm)
+
+            bag_mask = np.isin(sv_det.class_id, list(BAG_CLASS_IDS)) & (sv_det.confidence >= 0.20)
+            for b_box in sv_det[bag_mask].xyxy:
+                bag_boxes_px.append(b_box)
+                bag_centers_norm.append(
+                    (
+                        ((float(b_box[0]) + float(b_box[2])) * 0.5) / max(1, frame_w),
+                        ((float(b_box[1]) + float(b_box[3])) * 0.5) / max(1, frame_h),
+                    )
+                )
+
+            # Accept stronger object_confidence outside zones (blocks empty beanbag ghosts),
+            # while allowing low-conf >= 0.18 strictly inside calibrated seat zones
+            roi_min_conf = min(0.18, thresholds.object_confidence)
+            global_person_min_conf = max(0.48, thresholds.object_confidence + 0.13)
+            person_keep_idx: list[int] = []
+            for idx in range(len(sv_det)):
+                if int(sv_det.class_id[idx]) != 0:
+                    continue
+                o_box = sv_det.xyxy[idx]
+                # Reject bag/backpack false-positives misclassified as person (COCO 24/26/28 overlap)
+                if any(
+                    _bbox_iou(o_box, bb) >= 0.25 or _bbox_containment(o_box, bb) >= 0.55
+                    for bb in bag_boxes_px
+                ):
+                    continue
+                conf_v = float(sv_det.confidence[idx]) if sv_det.confidence is not None else 0.0
+                if conf_v >= global_person_min_conf:
+                    person_keep_idx.append(idx)
+                elif conf_v >= roi_min_conf:
+                    u_pt = self._compute_occluded_upper_torso_norm(o_box, frame_w, frame_h)
+                    if any(
+                        self._point_in_normalized_polygon(u_pt, sz.points, padding_ratio=thresholds.zone_padding_ratio)
+                        for sz in seat_zones
+                    ):
+                        person_keep_idx.append(idx)
+            if person_keep_idx:
+                obj_person_sv = sv_det[np.array(person_keep_idx, dtype=int)]
+
+        # 2. Extract pose detections, reject bag/headless fragments, and fuse unmatched object boxes (IoU < 0.35)
+        pose_sv = sv.Detections.empty()
+        filtered_pose_boxes = np.empty((0, 4), dtype=np.float32)
+        filtered_pose_kps: Optional[np.ndarray] = None
+        if pose_result is not None and pose_result.boxes is not None and len(pose_result.boxes) > 0:
+            sv_pose_all = sv.Detections.from_ultralytics(pose_result)
+            mask = (sv_pose_all.class_id == 0) & (sv_pose_all.confidence >= thresholds.pose_confidence)
+            raw_boxes = pose_result.boxes.xyxy.cpu().numpy()
+            raw_kps = (
+                pose_result.keypoints.data.cpu().numpy()
+                if pose_result.keypoints is not None and pose_result.keypoints.data is not None
+                else None
+            )
+            if raw_kps is not None and len(raw_kps) == len(raw_boxes):
+                keep_pose_mask = mask.copy()
+                for idx in range(len(raw_boxes)):
+                    if not keep_pose_mask[idx]:
+                        continue
+                    kp = raw_kps[idx]
+                    pb = raw_boxes[idx]
+                    head_max = float(np.max(kp[0:5, 2])) if len(kp) >= 5 else 0.0
+                    sh_max = float(np.max(kp[5:7, 2])) if len(kp) >= 7 else 0.0
+                    # Reject phantom skeleton hallucinations with neither head nor shoulders visible
+                    if head_max < 0.18 and sh_max < 0.18:
+                        keep_pose_mask[idx] = False
+                        continue
+                    # Reject headless backpack/jacket false skeletons overlapping detected bags
+                    if head_max < 0.20 and any(
+                        _bbox_iou(pb, bb) >= 0.25 or _bbox_containment(pb, bb) >= 0.50
+                        for bb in bag_boxes_px
+                    ):
+                        keep_pose_mask[idx] = False
+                # Suppress split duplicate lower-body fragment overlapping a higher-conf full-body pose
+                valid_indices = [i for i in range(len(raw_boxes)) if keep_pose_mask[i]]
+                p_confs = sv_pose_all.confidence if sv_pose_all.confidence is not None else np.ones(len(raw_boxes))
+                valid_indices.sort(key=lambda i: float(p_confs[i]), reverse=True)
+                accepted_indices: list[int] = []
+                for idx in valid_indices:
+                    pb = raw_boxes[idx]
+                    kp = raw_kps[idx]
+                    head_max = float(np.max(kp[0:5, 2])) if len(kp) >= 5 else 0.0
+                    is_split_frag = False
+                    for prev_idx in accepted_indices:
+                        prev_b = raw_boxes[prev_idx]
+                        if _bbox_iou(pb, prev_b) >= 0.45 or (
+                            _bbox_containment(pb, prev_b) >= 0.55 and head_max < 0.28
+                        ):
+                            is_split_frag = True
+                            break
+                    if not is_split_frag:
+                        accepted_indices.append(idx)
+                final_mask = np.zeros(len(raw_boxes), dtype=bool)
+                for idx in accepted_indices:
+                    final_mask[idx] = True
+                mask = final_mask
+                filtered_pose_kps = raw_kps[mask]
+            pose_sv = sv_pose_all[mask]
+            filtered_pose_boxes = raw_boxes[mask]
+
+        # Fuse unmatched yolo11n person detections (partially occluded by table/laptop)
+        extra_xyxy: list[np.ndarray] = []
+        extra_conf: list[float] = []
+        extra_cls: list[int] = []
+        if len(obj_person_sv) > 0:
+            for idx, o_box in enumerate(obj_person_sv.xyxy):
+                max_iou = 0.0
+                max_contain = 0.0
+                for p_box in pose_sv.xyxy:
+                    iou_val = _bbox_iou(o_box, p_box)
+                    if iou_val > max_iou:
+                        max_iou = iou_val
+                    cont_val = _bbox_containment(o_box, p_box)
+                    if cont_val > max_contain:
+                        max_contain = cont_val
+                if max_iou < 0.35 and max_contain < 0.55:
+                    extra_xyxy.append(o_box)
+                    c_val = float(obj_person_sv.confidence[idx]) if obj_person_sv.confidence is not None else thresholds.object_confidence
+                    extra_conf.append(c_val)
+                    extra_cls.append(0)
+
+        if len(pose_sv) > 0 and extra_xyxy:
+            fused_xyxy = np.vstack([pose_sv.xyxy, np.array(extra_xyxy, dtype=np.float32)])
+            p_conf = pose_sv.confidence if pose_sv.confidence is not None else np.ones(len(pose_sv), dtype=np.float32)
+            fused_conf = np.concatenate([p_conf, np.array(extra_conf, dtype=np.float32)])
+            fused_cls = np.zeros(len(fused_xyxy), dtype=int)
+            fused_sv = sv.Detections(xyxy=fused_xyxy, confidence=fused_conf, class_id=fused_cls)
+        elif len(pose_sv) > 0:
+            fused_sv = pose_sv
+        elif extra_xyxy:
+            fused_sv = sv.Detections(
+                xyxy=np.array(extra_xyxy, dtype=np.float32),
+                confidence=np.array(extra_conf, dtype=np.float32),
+                class_id=np.zeros(len(extra_xyxy), dtype=int),
+            )
+        else:
+            fused_sv = sv.Detections.empty()
+
+        # Recover any OCCUPIED seat whose guest was missed by BOTH full-frame pose & object detectors before ByteTrack
+        roi_pose_cache: dict[int, Optional[tuple[np.ndarray, np.ndarray]]] = {}
+        if roi_pose_fn is not None:
+            pose_xyxy = pose_sv.xyxy if len(pose_sv) > 0 else np.empty((0, 4), dtype=np.float32)
+            for oz in seat_zones:
+                if oz.state not in {"OCCUPIED", "CALLING_WAITER", "UNATTENDED_ALERT"}:
+                    continue
+                covered = False
+                for fb_idx, fb in enumerate(fused_sv.xyxy):
+                    # Check true torso/hip inside zone (never let a neighbor sitting below/above mask an empty pose slot via mere box border overlap)
+                    if fb_idx < len(pose_xyxy) and filtered_pose_kps is not None and fb_idx < len(filtered_pose_kps):
+                        f_kps = filtered_pose_kps[fb_idx]
+                        f_hip = self._compute_hip_center_norm(fb, f_kps, frame_w, frame_h)
+                        f_tor = self._compute_torso_center_norm(f_hip, f_kps, frame_w, frame_h)
+                        if (
+                            self._point_in_normalized_polygon(f_hip, oz.points, padding_ratio=thresholds.zone_padding_ratio)
+                            or self._point_in_normalized_polygon(f_tor, oz.points, padding_ratio=0.0)
+                        ) and self._bbox_polygon_overlap_ratio(fb, oz.id, frame_w, frame_h) >= thresholds.min_person_zone_overlap:
+                            covered = True
+                            break
+                    else:
+                        u_pt = self._compute_occluded_upper_torso_norm(fb, frame_w, frame_h)
+                        if (
+                            self._point_in_normalized_polygon(u_pt, oz.points, padding_ratio=0.0)
+                            and self._bbox_polygon_overlap_ratio(fb, oz.id, frame_w, frame_h) >= thresholds.min_person_zone_overlap
+                        ):
+                            covered = True
+                            break
+                if covered:
+                    continue
+                roi_res = roi_pose_fn(oz.points)
+                roi_pose_cache[oz.id] = roi_res
+                if roi_res is None or roi_res[0] is None or roi_res[1] is None:
+                    continue
+                r_boxes, r_kps = roi_res
+                for r_idx in range(min(len(r_boxes), len(r_kps))):
+                    rb = r_boxes[r_idx]
+                    rk = r_kps[r_idx]
+                    r_hip = self._compute_hip_center_norm(rb, rk, frame_w, frame_h)
+                    r_tor = self._compute_torso_center_norm(r_hip, rk, frame_w, frame_h)
+                    if not (
+                        self._point_in_normalized_polygon(r_tor, oz.points, padding_ratio=max(0.12, thresholds.zone_padding_ratio))
+                        or self._bbox_polygon_overlap_ratio(rb, oz.id, frame_w, frame_h) >= thresholds.min_person_zone_overlap
+                    ):
+                        continue
+                    # Only append if not already overlapping fused_sv
+                    if any(_bbox_iou(rb, fb) >= 0.25 for fb in fused_sv.xyxy):
+                        continue
+                    rb_row = np.array([rb], dtype=np.float32)
+                    rk_row = np.array([rk], dtype=np.float32)
+                    fused_sv = sv.Detections(
+                        xyxy=np.vstack([fused_sv.xyxy, rb_row]) if len(fused_sv) > 0 else rb_row,
+                        confidence=np.concatenate([fused_sv.confidence, np.array([0.40], dtype=np.float32)])
+                        if len(fused_sv) > 0 and fused_sv.confidence is not None
+                        else np.array([0.40], dtype=np.float32),
+                        class_id=np.zeros(len(fused_sv) + 1, dtype=int),
+                    )
+                    filtered_pose_boxes = (
+                        np.vstack([filtered_pose_boxes, rb_row]) if len(filtered_pose_boxes) > 0 else rb_row
+                    )
+                    filtered_pose_kps = (
+                        np.concatenate([filtered_pose_kps, rk_row], axis=0)
+                        if filtered_pose_kps is not None and len(filtered_pose_kps) > 0
+                        else rk_row
+                    )
+                    break
+
+        tracked_persons: list[tuple[int, np.ndarray, Optional[np.ndarray]]] = []
+        if len(fused_sv) > 0:
+            tracked = self.byte_tracker.update_with_detections(fused_sv)
+            matched_kps = _match_keypoints_to_tracks(
+                tracked.xyxy, filtered_pose_boxes, filtered_pose_kps
+            )
+            if tracked.tracker_id is not None:
+                for idx, tid in enumerate(tracked.tracker_id):
+                    if tid is None:
+                        continue
+                    tracked_persons.append((int(tid), tracked.xyxy[idx], matched_kps[idx]))
+
+        # Universal Pose ROI Recovery: if any OCCUPIED seat holds a tracked guest whose skeleton dropped
+        # (kps is None -> 'Sitting (Occluded)'), run pose inference on that seat's padded crop so overhead/corner
+        # calls still classify cleanly instead of stalling without keypoints.
+        if roi_pose_fn is not None and tracked_persons:
+            occupied_seat_zones = [
+                z for z in seat_zones if z.state in {"OCCUPIED", "CALLING_WAITER", "UNATTENDED_ALERT"}
+            ]
+            if occupied_seat_zones:
+                for idx, (tid, bbox, kps) in enumerate(tracked_persons):
+                    if kps is not None:
+                        continue
+                    upper_pt = self._compute_occluded_upper_torso_norm(bbox, frame_w, frame_h)
+                    matching_zone = next(
+                        (
+                            z
+                            for z in occupied_seat_zones
+                            if self._point_in_normalized_polygon(
+                                upper_pt, z.points, padding_ratio=max(0.15, thresholds.zone_padding_ratio)
+                            )
+                        ),
+                        None,
+                    )
+                    if matching_zone is None:
+                        continue
+                    if matching_zone.id not in roi_pose_cache:
+                        roi_pose_cache[matching_zone.id] = roi_pose_fn(matching_zone.points)
+                    roi_res = roi_pose_cache.get(matching_zone.id)
+                    if roi_res is None:
+                        continue
+                    roi_boxes, roi_kps = roi_res
+                    if roi_boxes is None or roi_kps is None or len(roi_boxes) == 0 or len(roi_kps) == 0:
+                        continue
+                    best_kps = None
+                    best_score = -1.0
+                    bx_cx = 0.5 * (float(bbox[0]) + float(bbox[2]))
+                    bx_cy = 0.5 * (float(bbox[1]) + float(bbox[3]))
+                    for r_idx in range(min(len(roi_boxes), len(roi_kps))):
+                        rb = roi_boxes[r_idx]
+                        rk = roi_kps[r_idx]
+                        # Reject neighbor detections whose upper torso / hip sits outside the requested zone
+                        r_hip = self._compute_hip_center_norm(rb, rk, frame_w, frame_h)
+                        r_tor = self._compute_torso_center_norm(r_hip, rk, frame_w, frame_h)
+                        if not (
+                            self._point_in_normalized_polygon(
+                                r_hip, matching_zone.points, padding_ratio=max(0.12, thresholds.zone_padding_ratio)
+                            )
+                            or self._point_in_normalized_polygon(
+                                r_tor, matching_zone.points, padding_ratio=max(0.12, thresholds.zone_padding_ratio)
+                            )
+                        ):
+                            continue
+                        iou_v = _bbox_iou(bbox, rb)
+                        if iou_v >= 0.20 and iou_v > best_score:
+                            best_score = iou_v
+                            best_kps = rk
+                    if best_kps is None:
+                        for r_idx in range(min(len(roi_boxes), len(roi_kps))):
+                            rb0 = roi_boxes[r_idx]
+                            rk0 = roi_kps[r_idx]
+                            r_tor0 = self._compute_torso_center_norm(
+                                self._compute_hip_center_norm(rb0, rk0, frame_w, frame_h), rk0, frame_w, frame_h
+                            )
+                            if not self._point_in_normalized_polygon(
+                                r_tor0, matching_zone.points, padding_ratio=max(0.12, thresholds.zone_padding_ratio)
+                            ):
+                                continue
+                            rx_cx = 0.5 * (float(rb0[0]) + float(rb0[2]))
+                            rx_cy = 0.5 * (float(rb0[1]) + float(rb0[3]))
+                            if math.hypot((rx_cx - bx_cx) / max(1, frame_w), (rx_cy - bx_cy) / max(1, frame_h)) <= 0.14:
+                                best_kps = rk0
+                                break
+                    if best_kps is not None:
+                        tracked_persons[idx] = (tid, bbox, best_kps)
+
+        # 3. Movement history, walkway exclusion, 5-class action eval & exclusive seat assignment
+        person_hip_norm: dict[int, tuple[float, float]] = {}
+        person_torso_norm: dict[int, tuple[float, float]] = {}
+        person_zones_inside: dict[int, list[int]] = {}
+        person_sitting: dict[int, bool] = {}
+        person_hand_raised: dict[int, bool] = {}
+        person_pose_sequences: dict[int, Optional[list[list[list[float]]]]] = {}
+        person_action_label: dict[int, str] = {}
+        person_action_is_call: dict[int, bool] = {}
+        hires_crops_this_frame = 0
+
+        for tid, bbox, kps in tracked_persons:
+            hist = self.tracks.setdefault(tid, TrackHistory())
+            foot_pt = (
+                min(1.0, max(0.0, ((float(bbox[0]) + float(bbox[2])) * 0.5) / max(1, frame_w))),
+                min(1.0, max(0.0, float(bbox[3]) / max(1, frame_h))),
+            )
+
+            if kps is None:
+                upper_pt = self._compute_occluded_upper_torso_norm(bbox, frame_w, frame_h)
+                hip_pt = upper_pt
+                torso_pt = upper_pt
+            else:
+                hip_pt = self._compute_hip_center_norm(bbox, kps, frame_w, frame_h)
+                torso_pt = self._compute_torso_center_norm(hip_pt, kps, frame_w, frame_h)
+
+            person_hip_norm[tid] = hip_pt
+            person_torso_norm[tid] = torso_pt
+
+            motion_pt = self._compute_motion_anchor_norm(bbox, kps, frame_w, frame_h)
+            # Update rolling neck/shoulder spatial bounding span (immune to arm reach & bottom-edge clipping)
+            hist.motion_history.append((motion_pt[0], motion_pt[1], now))
+            hist.motion_history = [p for p in hist.motion_history if p[2] >= now - 20.0]
+            spatial_span = 0.0
+            if len(hist.motion_history) >= 2:
+                xs = [p[0] for p in hist.motion_history]
+                ys = [p[1] for p in hist.motion_history]
+                spatial_span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+                if spatial_span >= thresholds.staff_min_travel_norm:
+                    hist.is_staff = True
+
+            recent_pts = [(mx, my) for mx, my, ts in hist.motion_history if ts >= now - 4.0]
+            recent_travel_span = 0.0
+            if len(recent_pts) >= 2:
+                rxs = [p[0] for p in recent_pts]
+                rys = [p[1] for p in recent_pts]
+                recent_travel_span = math.hypot(max(rxs) - min(rxs), max(rys) - min(rys))
+
+            recent_5s_pts = [(mx, my) for mx, my, ts in hist.motion_history if ts >= now - 5.0]
+            recent_5s_span = 0.0
+            if len(recent_5s_pts) >= 2:
+                sxs = [p[0] for p in recent_5s_pts]
+                sys_pts = [p[1] for p in recent_5s_pts]
+                recent_5s_span = math.hypot(max(sxs) - min(sxs), max(sys_pts) - min(sys_pts))
+
+            # Check if person stands inside a user-marked Walkway / Aisle exclusion polygon
+            in_walkway = any(
+                self._point_in_normalized_polygon(hip_pt, wz.points, padding_ratio=0.0)
+                or self._point_in_normalized_polygon(foot_pt, wz.points, padding_ratio=0.0)
+                or self._point_in_normalized_polygon(motion_pt, wz.points, padding_ratio=0.0)
+                for wz in walkway_zones
+            )
+
+            # Evaluate 5-class temporal action model BEFORE posture lock
+            action_eval = None
+            standing_predicted = False
+            if not in_walkway and kps is not None and len(kps) >= 13:
+                kps_norm_arr = np.column_stack(
+                    [
+                        np.clip(kps[:, 0] / max(1, frame_w), 0.0, 1.0),
+                        np.clip(kps[:, 1] / max(1, frame_h), 0.0, 1.0),
+                        kps[:, 2],
+                    ]
+                ).astype(np.float32)
+                _, action_eval = self.action_classifier.evaluate_track(
+                    track_id=tid,
+                    kps_norm=kps_norm_arr,
+                    now=now,
+                    pose_confidence=thresholds.pose_confidence,
+                    hand_raise_hold_seconds=thresholds.hand_raise_hold_seconds,
+                    hand_clearance_ratio=thresholds.hand_raise_head_clearance_ratio,
+                    max_wrist_jitter=thresholds.max_wrist_jitter,
+                    action_confidence_threshold=thresholds.action_confidence_threshold,
+                    sequence_window_frames=thresholds.sequence_window_frames,
+                    phone_boxes_norm=phone_boxes_norm,
+                    laptop_boxes_norm=laptop_boxes_norm,
+                )
+                standing_predicted = (
+                    action_eval.predicted_class == "standing_or_walking"
+                    or action_eval.probabilities.get("standing_or_walking", 0.0) >= 0.55
+                )
+
+            if in_walkway:
+                is_sitting = False
+            else:
+                is_sitting = self._is_sitting_posture(
+                    bbox,
+                    kps,
+                    thresholds.sitting_hip_knee_ratio,
+                    standing_predicted=standing_predicted,
+                    recent_travel_span=recent_travel_span,
+                    standing_ankle_span_ratio=thresholds.standing_ankle_span_ratio,
+                )
+                if is_sitting:
+                    self._person_sitting_last_true[tid] = now
+                elif (
+                    not standing_predicted
+                    and recent_travel_span < 0.12
+                    and (now - self._person_sitting_last_true.get(tid, -999.0)) <= max(1.5, 2.0 * observed_dt)
+                ):
+                    # Hysteresis across brief 1-frame knee flicker for already-seated stationary guests
+                    is_sitting = True
+            person_sitting[tid] = is_sitting
+
+            # Confirmed seated guests at ANY table/angle must never have standing_or_walking steal probability mass
+            if (
+                is_sitting
+                and action_eval is not None
+                and (
+                    action_eval.rejection_reason == "standing_or_walking"
+                    or action_eval.probabilities.get("standing_or_walking", 0.0) >= 0.02
+                )
+            ):
+                seated_recheck = self.action_classifier.recheck_as_seated(
+                    track_id=tid,
+                    now=now,
+                    pose_confidence=thresholds.pose_confidence,
+                    hand_clearance_ratio=thresholds.hand_raise_head_clearance_ratio,
+                    max_wrist_jitter=thresholds.max_wrist_jitter,
+                    action_confidence_threshold=thresholds.action_confidence_threshold,
+                    sequence_window_frames=thresholds.sequence_window_frames,
+                    phone_boxes_norm=phone_boxes_norm,
+                    laptop_boxes_norm=laptop_boxes_norm,
+                )
+                if seated_recheck is not None:
+                    action_eval = seated_recheck
+
+            # Match person strictly to closest non-walkway seat zone with body-overlap guard
+            candidate_zones: list[tuple[float, int]] = []
+            zone_by_id = {sz.id: sz for sz in seat_zones}
+            if not in_walkway:
+                for z in seat_zones:
+                    hip_in = self._point_in_normalized_polygon(
+                        hip_pt, z.points, padding_ratio=thresholds.zone_padding_ratio
+                    )
+                    torso_in = self._point_in_normalized_polygon(
+                        torso_pt, z.points, padding_ratio=thresholds.zone_padding_ratio
+                    )
+                    matched = hip_in or (torso_in and is_sitting)
+                    if not matched:
+                        continue
+                    bbox_overlap = self._bbox_polygon_overlap_ratio(bbox, z.id, frame_w, frame_h)
+                    hip_core = self._point_in_normalized_polygon(hip_pt, z.points, padding_ratio=0.0)
+                    torso_core = self._point_in_normalized_polygon(torso_pt, z.points, padding_ratio=0.0)
+                    # Reject adjacent grazing border touches where most of the person sits outside the seat
+                    if not (
+                        bbox_overlap >= thresholds.min_person_zone_overlap
+                        or torso_core
+                        or (hip_core and bbox_overlap >= 0.15)
+                    ):
+                        continue
+                    cx, cy = self._polygon_centroid_norm(z.points)
+                    dist_hip = math.hypot(hip_pt[0] - cx, hip_pt[1] - cy)
+                    dist_torso = math.hypot(torso_pt[0] - cx, torso_pt[1] - cy)
+                    dist_to_centroid = min(dist_hip, dist_torso) if hip_in else dist_torso
+                    candidate_zones.append((dist_to_centroid, z.id))
+
+            inside_ids: list[int] = []
+            if candidate_zones:
+                candidate_zones.sort(key=lambda item: item[0])
+                closest_zone_id = candidate_zones[0][1]
+                inside_ids = [closest_zone_id]
+                if not hist.zone_visits or not any(
+                    vz == closest_zone_id and (now - vt) < 5.0 for vz, vt in hist.zone_visits
+                ):
+                    hist.zone_visits.append((closest_zone_id, now))
+
+            cutoff = now - thresholds.staff_window_seconds
+            hist.zone_visits = [(vz, vt) for vz, vt in hist.zone_visits if vt >= cutoff]
+            distinct_zones = {vz for vz, _ in hist.zone_visits}
+            if len(distinct_zones) >= thresholds.staff_zone_visit_threshold:
+                hist.is_staff = True
+                hist.staff_from_multi_zone = True
+
+            # Self-healing STAFF recovery: if single-zone track sits still in ONE chair (trailing 5s span < 0.07), un-tag
+            if (
+                hist.is_staff
+                and not hist.staff_from_multi_zone
+                and not in_walkway
+                and len(inside_ids) == 1
+                and is_sitting
+                and recent_5s_span < 0.07
+            ):
+                only_zid = inside_ids[0]
+                hist.staff_stationary_since.setdefault(only_zid, now)
+                if (now - hist.staff_stationary_since[only_zid]) >= thresholds.stationary_staff_recovery_seconds:
+                    hist.is_staff = False
+                    hist.motion_history = [(motion_pt[0], motion_pt[1], now)]
+                    hist.staff_stationary_since.clear()
+            else:
+                hist.staff_stationary_since.clear()
+
+            # Selective Hi-Res Occupied Fallback: strict <=1 idle discovery crop/frame (in_active_hold never starved)
+            if (
+                thresholds.enable_hires_call_fallback
+                and is_sitting
+                and not hist.is_staff
+                and action_eval is not None
+                and not action_eval.is_waiter_call
+                and action_eval.rejection_reason
+                in {"wrist_not_raised", "wrist_below_call_height", "elbow_dropped_phone_or_rest", "looking_down"}
+            ):
+                arm_cue_present = action_eval.rejection_reason != "wrist_not_raised"
+                if not arm_cue_present and kps is not None and len(kps) > 10:
+                    # Only probe wrist_not_raised when an elbow is lifted, wrist/elbow occluded, or far-corner small person
+                    sh_ys_px = [float(kps[i, 1]) for i in (5, 6) if float(kps[i, 2]) >= 0.2]
+                    hip_ys_px = [float(kps[i, 1]) for i in (11, 12) if float(kps[i, 2]) >= 0.2]
+                    torso_px = max(20.0, (sum(hip_ys_px) / len(hip_ys_px) - sum(sh_ys_px) / len(sh_ys_px)) if (sh_ys_px and hip_ys_px) else float(bbox[3] - bbox[1]) * 0.35)
+                    sh_ref_px = (sum(sh_ys_px) / len(sh_ys_px)) if sh_ys_px else float(bbox[1]) + 0.25 * float(bbox[3] - bbox[1])
+                    low_conf_arm = any(float(kps[i, 2]) < 0.48 for i in (7, 8, 9, 10))
+                    lifted_elbow = any(
+                        float(kps[i, 2]) >= 0.2 and float(kps[i, 1]) < (sh_ref_px + 0.25 * torso_px)
+                        for i in (7, 8)
+                    )
+                    small_distant_person = (float(bbox[3] - bbox[1]) / max(1, frame_h)) < 0.26
+                    arm_cue_present = low_conf_arm or lifted_elbow or small_distant_person
+
+                hi_res = None
+                filter_zone_pts: Optional[list[list[float]]] = None
+                if inside_ids and hires_pose_fn is not None:
+                    target_zone = zone_by_id.get(inside_ids[0])
+                    if target_zone is not None and target_zone.state in {
+                        "OCCUPIED",
+                        "CALLING_WAITER",
+                        "UNATTENDED_ALERT",
+                    }:
+                        in_active_hold = target_zone.id in hist.hand_raise_start or (
+                            (now - hist.hand_raise_last_seen.get(target_zone.id, -999.0))
+                            <= max(1.5, 2.5 * observed_dt)
+                        )
+                        rr_mod = max(1, min(3, len(seat_zones)))
+                        rr_due = (len(seat_zones) <= 1) or (
+                            (target_zone.id + self._hires_round_robin_cursor) % rr_mod == 0
+                        )
+                        if in_active_hold or (hires_crops_this_frame < 1 and arm_cue_present and rr_due):
+                            hi_res = hires_pose_fn(target_zone.points)
+                            filter_zone_pts = target_zone.points
+                            if not in_active_hold:
+                                hires_crops_this_frame += 1
+                elif not inside_ids and hires_person_pose_fn is not None:
+                    in_active_hold = tid in self._unassigned_raise_start or (
+                        (now - self._unassigned_raise_last.get(tid, -999.0))
+                        <= max(1.5, 2.5 * observed_dt)
+                    )
+                    rr_due = (tid + self._hires_round_robin_cursor) % 2 == 0
+                    if in_active_hold or (hires_crops_this_frame < 1 and arm_cue_present and rr_due):
+                        hi_res = hires_person_pose_fn(
+                            (
+                                float(bbox[0]) / max(1, frame_w),
+                                float(bbox[1]) / max(1, frame_h),
+                                float(bbox[2]) / max(1, frame_w),
+                                float(bbox[3]) / max(1, frame_h),
+                            )
+                        )
+                        if not in_active_hold:
+                            hires_crops_this_frame += 1
+
+                if hi_res is not None and hi_res[0] is not None and hi_res[1] is not None:
+                    hi_boxes, hi_kps = hi_res
+                    best_hi_kps = None
+                    best_hi_iou = -1.0
+                    for r_i in range(min(len(hi_boxes), len(hi_kps))):
+                        rk = hi_kps[r_i]
+                        rb = hi_boxes[r_i]
+                        if filter_zone_pts is not None:
+                            r_tor = self._compute_torso_center_norm(
+                                self._compute_hip_center_norm(rb, rk, frame_w, frame_h),
+                                rk,
+                                frame_w,
+                                frame_h,
+                            )
+                            if not self._point_in_normalized_polygon(
+                                r_tor,
+                                filter_zone_pts,
+                                padding_ratio=max(0.12, thresholds.zone_padding_ratio),
+                            ):
+                                continue
+                        iou_v = _bbox_iou(bbox, rb)
+                        if iou_v >= 0.20 and iou_v > best_hi_iou:
+                            best_hi_iou = iou_v
+                            best_hi_kps = rk
+                    if best_hi_kps is not None:
+                        kps_hi_norm = np.column_stack(
+                            [
+                                np.clip(best_hi_kps[:, 0] / max(1, frame_w), 0.0, 1.0),
+                                np.clip(best_hi_kps[:, 1] / max(1, frame_h), 0.0, 1.0),
+                                best_hi_kps[:, 2],
+                            ]
+                        ).astype(np.float32)
+                        _, hi_eval = self.action_classifier.evaluate_track(
+                            track_id=tid,
+                            kps_norm=kps_hi_norm,
+                            now=now,
+                            pose_confidence=thresholds.pose_confidence,
+                            hand_raise_hold_seconds=thresholds.hand_raise_hold_seconds,
+                            hand_clearance_ratio=thresholds.hand_raise_head_clearance_ratio,
+                            max_wrist_jitter=thresholds.max_wrist_jitter,
+                            action_confidence_threshold=thresholds.action_confidence_threshold,
+                            sequence_window_frames=thresholds.sequence_window_frames,
+                            phone_boxes_norm=phone_boxes_norm,
+                            laptop_boxes_norm=laptop_boxes_norm,
+                            ignore_standing_veto=True,
+                            replace_last=True,
+                        )
+                        if hi_eval.is_waiter_call:
+                            action_eval = hi_eval
+                            kps = best_hi_kps
+
+            person_zones_inside[tid] = inside_ids
+
+            if action_eval is not None and is_sitting and not hist.is_staff:
+                person_hand_raised[tid] = action_eval.is_waiter_call
+                person_pose_sequences[tid] = action_eval.pose_sequence
+                person_action_is_call[tid] = action_eval.is_waiter_call
+                pct = int(round(action_eval.confidence * 100))
+                if action_eval.predicted_class == "calling_waiter":
+                    person_action_label[tid] = f"Calling Waiter ({pct}%)"
+                elif action_eval.active_phone_use:
+                    person_action_label[tid] = f"Phone ({pct}%)"
+                elif action_eval.active_grooming:
+                    person_action_label[tid] = f"Grooming ({pct}%)"
+                elif action_eval.predicted_class == "stretching":
+                    person_action_label[tid] = f"Stretching ({pct}%)"
+                else:
+                    sit_prob = max(0.65, 1.0 - action_eval.probabilities.get("standing_or_walking", 0.0))
+                    sit_pct = int(round(sit_prob * 100))
+                    person_action_label[tid] = f"Sitting ({sit_pct}%)"
+            else:
+                person_hand_raised[tid] = False
+                person_pose_sequences[tid] = None
+                person_action_is_call[tid] = False
+                if hist.is_staff:
+                    person_action_label[tid] = "Staff"
+                elif in_walkway:
+                    person_action_label[tid] = "Walkway"
+                elif not is_sitting:
+                    if action_eval is not None:
+                        bw_p = max(1.0, float(bbox[2] - bbox[0]))
+                        bh_p = max(1.0, float(bbox[3] - bbox[1]))
+                        asp_p = bh_p / bw_p
+                        raw_stand = float(action_eval.probabilities.get("standing_or_walking", 0.0))
+                        est_stand = min(0.96, max(0.62, 0.58 + (asp_p - 1.45) * 0.55))
+                        pct = int(round(max(raw_stand, est_stand) * 100))
+                        person_action_label[tid] = f"Standing ({pct}%)"
+                    else:
+                        person_action_label[tid] = "Standing"
+                elif kps is None:
+                    person_action_label[tid] = "Sitting (Occluded)"
+                else:
+                    person_action_label[tid] = "Sitting"
+
+        # Prune stale tracker histories (> 2 minutes unseen)
+        active_tids = {tid for tid, _, _ in tracked_persons}
+        self.action_classifier.prune_stale(active_tids, now)
+        stale_tids = [
+            tid
+            for tid, hist in self.tracks.items()
+            if tid not in active_tids
+            and hist.zone_visits
+            and (now - hist.zone_visits[-1][1]) > max(120.0, thresholds.staff_window_seconds)
+        ]
+        for tid in stale_tids:
+            self.tracks.pop(tid, None)
+            self._person_sitting_last_true.pop(tid, None)
+            self._unassigned_raise_start.pop(tid, None)
+            self._unassigned_raise_last.pop(tid, None)
+        self._hires_round_robin_cursor = (self._hires_round_robin_cursor + 1) % 1024
+
+        # Un-zoned Floor Call fallback: when no table/seat zones exist on this camera yet,
+        # promote sustained hand raises to Live Alerts so alerts never silently disappear.
+        unassigned_calls: list[dict[str, Any]] = []
+        if not seat_zones:
+            hr_reset_grace = max(1.35, min(3.5, 2.3 * observed_dt))
+            for tid, _, _ in tracked_persons:
+                if person_hand_raised.get(tid, False):
+                    self._unassigned_raise_start.setdefault(tid, now)
+                    self._unassigned_raise_last[tid] = now
+                    if (now - self._unassigned_raise_start[tid]) >= thresholds.hand_raise_hold_seconds:
+                        unassigned_calls.append(
+                            {
+                                "track_id": tid,
+                                "confidence": 0.9,
+                                "pose_sequence": person_pose_sequences.get(tid),
+                            }
+                        )
+                elif tid in self._unassigned_raise_start:
+                    if (now - self._unassigned_raise_last.get(tid, 0.0)) > hr_reset_grace:
+                        self._unassigned_raise_start.pop(tid, None)
+                        self._unassigned_raise_last.pop(tid, None)
+            for tid in list(self._unassigned_raise_start.keys()):
+                if tid not in active_tids and (now - self._unassigned_raise_last.get(tid, 0.0)) > hr_reset_grace:
+                    self._unassigned_raise_start.pop(tid, None)
+                    self._unassigned_raise_last.pop(tid, None)
+        else:
+            self._unassigned_raise_start.clear()
+            self._unassigned_raise_last.clear()
+        self.last_unassigned_calls = unassigned_calls
+
+        staff_tracks_active = sum(
+            1 for tid in active_tids if self.tracks.get(tid) and self.tracks[tid].is_staff
+        )
+
+        # 4. Evaluate each zone
+        observations: list[dict[str, Any]] = []
+        grace_seconds = 0.75
+        dwell_reset_grace = max(grace_seconds, thresholds.dwell_reset_grace_seconds)
+
+        for z in self.zones:
+            if z.zone_type == "walkway":
+                observations.append(
+                    {
+                        "zone_id": z.id,
+                        "occupied_confirmed": False,
+                        "occupant_count": 0,
+                        "hand_raise_confirmed": False,
+                        "staff_present_near_zone": False,
+                        "dishware_count": 0,
+                        "active_track_ids": [],
+                        "pose_sequence": None,
+                    }
+                )
+                continue
+
+            zone_occupant_ids: list[int] = []
+            confirmed_dwell_ids: list[int] = []
+            hand_raise_confirmed = False
+            winning_pose_sequence: Optional[list[list[list[float]]]] = None
+            staff_near = False
+            foreground_blocker_present = False
+
+            # Check staff / standing foreground proximity (detects waiter visit & foreground camera occlusion)
+            for tid, bbox, _ in tracked_persons:
+                hist = self.tracks[tid]
+                hip_pt = person_hip_norm[tid]
+                torso_pt = person_torso_norm.get(tid, hip_pt)
+                dist = min(
+                    self._distance_to_polygon_norm(hip_pt, z.points),
+                    self._distance_to_polygon_norm(torso_pt, z.points),
+                )
+                if hist.is_staff and dist <= thresholds.staff_proximity_radius:
+                    staff_near = True
+
+                # Foreground blocker check: standing visitor or staff directly covering/near seat camera line of sight
+                if hist.is_staff or not person_sitting.get(tid, False):
+                    bx_c = ((float(bbox[0]) + float(bbox[2])) * 0.5) / max(1, frame_w)
+                    by_c = ((float(bbox[1]) + float(bbox[3])) * 0.5) / max(1, frame_h)
+                    blocker_dist = min(
+                        dist,
+                        self._distance_to_polygon_norm((bx_c, by_c), z.points),
+                    )
+                    if blocker_dist <= thresholds.staff_proximity_radius:
+                        foreground_blocker_present = True
+
+            # Evaluate non-staff individuals inside this zone polygon
+            zone_is_currently_latched = self._zone_occupied_latch.get(z.id, False) or (
+                z.state in {"OCCUPIED", "CALLING_WAITER", "UNATTENDED_ALERT"}
+            )
+            effective_track_grace = (
+                max(dwell_reset_grace, min(thresholds.vacate_grace_seconds, 4.0))
+                if zone_is_currently_latched
+                else grace_seconds
+            )
+            for tid, _, _ in tracked_persons:
+                hist = self.tracks[tid]
+                if hist.is_staff:
+                    continue
+
+                if z.id in person_zones_inside.get(tid, []):
+                    zone_occupant_ids.append(tid)
+                    is_sitting = person_sitting.get(tid, False)
+                    if is_sitting:
+                        if z.id not in hist.zone_dwell_start:
+                            hist.zone_dwell_start[z.id] = now
+                        hist.zone_last_seen[z.id] = now
+                        required_dwell = (
+                            min(thresholds.occupancy_dwell_seconds, 0.5)
+                            if zone_is_currently_latched
+                            else thresholds.occupancy_dwell_seconds
+                        )
+                        if (now - hist.zone_dwell_start[z.id]) >= required_dwell:
+                            confirmed_dwell_ids.append(tid)
+                    else:
+                        # Hysteresis: tolerate brief leaning/flicker up to dwell_reset_grace before wiping dwell timer
+                        last_seen = hist.zone_last_seen.get(z.id, 0.0)
+                        if (now - last_seen) > dwell_reset_grace:
+                            hist.zone_dwell_start.pop(z.id, None)
+
+                    # Evaluate hand-raise ONLY when OCCUPIED & past post-attend cooldown
+                    in_cooldown = now < self._zone_cooldown_until.get(z.id, 0.0)
+                    if in_cooldown:
+                        self.action_classifier.reset_track_hold(tid)
+                        hist.hand_raise_start.pop(z.id, None)
+                    elif z.state in {"OCCUPIED", "CALLING_WAITER", "UNATTENDED_ALERT"}:
+                        if person_hand_raised.get(tid, False):
+                            if z.id not in hist.hand_raise_start:
+                                hist.hand_raise_start[z.id] = now
+                            hist.hand_raise_last_seen[z.id] = now
+                            if (now - hist.hand_raise_start[z.id]) >= thresholds.hand_raise_hold_seconds:
+                                hand_raise_confirmed = True
+                                if winning_pose_sequence is None:
+                                    winning_pose_sequence = person_pose_sequences.get(tid)
+                        else:
+                            hr_last = hist.hand_raise_last_seen.get(z.id, 0.0)
+                            hr_reset_grace = max(1.35, min(3.5, 2.3 * observed_dt))
+                            if (now - hr_last) > hr_reset_grace:
+                                hist.hand_raise_start.pop(z.id, None)
+                else:
+                    # Left the polygon
+                    last_seen = hist.zone_last_seen.get(z.id, 0.0)
+                    if (now - last_seen) > effective_track_grace:
+                        hist.zone_dwell_start.pop(z.id, None)
+                        hist.hand_raise_start.pop(z.id, None)
+
+            # Maintain RAM-only empty-seat reference & check visual foreground occupancy for border zones
+            live_patch = self._extract_zone_gray_patch(frame_gray, z.points) if frame_gray is not None else None
+            border_fg_occupied = False
+            if live_patch is not None:
+                if (
+                    len(zone_occupant_ids) == 0
+                    and not zone_is_currently_latched
+                    and z.state == "EMPTY"
+                    and not foreground_blocker_present
+                ):
+                    prev_bg = self._empty_zone_patches.get(z.id)
+                    if prev_bg is None:
+                        self._empty_zone_patches[z.id] = live_patch
+                        self._last_zone_bg_update[z.id] = now
+                    elif (now - self._last_zone_bg_update.get(z.id, 0.0)) >= 2.0:
+                        self._empty_zone_patches[z.id] = 0.90 * prev_bg + 0.10 * live_patch
+                        self._last_zone_bg_update[z.id] = now
+                elif zone_is_currently_latched and self._is_border_zone(z.points):
+                    bag_inside_zone = any(
+                        self._point_in_normalized_polygon(bc, z.points, padding_ratio=0.05)
+                        for bc in bag_centers_norm
+                    )
+                    empty_bg = self._empty_zone_patches.get(z.id)
+                    if empty_bg is not None and not bag_inside_zone:
+                        diff_val = float(np.mean(np.abs(live_patch - empty_bg)))
+                        if diff_val >= 16.0:
+                            border_fg_occupied = True
+
+            # Asymmetric Exit Grace Timer + Foreground Blocker / Border-Occlusion Vacate Freeze
+            effective_vacate_grace = thresholds.vacate_grace_seconds
+            if foreground_blocker_present or border_fg_occupied:
+                effective_vacate_grace = max(thresholds.vacate_grace_seconds * 2.5, 30.0)
+            if len(confirmed_dwell_ids) > 0:
+                self._zone_occupied_latch[z.id] = True
+                self._zone_last_occupied_at[z.id] = now
+                self._zone_last_occupant_count[z.id] = len(confirmed_dwell_ids)
+                effective_occupied = True
+                effective_occupant_count = len(confirmed_dwell_ids)
+            elif zone_is_currently_latched and effective_vacate_grace > 0.0:
+                last_occ_ts = self._zone_last_occupied_at.get(z.id)
+                if last_occ_ts is None:
+                    self._zone_occupied_latch[z.id] = True
+                    self._zone_last_occupied_at[z.id] = now
+                    self._zone_last_occupant_count.setdefault(z.id, 1)
+                    effective_occupied = True
+                    effective_occupant_count = max(1, self._zone_last_occupant_count.get(z.id, 1))
+                elif (now - last_occ_ts) < effective_vacate_grace:
+                    effective_occupied = True
+                    effective_occupant_count = max(1, self._zone_last_occupant_count.get(z.id, 1))
+                else:
+                    self._zone_occupied_latch[z.id] = False
+                    self._zone_last_occupied_at.pop(z.id, None)
+                    self._zone_last_occupant_count.pop(z.id, None)
+                    effective_occupied = False
+                    effective_occupant_count = 0
+            else:
+                self._zone_occupied_latch[z.id] = False
+                self._zone_last_occupied_at.pop(z.id, None)
+                self._zone_last_occupant_count.pop(z.id, None)
+                effective_occupied = False
+                effective_occupant_count = 0
+
+            # Dishware count via supervision.PolygonZone + Static Baseline Prop Subtraction
+            is_cleanly_empty = (
+                z.state == "EMPTY"
+                and not effective_occupied
+                and len(zone_occupant_ids) == 0
+                and not foreground_blocker_present
+            )
+            if not is_cleanly_empty:
+                self._zone_empty_since.pop(z.id, None)
+                self._empty_scan_counts.pop(z.id, None)
+                self._zone_baseline_candidates.pop(z.id, None)
+
+            if detect_result is not None:
+                raw_zone_items: list[tuple[float, float, int]] = []
+                poly_zone = self._dishware_zones.get(z.id)
+                if poly_zone is not None and len(dishware_sv) > 0:
+                    in_zone_mask = poly_zone.trigger(detections=dishware_sv)
+                    for idx, in_zone in enumerate(in_zone_mask):
+                        if not in_zone:
+                            continue
+                        bx1, by1, bx2, by2 = dishware_sv.xyxy[idx]
+                        cx_norm = ((float(bx1) + float(bx2)) * 0.5) / max(1, frame_w)
+                        cy_norm = ((float(by1) + float(by2)) * 0.5) / max(1, frame_h)
+                        cls_id = int(dishware_sv.class_id[idx])
+                        raw_zone_items.append((cx_norm, cy_norm, cls_id))
+
+                if is_cleanly_empty:
+                    self._update_empty_baseline_props(
+                        zone_id=z.id,
+                        raw_items=raw_zone_items,
+                        now=now,
+                        empty_baseline_seconds=thresholds.empty_baseline_seconds,
+                        match_radius=thresholds.baseline_prop_match_radius,
+                    )
+
+                baseline_props = self._zone_baseline_props.get(z.id, [])
+                dirty_items = self._filter_baseline_props(
+                    raw_items=raw_zone_items,
+                    baseline_props=baseline_props,
+                    match_radius=thresholds.baseline_prop_match_radius,
+                )
+                dirty_count = len(dirty_items)
+
+                if z.state == "NEEDS_CLEANING":
+                    if dirty_count > 0:
+                        self._dirty_clear_since.pop(z.id, None)
+                        self._last_dishware_counts[z.id] = dirty_count
+                        dishware_count = dirty_count
+                    else:
+                        self._dirty_clear_since.setdefault(z.id, now)
+                        if (now - self._dirty_clear_since[z.id]) >= thresholds.vacate_grace_seconds:
+                            self._last_dishware_counts[z.id] = 0
+                            dishware_count = 0
+                            self._dirty_clear_since.pop(z.id, None)
+                        else:
+                            # Hold nonzero count briefly so sleeve/arm occlusion doesn't cancel NEEDS_CLEANING
+                            dishware_count = max(1, self._last_dishware_counts.get(z.id, 1))
+                else:
+                    self._dirty_clear_since.pop(z.id, None)
+                    self._last_dishware_counts[z.id] = dirty_count
+                    dishware_count = dirty_count
+            else:
+                dishware_count = self._last_dishware_counts.get(z.id, 0)
+
+            observations.append(
+                {
+                    "zone_id": z.id,
+                    "occupied_confirmed": effective_occupied,
+                    "occupant_count": effective_occupant_count,
+                    "hand_raise_confirmed": hand_raise_confirmed,
+                    "staff_present_near_zone": staff_near,
+                    "dishware_count": dishware_count,
+                    "active_track_ids": zone_occupant_ids,
+                    "pose_sequence": winning_pose_sequence,
+                }
+            )
+
+        # Cache normalized overlay data for on-demand Watch Live ?overlay=true rendering
+        overlay_persons: list[dict[str, Any]] = []
+        id_map = track_identities or {}
+        for tid, bbox, kps in tracked_persons:
+            hist = self.tracks.get(tid)
+            ident = id_map.get(tid)
+            kps_norm = None
+            head_norm: Optional[tuple[float, float]] = None
+            if kps is not None:
+                kps_norm = [
+                    [float(p[0]) / frame_w, float(p[1]) / frame_h, float(p[2])]
+                    for p in kps
+                ]
+                head_pts = [
+                    kps_norm[idx]
+                    for idx in (0, 1, 2, 3, 4)
+                    if idx < len(kps_norm) and kps_norm[idx][2] >= 0.25
+                ]
+                if head_pts:
+                    head_norm = (
+                        sum(hp[0] for hp in head_pts) / len(head_pts),
+                        sum(hp[1] for hp in head_pts) / len(head_pts),
+                    )
+            overlay_persons.append(
+                {
+                    "tid": tid,
+                    "bbox_norm": [
+                        float(bbox[0]) / frame_w,
+                        float(bbox[1]) / frame_h,
+                        float(bbox[2]) / frame_w,
+                        float(bbox[3]) / frame_h,
+                    ],
+                    "hip_norm": person_hip_norm.get(tid),
+                    "torso_norm": person_torso_norm.get(tid),
+                    "head_norm": head_norm,
+                    "is_staff": bool(hist and hist.is_staff),
+                    "employee_name": ident.get("name") if ident else None,
+                    "employee_role": ident.get("role") if ident else None,
+                    "action_label": person_action_label.get(tid, "Sitting"),
+                    "action_is_call": person_action_is_call.get(tid, False),
+                    "kps_norm": kps_norm,
+                }
+            )
+        self.last_overlay_persons = overlay_persons
+
+        return observations, staff_tracks_active
+
+    def render_overlay_on_frame(self, frame: np.ndarray) -> np.ndarray:
+        """Draw clean, collision-free zone corners, compact state pills, and person reticles."""
+        out = frame.copy()
+        h, w = out.shape[:2]
+        if h <= 0 or w <= 0:
+            return out
+
+        state_bgr = {
+            "EMPTY": (168, 148, 130),
+            "OCCUPIED": (129, 185, 16),
+            "CALLING_WAITER": (94, 63, 244),
+            "UNATTENDED_ALERT": (11, 158, 245),
+            "NEEDS_CLEANING": (233, 165, 14),
+        }
+        short_state = {
+            "EMPTY": "EMPTY",
+            "OCCUPIED": "OCC",
+            "CALLING_WAITER": "CALL",
+            "UNATTENDED_ALERT": "UNATT",
+            "NEEDS_CLEANING": "CLEAN",
+        }
+
+        used_label_rects: list[tuple[int, int, int, int]] = []
+
+        def _place_pill(
+            anchor_x: int,
+            anchor_y: int,
+            text: str,
+            accent_bgr: tuple[int, int, int],
+            font_scale: float = 0.42,
+        ) -> None:
+            (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
+            pw = tw + 14
+            ph = th + 10
+            candidates = (
+                (0, 0), (0, 22), (0, -22), (0, 44), (0, -44),
+                (36, 0), (-36, 0), (0, 66), (0, -66),
+            )
+            chosen: Optional[tuple[int, int, int, int]] = None
+            for dx, dy in candidates:
+                rx1 = max(4, min(w - pw - 4, anchor_x + dx))
+                ry1 = max(4, min(h - ph - 4, anchor_y + dy))
+                rx2 = rx1 + pw
+                ry2 = ry1 + ph
+                collides = any(
+                    not (rx2 + 2 <= ux1 or rx1 >= ux2 + 2 or ry2 + 2 <= uy1 or ry1 >= uy2 + 2)
+                    for ux1, uy1, ux2, uy2 in used_label_rects
+                )
+                if not collides:
+                    chosen = (rx1, ry1, rx2, ry2)
+                    break
+            if chosen is None:
+                rx1 = max(4, min(w - pw - 4, anchor_x))
+                ry1 = max(4, min(h - ph - 4, anchor_y))
+                chosen = (rx1, ry1, rx1 + pw, ry1 + ph)
+
+            rx1, ry1, rx2, ry2 = chosen
+            used_label_rects.append(chosen)
+            # Dark backdrop + left accent stripe for instant readability without blocking table
+            cv2.rectangle(out, (rx1, ry1), (rx2, ry2), (18, 24, 38), -1)
+            cv2.rectangle(out, (rx1, ry1), (min(rx2, rx1 + 3), ry2), accent_bgr, -1)
+            cv2.rectangle(out, (rx1, ry1), (rx2, ry2), accent_bgr, 1)
+            cv2.putText(
+                out,
+                text,
+                (rx1 + 7, ry2 - 5),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                font_scale,
+                (244, 247, 252),
+                1,
+                cv2.LINE_AA,
+            )
+
+        # 1. Subtle tint ONLY on alerting zones + clean thin borders + top-left corner pill
+        alert_overlay = out.copy()
+        has_alert_fill = False
+        for z in self.zones:
+            if len(z.points) < 3:
+                continue
+            pts = np.array(
+                [[int(round(px * w)), int(round(py * h))] for px, py in z.points],
+                dtype=np.int32,
+            )
+            if z.state in {"CALLING_WAITER", "UNATTENDED_ALERT"} and z.zone_type != "walkway":
+                color = state_bgr.get(z.state, (11, 158, 245))
+                cv2.fillPoly(alert_overlay, [pts], color)
+                has_alert_fill = True
+        if has_alert_fill:
+            cv2.addWeighted(alert_overlay, 0.12, out, 0.88, 0.0, dst=out)
+
+        for z in self.zones:
+            if len(z.points) < 3:
+                continue
+            color = (0, 165, 255) if z.zone_type == "walkway" else state_bgr.get(z.state, (168, 148, 130))
+            pts = np.array(
+                [[int(round(px * w)), int(round(py * h))] for px, py in z.points],
+                dtype=np.int32,
+            )
+            thickness = 2 if z.state in {"CALLING_WAITER", "UNATTENDED_ALERT"} else 1
+            cv2.polylines(out, [pts], isClosed=True, color=color, thickness=thickness, lineType=cv2.LINE_AA)
+            min_x = int(pts[:, 0].min())
+            min_y = int(pts[:, 1].min())
+            tag = (
+                f"{z.name} WALK"
+                if z.zone_type == "walkway"
+                else f"{z.name}: {short_state.get(z.state, z.state)}"
+            )
+            _place_pill(min_x + 4, min_y + 4, tag, color, font_scale=0.40)
+
+        # 2. Clean corner-bracket person reticles & collision-free status tags
+        skeleton_edges = (
+            (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),
+            (5, 11), (6, 12), (11, 12),
+        )
+        for person in self.last_overlay_persons:
+            bx1, by1, bx2, by2 = person["bbox_norm"]
+            is_call = bool(person.get("action_is_call", False))
+            emp_name = person.get("employee_name")
+            if person["is_staff"]:
+                p_color = (11, 158, 245)
+            elif is_call:
+                p_color = (94, 63, 244)
+            elif emp_name:
+                p_color = (212, 182, 6)  # Crisp cyan-teal for recognized enrolled staff
+            else:
+                p_color = (248, 189, 56)
+
+            x1_px, y1_px = max(2, int(bx1 * w)), max(2, int(by1 * h))
+            x2_px, y2_px = min(w - 2, int(bx2 * w)), min(h - 2, int(by2 * h))
+            bw_px = max(12, x2_px - x1_px)
+            bh_px = max(12, y2_px - y1_px)
+            c_len = max(8, min(16, bw_px // 4, bh_px // 4))
+            b_thick = 2 if (is_call or person["is_staff"]) else 1
+
+            # Draw 4 neat L-corner brackets instead of full overlapping rectangles
+            cv2.line(out, (x1_px, y1_px), (x1_px + c_len, y1_px), p_color, b_thick, cv2.LINE_AA)
+            cv2.line(out, (x1_px, y1_px), (x1_px, y1_px + c_len), p_color, b_thick, cv2.LINE_AA)
+            cv2.line(out, (x2_px, y1_px), (x2_px - c_len, y1_px), p_color, b_thick, cv2.LINE_AA)
+            cv2.line(out, (x2_px, y1_px), (x2_px, y1_px + c_len), p_color, b_thick, cv2.LINE_AA)
+            cv2.line(out, (x1_px, y2_px), (x1_px + c_len, y2_px), p_color, b_thick, cv2.LINE_AA)
+            cv2.line(out, (x1_px, y2_px), (x1_px, y2_px - c_len), p_color, b_thick, cv2.LINE_AA)
+            cv2.line(out, (x2_px, y2_px), (x2_px - c_len, y2_px), p_color, b_thick, cv2.LINE_AA)
+            cv2.line(out, (x2_px, y2_px), (x2_px, y2_px - c_len), p_color, b_thick, cv2.LINE_AA)
+
+            action_lbl = str(person.get("action_label") or "Sitting")
+            compact = (
+                action_lbl.replace("Phone/Grooming", "Phone")
+                .replace("Sitting (Occluded)", "Sit")
+                .replace("Sitting", "Sit")
+                .replace("Standing", "Stand")
+                .replace("Stretching", "Stretch")
+            )
+            if emp_name:
+                if is_call:
+                    short_lbl = f"{emp_name} | {action_lbl}"
+                else:
+                    short_lbl = f"{emp_name} | {compact}"
+            elif person["is_staff"]:
+                short_lbl = f"#{person['tid']} Staff"
+            elif is_call:
+                short_lbl = f"#{person['tid']} {action_lbl}"
+            else:
+                short_lbl = f"#{person['tid']} {compact}"
+
+            # Anchor person pill right above their head keypoint when visible so overlapping boxes don't steal labels
+            head_norm = person.get("head_norm")
+            if head_norm is not None:
+                pill_x = max(4, int(round(head_norm[0] * w)) - 42)
+                pill_y = max(4, int(round(head_norm[1] * h)) - 46)
+            else:
+                pill_x = x1_px
+                pill_y = max(4, y1_px - 22)
+            _place_pill(pill_x, pill_y, short_lbl, p_color, font_scale=0.39)
+
+            # Highlight skeleton cleanly ONLY when person is actively calling waiter
+            if is_call:
+                kps = person.get("kps_norm")
+                if kps and len(kps) >= 17:
+                    for a, b in skeleton_edges:
+                        if kps[a][2] >= 0.25 and kps[b][2] >= 0.25:
+                            cv2.line(
+                                out,
+                                (int(kps[a][0] * w), int(kps[a][1] * h)),
+                                (int(kps[b][0] * w), int(kps[b][1] * h)),
+                                p_color,
+                                2,
+                                cv2.LINE_AA,
+                            )
+                    for kp_idx in (5, 6, 7, 8, 9, 10):
+                        if kps[kp_idx][2] >= 0.25:
+                            cv2.circle(
+                                out,
+                                (int(kps[kp_idx][0] * w), int(kps[kp_idx][1] * h)),
+                                3,
+                                (255, 255, 255),
+                                -1,
+                            )
+
+        return out

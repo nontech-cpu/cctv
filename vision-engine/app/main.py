@@ -1,0 +1,1129 @@
+"""Main orchestration loop for the Hardware-Adaptive Vision Engine."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from concurrent.futures import Future, ThreadPoolExecutor
+import json
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+from typing import Any, Optional
+
+# Apply low-latency FFmpeg RTSP options prior to importing cv2
+os.environ.setdefault(
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;200000",
+)
+
+import cv2
+import numpy as np
+import requests
+import websockets
+
+from app.camera_stream import CameraStream
+from app.config import get_vision_settings
+from app.face_attendance import FaceAttendanceMatcher
+from app.furniture_vision import extract_snap_candidates_from_frame, run_yoloe_furniture_boxes
+from app.hardware_detector import AdaptiveModelManager
+from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds, ZoneConfig
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("vision.engine")
+
+
+def _resize_for_inference(frame: np.ndarray, target_imgsz: int) -> np.ndarray:
+    """Resize frame while preserving aspect ratio so max dimension equals target_imgsz."""
+    h, w = frame.shape[:2]
+    max_dim = max(h, w)
+    if max_dim <= target_imgsz:
+        return frame
+    scale = target_imgsz / float(max_dim)
+    new_w = max(32, int(round(w * scale)))
+    new_h = max(32, int(round(h * scale)))
+    return cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+
+def _sharpen_preview_frame(frame: np.ndarray) -> np.ndarray:
+    """Apply lightweight edge-preserving unsharp mask strictly to browser preview frames."""
+    if frame is None or frame.size == 0:
+        return frame
+    blurred = cv2.GaussianBlur(frame, (0, 0), sigmaX=1.0)
+    return cv2.addWeighted(frame, 1.18, blurred, -0.18, 0)
+
+
+def _enhance_low_light_clahe(
+    frame: np.ndarray,
+    only_if_dark: bool = False,
+    clip_limit: float = 2.5,
+    gamma: float = 1.15,
+) -> np.ndarray:
+    """Apply LAB L-channel CLAHE (clipLimit=2.5) + gamma boost (1.15) for dark/tucked chairs."""
+    if frame is None or frame.size == 0:
+        return frame
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    if only_if_dark and float(np.percentile(l_chan, 25)) >= 78.0:
+        return frame
+    clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(8, 8))
+    cl = clahe.apply(l_chan)
+    enhanced = cv2.cvtColor(cv2.merge((cl, a_chan, b_chan)), cv2.COLOR_LAB2BGR)
+    if gamma and abs(gamma - 1.0) > 1e-3:
+        inv_gamma = 1.0 / gamma
+        lut = np.array(
+            [min(255, int(round(((i / 255.0) ** inv_gamma) * 255.0))) for i in range(256)],
+            dtype=np.uint8,
+        )
+        enhanced = cv2.LUT(enhanced, lut)
+    return enhanced
+
+
+class VisionEngineService:
+    """Coordinates dynamic config sync, threaded camera streams, inference, and WS streaming."""
+
+    def __init__(self) -> None:
+        self.cfg = get_vision_settings()
+        self.headers = {"X-License-Key": self.cfg.license_key}
+        self.model_manager = AdaptiveModelManager(
+            force_device=self.cfg.force_device,
+            model_cache_dir=self.cfg.model_cache_dir,
+        )
+        self.thresholds = DynamicThresholds()
+        self.streams: dict[int, CameraStream] = {}
+        self.analyzers: dict[int, CameraZoneAnalyzer] = {}
+        self.face_matchers: dict[int, FaceAttendanceMatcher] = {}
+        self._last_identities: dict[int, dict[int, dict[str, Any]]] = {}
+        self._face_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="face-rec")
+        self._face_futures: dict[int, Future] = {}
+        self._enrolled_employees_cache: list[dict[str, Any]] = []
+        self.zone_states: dict[int, str] = {}
+        self._live_stream_prefs: dict[int, dict[str, Any]] = {}
+        self._config_lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._ws_send_queue: Optional[asyncio.Queue[str]] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def fetch_and_apply_config(self) -> bool:
+        """Pull cameras, zones, and rule thresholds dynamically from backend."""
+        url = f"{self.cfg.backend_url.rstrip('/')}/api/vision/config"
+        try:
+            resp = requests.get(url, headers=self.headers, timeout=5.0)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            logger.warning("Failed to fetch config from %s: %s", url, exc)
+            return False
+
+        s = data.get("settings", {})
+        new_thresholds = DynamicThresholds(
+            target_fps=float(s.get("target_fps", 4.0)),
+            inference_imgsz=int(s.get("inference_imgsz", 640)),
+            occupancy_dwell_seconds=float(s.get("occupancy_dwell_seconds", 5.0)),
+            hand_raise_hold_seconds=float(s.get("hand_raise_hold_seconds", 1.8)),
+            unattended_alert_seconds=float(s.get("unattended_alert_seconds", 120.0)),
+            dirty_table_alert_seconds=float(s.get("dirty_table_alert_seconds", 180.0)),
+            staff_zone_visit_threshold=int(s.get("staff_zone_visit_threshold", 3)),
+            staff_window_seconds=float(s.get("staff_window_seconds", 600.0)),
+            sitting_hip_knee_ratio=float(s.get("sitting_hip_knee_ratio", 0.55)),
+            pose_confidence=float(s.get("pose_confidence", 0.25)),
+            object_confidence=float(s.get("object_confidence", 0.35)),
+            staff_proximity_radius=float(s.get("staff_proximity_radius", 0.15)),
+            zone_padding_ratio=float(s.get("zone_padding_ratio", 0.15)),
+            furniture_detect_confidence=float(s.get("furniture_detect_confidence", 0.20)),
+            hand_raise_head_clearance_ratio=float(
+                s.get("hand_raise_head_clearance_ratio", 0.28)
+            ),
+            action_confidence_threshold=float(s.get("action_confidence_threshold", 0.62)),
+            max_wrist_jitter=float(s.get("max_wrist_jitter", 0.035)),
+            sequence_window_frames=int(s.get("sequence_window_frames", 10)),
+            vacate_grace_seconds=float(s.get("vacate_grace_seconds", 12.0)),
+            dishware_interval_seconds=float(s.get("dishware_interval_seconds", 4.0)),
+            staff_min_travel_norm=float(s.get("staff_min_travel_norm", 0.35)),
+            dwell_reset_grace_seconds=float(s.get("dwell_reset_grace_seconds", 2.5)),
+            stationary_staff_recovery_seconds=float(
+                s.get("stationary_staff_recovery_seconds", 10.0)
+            ),
+            empty_baseline_seconds=float(s.get("empty_baseline_seconds", 15.0)),
+            baseline_prop_match_radius=float(s.get("baseline_prop_match_radius", 0.06)),
+            min_person_zone_overlap=float(s.get("min_person_zone_overlap", 0.25)),
+            enable_hires_call_fallback=bool(s.get("enable_hires_call_fallback", True)),
+            attendance_enabled=bool(s.get("attendance_enabled", True)),
+            face_match_threshold=float(s.get("face_match_threshold", 0.34)),
+            attendance_exit_grace_seconds=float(s.get("attendance_exit_grace_seconds", 600.0)),
+            attendance_recheck_seconds=float(s.get("attendance_recheck_seconds", 3.0)),
+            face_roi_recheck_seconds=float(s.get("face_roi_recheck_seconds", 0.25)),
+            face_min_pixel_size=float(s.get("face_min_pixel_size", 14.0)),
+            live_stream_max_dim=int(s.get("live_stream_max_dim", 1920)),
+            live_stream_jpeg_quality=int(s.get("live_stream_jpeg_quality", 88)),
+            live_stream_sharpening=bool(s.get("live_stream_sharpening", True)),
+            enable_torso_reid=bool(s.get("enable_torso_reid", False)),
+            enable_chair_anchor_reattach=bool(s.get("enable_chair_anchor_reattach", False)),
+            standing_ankle_span_ratio=float(s.get("standing_ankle_span_ratio", 0.75)),
+        )
+
+        # Ensure models are loaded/exported for current imgsz
+        self.model_manager.load_models(imgsz=new_thresholds.inference_imgsz)
+
+        cameras = data.get("cameras", [])
+        zones_raw = data.get("zones", [])
+        zones_by_cam: dict[int, list[ZoneConfig]] = {}
+        new_zone_states: dict[int, str] = {}
+        for z in zones_raw:
+            zc = ZoneConfig(
+                id=int(z["id"]),
+                camera_id=int(z["camera_id"]),
+                name=str(z["name"]),
+                zone_type=str(z.get("zone_type", "table")),
+                points=z.get("points", []),
+                state=str(z.get("state", "EMPTY")),
+            )
+            zones_by_cam.setdefault(zc.camera_id, []).append(zc)
+            new_zone_states[zc.id] = zc.state
+
+        with self._config_lock:
+            self.thresholds = new_thresholds
+            self.zone_states = new_zone_states
+
+            enabled_ids = {int(c["id"]) for c in cameras if c.get("enabled", True)}
+            # Stop removed or disabled cameras
+            for cid in list(self.streams.keys()):
+                if cid not in enabled_ids:
+                    self.streams[cid].stop()
+                    del self.streams[cid]
+                    self.analyzers.pop(cid, None)
+                    self.face_matchers.pop(cid, None)
+                    self._last_identities.pop(cid, None)
+
+            # Add or update enabled cameras
+            for c in cameras:
+                if not c.get("enabled", True):
+                    continue
+                cid = int(c["id"])
+                source = str(c["source"])
+                name = str(c["name"])
+                if cid not in self.streams:
+                    stream = CameraStream(camera_id=cid, source=source, name=name)
+                    stream.start()
+                    self.streams[cid] = stream
+                    self.analyzers[cid] = CameraZoneAnalyzer(camera_id=cid)
+                    matcher = FaceAttendanceMatcher(model_cache_dir=self.model_manager.model_cache_dir)
+                    if self._enrolled_employees_cache:
+                        matcher.reload_employees(self._enrolled_employees_cache)
+                    self.face_matchers[cid] = matcher
+                else:
+                    self.streams[cid].update_source(source=source, name=name)
+
+                cam_zones = zones_by_cam.get(cid, [])
+                self.analyzers[cid].update_zones(cam_zones)
+                self.analyzers[cid].update_tracker_fps(new_thresholds.target_fps)
+
+        logger.info(
+            "Config synced: %d active camera(s), %d zone(s), target_fps=%.1f, imgsz=%d",
+            len(self.streams),
+            len(zones_raw),
+            new_thresholds.target_fps,
+            new_thresholds.inference_imgsz,
+        )
+        self.fetch_and_apply_employees()
+        return True
+
+    def fetch_and_apply_employees(self) -> int:
+        """Pull enrolled employee face embeddings from backend and reload all camera matchers."""
+        url = f"{self.cfg.backend_url.rstrip('/')}/api/vision/employees"
+        try:
+            resp = requests.get(url, headers=self.headers, timeout=5.0)
+            resp.raise_for_status()
+            employees = resp.json()
+        except Exception as exc:
+            logger.warning("Failed to fetch employee face gallery from %s: %s", url, exc)
+            return 0
+
+        with self._config_lock:
+            self._enrolled_employees_cache = list(employees)
+            matchers = list(self.face_matchers.values())
+        loaded = 0
+        for m in matchers:
+            loaded = m.reload_employees(employees)
+        logger.info("Synced %d enrolled face profile(s) across %d camera(s).", loaded, len(matchers))
+        return loaded
+
+    def _sync_daily_caches_async(self, caches: list[dict[str, Any]]) -> None:
+        """Persist today-only learned CCTV face & torso signatures to backend without stalling FPS."""
+        if not caches:
+            return
+        base_url = self.cfg.backend_url.rstrip("/")
+        headers = dict(self.headers)
+
+        def _worker() -> None:
+            for item in caches:
+                emp_id = int(item["employee_id"])
+                url = f"{base_url}/api/vision/employees/{emp_id}/daily-cache"
+                try:
+                    requests.post(
+                        url,
+                        json={
+                            "date_str": item["date_str"],
+                            "daily_face_embeddings": item["daily_face_embeddings"],
+                            "daily_torso_signatures": item["daily_torso_signatures"],
+                        },
+                        headers=headers,
+                        timeout=3.0,
+                    )
+                except Exception as exc:
+                    logger.debug("Daily Re-ID cache sync skipped for emp=%d: %s", emp_id, exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def apply_zone_states(self, states: dict[str, str]) -> None:
+        with self._config_lock:
+            for zid_str, st in states.items():
+                zid = int(zid_str)
+                self.zone_states[zid] = st
+            for analyzer in self.analyzers.values():
+                for z in analyzer.zones:
+                    if z.id in self.zone_states:
+                        z.state = self.zone_states[z.id]
+
+    def _enqueue_ws_message(self, payload: dict[str, Any]) -> None:
+        if self._loop is None or self._ws_send_queue is None:
+            return
+        msg = json.dumps(payload)
+
+        def _put():
+            if self._ws_send_queue is not None:
+                if self._ws_send_queue.full():
+                    try:
+                        self._ws_send_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                self._ws_send_queue.put_nowait(msg)
+
+        self._loop.call_soon_threadsafe(_put)
+
+    def _send_telemetry_http_fallback(self, batch: dict[str, Any]) -> None:
+        url = f"{self.cfg.backend_url.rstrip('/')}/api/vision/telemetry"
+        try:
+            requests.post(url, json=batch, headers=self.headers, timeout=2.0)
+        except Exception:
+            pass
+
+    def _run_furniture_detect_sync(
+        self, camera_id: int, confidence: float
+    ) -> list[dict[str, Any]]:
+        """Apply CLAHE+gamma and run yolo11s + yolo11s-pose @ 1280 for person(0), chair(56), table(60)."""
+        stream = self.streams.get(camera_id)
+        if stream is None:
+            return []
+        frame, _ = stream.get_latest_frame()
+        if frame is None:
+            return []
+
+        autodetect_imgsz = 1280
+        orig_frame = _resize_for_inference(frame, autodetect_imgsz)
+        inf_frame = _enhance_low_light_clahe(orig_frame, only_if_dark=False, clip_limit=2.5, gamma=1.15)
+        h, w = inf_frame.shape[:2]
+        if h <= 0 or w <= 0:
+            return []
+
+        seat_conf = min(confidence, 0.16)
+        target_classes = [0, 13, 56, 57, 60]
+        yoloe_boxes: list[dict[str, Any]] = []
+        with self._infer_lock:
+            hires_model = self.model_manager.get_hires_autodetect_model(imgsz=autodetect_imgsz)
+            hires_pose = self.model_manager.get_hires_pose_model(imgsz=autodetect_imgsz)
+            try:
+                yoloe_model = self.model_manager.get_yoloe_autodetect_model()
+            except Exception as exc:
+                logger.warning("YOLOE auto-detect fallback skipped: %s", exc)
+                yoloe_model = None
+
+            det_orig = hires_model.predict(
+                orig_frame,
+                imgsz=autodetect_imgsz,
+                conf=seat_conf,
+                iou=0.35,
+                classes=target_classes,
+                rect=True,
+                device=self.model_manager.profile.device,
+                half=self.model_manager.profile.use_fp16,
+                verbose=False,
+            )
+            det_results = hires_model.predict(
+                inf_frame,
+                imgsz=autodetect_imgsz,
+                conf=seat_conf,
+                iou=0.35,
+                classes=target_classes,
+                rect=True,
+                device=self.model_manager.profile.device,
+                half=self.model_manager.profile.use_fp16,
+                verbose=False,
+            )
+            pose_results = hires_pose.predict(
+                inf_frame,
+                imgsz=autodetect_imgsz,
+                conf=confidence,
+                iou=0.35,
+                rect=True,
+                device=self.model_manager.profile.device,
+                half=self.model_manager.profile.use_fp16,
+                verbose=False,
+            )
+            if yoloe_model is not None:
+                yoloe_boxes.extend(
+                    run_yoloe_furniture_boxes(
+                        yoloe_model, orig_frame, confidence=confidence, iou=0.35, imgsz=autodetect_imgsz
+                    )
+                )
+                yoloe_boxes.extend(
+                    run_yoloe_furniture_boxes(
+                        yoloe_model, inf_frame, confidence=confidence, iou=0.35, imgsz=autodetect_imgsz
+                    )
+                )
+
+        out: list[dict[str, Any]] = list(yoloe_boxes)
+        for d_res in (det_orig, det_results):
+            if d_res and d_res[0].boxes is not None and len(d_res[0].boxes) > 0:
+                boxes_xyxy = d_res[0].boxes.xyxy.cpu().numpy()
+                classes = d_res[0].boxes.cls.cpu().numpy()
+                confs = d_res[0].boxes.conf.cpu().numpy()
+                for xyxy, cls_id, conf_val in zip(boxes_xyxy, classes, confs):
+                    cid = int(cls_id)
+                    if cid in {0, 60} and float(conf_val) < confidence:
+                        continue
+                    out.append(
+                        {
+                            "class_id": cid,
+                            "x1": float(xyxy[0]) / w,
+                            "y1": float(xyxy[1]) / h,
+                            "x2": float(xyxy[2]) / w,
+                            "y2": float(xyxy[3]) / h,
+                            "confidence": float(conf_val),
+                        }
+                    )
+
+        if pose_results and pose_results[0].boxes is not None and len(pose_results[0].boxes) > 0:
+            p_boxes = pose_results[0].boxes.xyxy.cpu().numpy()
+            p_confs = pose_results[0].boxes.conf.cpu().numpy()
+            p_kps = (
+                pose_results[0].keypoints.data.cpu().numpy()
+                if pose_results[0].keypoints is not None and pose_results[0].keypoints.data is not None
+                else None
+            )
+            for idx, (xyxy, conf_val) in enumerate(zip(p_boxes, p_confs)):
+                kps_norm = None
+                if p_kps is not None and idx < len(p_kps):
+                    kps_norm = [
+                        [float(kp[0]) / w, float(kp[1]) / h, float(kp[2])]
+                        for kp in p_kps[idx]
+                    ]
+                out.append(
+                    {
+                        "class_id": 0,
+                        "x1": float(xyxy[0]) / w,
+                        "y1": float(xyxy[1]) / h,
+                        "x2": float(xyxy[2]) / w,
+                        "y2": float(xyxy[3]) / h,
+                        "confidence": float(conf_val),
+                        "keypoints": kps_norm,
+                    }
+                )
+        return out
+
+    def _run_magic_snap_sync(
+        self, camera_id: int, x_norm: float, y_norm: float
+    ) -> list[dict[str, Any]]:
+        """Run FastSAM + YOLOE on the live RAM frame to extract snap candidates at (x_norm, y_norm)."""
+        stream = self.streams.get(camera_id)
+        if stream is None:
+            return []
+        frame, _ = stream.get_latest_frame()
+        if frame is None:
+            return []
+        orig_frame = _resize_for_inference(frame, 1280)
+        with self._infer_lock:
+            try:
+                fastsam_model = self.model_manager.get_fastsam_model()
+            except Exception as exc:
+                logger.warning("FastSAM Magic Snap load error: %s", exc)
+                fastsam_model = None
+            try:
+                yoloe_model = self.model_manager.get_yoloe_autodetect_model()
+            except Exception as exc:
+                logger.warning("YOLOE Magic Snap load error: %s", exc)
+                yoloe_model = None
+
+            return extract_snap_candidates_from_frame(
+                orig_frame,
+                x_norm=x_norm,
+                y_norm=y_norm,
+                fastsam_model=fastsam_model,
+                yoloe_model=yoloe_model,
+            )
+
+    def _inference_worker(self) -> None:
+        """Main CV loop running in a dedicated thread with configurable frame-skipping."""
+        last_processed: dict[int, float] = {}
+        last_det_run: dict[int, float] = {}
+        ema_fps = 0.0
+        ema_latency_ms = 0.0
+        last_hw_push = 0.0
+
+        while not self._stop_event.is_set():
+            with self._config_lock:
+                thresholds = self.thresholds
+                cam_items = list(self.streams.items())
+
+            if not cam_items:
+                # Still report idle hardware status every 2 seconds
+                now = time.monotonic()
+                if now - last_hw_push >= 2.0:
+                    hw = self.model_manager.collect_hardware_stats(
+                        fps=0.0,
+                        latency_ms=0.0,
+                        active_cameras=0,
+                        staff_tracks_active=0,
+                        imgsz=thresholds.inference_imgsz,
+                    )
+                    self._enqueue_ws_message(
+                        {"type": "telemetry", "payload": {"camera_id": 0, "observations": [], "hardware": hw}}
+                    )
+                    last_hw_push = now
+                time.sleep(0.25)
+                continue
+
+            frame_interval = 1.0 / max(0.5, thresholds.target_fps)
+            did_work = False
+
+            for cid, stream in cam_items:
+                if self._stop_event.is_set():
+                    break
+
+                now = time.monotonic()
+                if now - last_processed.get(cid, 0.0) < frame_interval:
+                    continue
+
+                frame, _ = stream.get_latest_frame()
+                if frame is None:
+                    continue
+
+                did_work = True
+                last_processed[cid] = now
+
+                # Dynamic inference resize while keeping original stream frame crisp in RAM
+                inf_frame = _resize_for_inference(frame, thresholds.inference_imgsz)
+                inf_frame = _enhance_low_light_clahe(inf_frame, only_if_dark=True)
+                inf_h, inf_w = inf_frame.shape[:2]
+                inf_gray = cv2.cvtColor(inf_frame, cv2.COLOR_BGR2GRAY)
+
+                with self._config_lock:
+                    analyzer = self.analyzers.get(cid)
+                need_det = (
+                    (cid not in last_det_run)
+                    or ((now - last_det_run[cid]) >= max(0.5, thresholds.dishware_interval_seconds))
+                    or (
+                        analyzer is not None
+                        and analyzer.wants_immediate_dishware_check(
+                            now, grace_seconds=thresholds.vacate_grace_seconds
+                        )
+                    )
+                )
+
+                t0 = time.perf_counter()
+                with self._infer_lock:
+                    pose_results = self.model_manager.pose_model.predict(
+                        inf_frame,
+                        imgsz=thresholds.inference_imgsz,
+                        conf=thresholds.pose_confidence,
+                        device=self.model_manager.profile.device,
+                        half=self.model_manager.profile.use_fp16,
+                        verbose=False,
+                    )
+                    det_results = None
+                    if need_det:
+                        det_results = self.model_manager.detect_model.predict(
+                            inf_frame,
+                            imgsz=thresholds.inference_imgsz,
+                            conf=min(0.18, thresholds.object_confidence),
+                            device=self.model_manager.profile.device,
+                            half=self.model_manager.profile.use_fp16,
+                            verbose=False,
+                        )
+                        last_det_run[cid] = now
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                inst_fps = 1000.0 / max(1.0, elapsed_ms)
+                ema_latency_ms = elapsed_ms if ema_latency_ms == 0 else (0.8 * ema_latency_ms + 0.2 * elapsed_ms)
+                ema_fps = min(thresholds.target_fps, inst_fps) if ema_fps == 0 else (
+                    0.8 * ema_fps + 0.2 * min(thresholds.target_fps, inst_fps)
+                )
+
+                pose_res = pose_results[0] if pose_results else None
+                det_res = det_results[0] if det_results else None
+
+                def _extract_zone_crop_bounds(zone_points: list[list[float]]) -> Optional[tuple[int, int, int, int]]:
+                    if not zone_points:
+                        return None
+                    xs = [float(p[0]) for p in zone_points]
+                    ys = [float(p[1]) for p in zone_points]
+                    min_x, max_x = min(xs), max(xs)
+                    min_y, max_y = min(ys), max(ys)
+                    zw = max(0.05, max_x - min_x)
+                    zh = max(0.05, max_y - min_y)
+                    # Extra upward padding keeps raised arms cleanly inside crop; tight bottom margin prevents foreground neighbor bleed
+                    x0 = max(0, int((min_x - 0.30 * zw) * inf_w))
+                    y0 = max(0, int((min_y - 0.55 * zh) * inf_h))
+                    x1 = min(inf_w, int((max_x + 0.30 * zw) * inf_w))
+                    y1 = min(inf_h, int((max_y + 0.10 * zh) * inf_h))
+                    if (x1 - x0) < 40 or (y1 - y0) < 40:
+                        return None
+                    return x0, y0, x1, y1
+
+                def _run_pose_crop(
+                    model: Any,
+                    crop: np.ndarray,
+                    crop_imgsz: int,
+                    conf: float,
+                    x0: int,
+                    y0: int,
+                    upscale_small: bool = False,
+                ) -> Optional[tuple[np.ndarray, np.ndarray]]:
+                    ch, cw = crop.shape[:2]
+                    scale = 2.0 if (upscale_small and max(cw, ch) < 240) else 1.0
+                    in_crop = (
+                        cv2.resize(crop, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+                        if scale != 1.0
+                        else crop
+                    )
+                    try:
+                        with self._infer_lock:
+                            res_list = model.predict(
+                                in_crop,
+                                imgsz=crop_imgsz,
+                                conf=conf,
+                                device=self.model_manager.profile.device,
+                                half=self.model_manager.profile.use_fp16,
+                                verbose=False,
+                            )
+                    except Exception:
+                        return None
+                    if not res_list:
+                        return None
+                    r0 = res_list[0]
+                    if (
+                        r0.boxes is None
+                        or len(r0.boxes) == 0
+                        or r0.keypoints is None
+                        or r0.keypoints.data is None
+                    ):
+                        return None
+                    r_boxes = r0.boxes.xyxy.cpu().numpy().copy()
+                    r_kps = r0.keypoints.data.cpu().numpy().copy()
+                    r_cls = r0.boxes.cls.cpu().numpy() if r0.boxes.cls is not None else np.zeros(len(r_boxes))
+                    p_mask = r_cls == 0
+                    if not np.any(p_mask):
+                        return None
+                    r_boxes = r_boxes[p_mask]
+                    r_kps = r_kps[p_mask]
+                    if scale != 1.0:
+                        r_boxes /= scale
+                        r_kps[:, :, :2] /= scale
+                    r_boxes[:, [0, 2]] += x0
+                    r_boxes[:, [1, 3]] += y0
+                    r_kps[:, :, 0] += x0
+                    r_kps[:, :, 1] += y0
+                    return r_boxes, r_kps
+
+                def _roi_pose_lookup(
+                    zone_points: list[list[float]],
+                ) -> Optional[tuple[np.ndarray, np.ndarray]]:
+                    bounds = _extract_zone_crop_bounds(zone_points)
+                    if bounds is None:
+                        return None
+                    x0, y0, x1, y1 = bounds
+                    return _run_pose_crop(
+                        self.model_manager.pose_model,
+                        inf_frame[y0:y1, x0:x1],
+                        int(thresholds.inference_imgsz),
+                        max(0.14, thresholds.pose_confidence * 0.72),
+                        x0,
+                        y0,
+                    )
+
+                def _extract_person_crop_bounds(
+                    bbox_norm: tuple[float, float, float, float],
+                ) -> Optional[tuple[int, int, int, int]]:
+                    bx0, by0, bx1, by1 = bbox_norm
+                    bw = max(0.06, bx1 - bx0)
+                    bh = max(0.06, by1 - by0)
+                    x0 = max(0, int((bx0 - 0.25 * bw) * inf_w))
+                    y0 = max(0, int((by0 - 0.45 * bh) * inf_h))
+                    x1 = min(inf_w, int((bx1 + 0.25 * bw) * inf_w))
+                    y1 = min(inf_h, int((by1 + 0.08 * bh) * inf_h))
+                    if (x1 - x0) < 36 or (y1 - y0) < 36:
+                        return None
+                    return x0, y0, x1, y1
+
+                def _hires_crop_pose_with_flip(
+                    bounds: Optional[tuple[int, int, int, int]],
+                ) -> Optional[tuple[np.ndarray, np.ndarray]]:
+                    if not thresholds.enable_hires_call_fallback or bounds is None:
+                        return None
+                    x0, y0, x1, y1 = bounds
+                    crop = inf_frame[y0:y1, x0:x1]
+                    crop_sz = 320
+                    hi_model = self.model_manager.get_crop_pose_model(crop_sz)
+                    hi_conf = max(0.15, thresholds.pose_confidence * 0.70)
+
+                    primary = _run_pose_crop(hi_model, crop, crop_sz, hi_conf, x0, y0, upscale_small=True)
+                    has_raised_wrist = False
+                    both_wrists_clearly_down = False
+                    if primary is not None:
+                        for rk in primary[1]:
+                            if len(rk) > 10 and rk[5, 2] >= 0.2 and rk[6, 2] >= 0.2:
+                                sh_min_y = min(float(rk[5, 1]), float(rk[6, 1]))
+                                sh_max_y = max(float(rk[5, 1]), float(rk[6, 1]))
+                                if (rk[9, 2] >= 0.2 and rk[9, 1] < sh_min_y) or (
+                                    rk[10, 2] >= 0.2 and rk[10, 1] < sh_min_y
+                                ):
+                                    has_raised_wrist = True
+                                    break
+                                if (
+                                    rk[9, 2] >= 0.55
+                                    and rk[10, 2] >= 0.55
+                                    and rk[9, 1] > sh_max_y + 12.0
+                                    and rk[10, 1] > sh_max_y + 12.0
+                                ):
+                                    both_wrists_clearly_down = True
+                    if has_raised_wrist or both_wrists_clearly_down:
+                        return primary
+
+                    # Horizontal-flip TTA recovers asymmetric dark-sweater / corner left-or-right raised arms
+                    cw = crop.shape[1]
+                    flipped = _run_pose_crop(hi_model, cv2.flip(crop, 1), crop_sz, hi_conf, 0, y0, upscale_small=True)
+                    if flipped is None:
+                        return primary
+                    f_boxes, f_kps = flipped
+                    unflip_boxes = f_boxes.copy()
+                    unflip_boxes[:, 0] = x0 + (cw - 1.0 - f_boxes[:, 2])
+                    unflip_boxes[:, 2] = x0 + (cw - 1.0 - f_boxes[:, 0])
+                    unflip_kps = f_kps.copy()
+                    unflip_kps[:, :, 0] = x0 + (cw - 1.0 - f_kps[:, :, 0])
+                    for l_idx, r_idx in ((1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16)):
+                        tmp = unflip_kps[:, l_idx, :].copy()
+                        unflip_kps[:, l_idx, :] = unflip_kps[:, r_idx, :]
+                        unflip_kps[:, r_idx, :] = tmp
+                    if primary is None:
+                        return unflip_boxes, unflip_kps
+                    return np.vstack([primary[0], unflip_boxes]), np.vstack([primary[1], unflip_kps])
+
+                def _hires_upper_pose_lookup(
+                    zone_points: list[list[float]],
+                ) -> Optional[tuple[np.ndarray, np.ndarray]]:
+                    return _hires_crop_pose_with_flip(_extract_zone_crop_bounds(zone_points))
+
+                def _hires_person_pose_lookup(
+                    bbox_norm: tuple[float, float, float, float],
+                ) -> Optional[tuple[np.ndarray, np.ndarray]]:
+                    return _hires_crop_pose_with_flip(_extract_person_crop_bounds(bbox_norm))
+
+                with self._config_lock:
+                    analyzer = self.analyzers.get(cid)
+                    face_matcher = self.face_matchers.get(cid)
+                    prev_identities = self._last_identities.get(cid)
+                if analyzer is None:
+                    continue
+                # Run process_frame outside _config_lock so _live_stream_worker never stalls on AI inference
+                now_proc = time.monotonic()
+                observations, staff_active = analyzer.process_frame(
+                    frame_shape=(inf_h, inf_w),
+                    pose_result=pose_res,
+                    detect_result=det_res,
+                    thresholds=thresholds,
+                    now=now_proc,
+                    frame_gray=inf_gray,
+                    roi_pose_fn=_roi_pose_lookup,
+                    hires_pose_fn=_hires_upper_pose_lookup if thresholds.enable_hires_call_fallback else None,
+                    hires_person_pose_fn=_hires_person_pose_lookup if thresholds.enable_hires_call_fallback else None,
+                    track_identities=prev_identities,
+                )
+
+                attendance_observations: list[dict[str, Any]] = []
+                # Harvest completed async face recognition job without blocking main YOLO/stream FPS
+                pending_future = self._face_futures.get(cid)
+                if pending_future is not None and pending_future.done():
+                    self._face_futures.pop(cid, None)
+                    try:
+                        f_identities, f_att_obs, f_dirty = pending_future.result()
+                        attendance_observations = f_att_obs
+                        if f_dirty:
+                            self._sync_daily_caches_async(f_dirty)
+                        with self._config_lock:
+                            self._last_identities[cid] = f_identities
+                        for p in analyzer.last_overlay_persons:
+                            ident = f_identities.get(int(p["tid"]))
+                            if ident:
+                                p["employee_name"] = ident["name"]
+                                p["employee_role"] = ident["role"]
+                            else:
+                                p["employee_name"] = None
+                                p["employee_role"] = None
+                    except Exception as exc:
+                        logger.debug("Async face job failed for cam %d: %s", cid, exc)
+
+                if (
+                    cid not in self._face_futures
+                    and thresholds.attendance_enabled
+                    and face_matcher is not None
+                    and face_matcher.has_enrolled_profiles()
+                    and analyzer.last_overlay_persons
+                ):
+                    snap_frame = frame.copy()
+                    tracked_norms = [
+                        (int(p["tid"]), tuple(p["bbox_norm"]))
+                        for p in analyzer.last_overlay_persons
+                    ]
+                    head_norms = {
+                        int(p["tid"]): tuple(p["head_norm"])
+                        for p in analyzer.last_overlay_persons
+                        if p.get("head_norm") is not None
+                    }
+                    kps_norms = {
+                        int(p["tid"]): p["kps_norm"]
+                        for p in analyzer.last_overlay_persons
+                        if p.get("kps_norm") is not None
+                    }
+                    m_thresh = float(thresholds.face_match_threshold)
+                    m_recheck = float(thresholds.attendance_recheck_seconds)
+                    m_torso = bool(thresholds.enable_torso_reid)
+                    m_anchor = bool(thresholds.enable_chair_anchor_reattach)
+                    m_roi_cd = float(thresholds.face_roi_recheck_seconds)
+                    m_min_px = float(thresholds.face_min_pixel_size)
+
+                    def _run_face_job(
+                        fm=face_matcher,
+                        fr=snap_frame,
+                        tn=tracked_norms,
+                        np_ts=now_proc,
+                        mt=m_thresh,
+                        mr=m_recheck,
+                        hn=head_norms,
+                        kn=kps_norms,
+                        et=m_torso,
+                        ea=m_anchor,
+                        rc=m_roi_cd,
+                        mp=m_min_px,
+                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+                        ids_out, att_out = fm.identify_tracks(
+                            raw_frame_bgr=fr,
+                            tracked_norms=tn,
+                            now=np_ts,
+                            match_threshold=mt,
+                            recheck_seconds=mr,
+                            head_norms=hn,
+                            kps_norms=kn,
+                            enable_torso_reid=et,
+                            enable_chair_anchor_reattach=ea,
+                            roi_recheck_seconds=rc,
+                            min_face_px=mp,
+                        )
+                        return ids_out, att_out, fm.pop_dirty_daily_caches()
+
+                    self._face_futures[cid] = self._face_executor.submit(_run_face_job)
+
+                hw = self.model_manager.collect_hardware_stats(
+                    fps=ema_fps,
+                    latency_ms=ema_latency_ms,
+                    active_cameras=sum(1 for _, s in cam_items if s.is_connected),
+                    staff_tracks_active=staff_active,
+                    imgsz=thresholds.inference_imgsz,
+                )
+
+                batch_payload = {
+                    "camera_id": cid,
+                    "observations": observations,
+                    "unassigned_calls": analyzer.last_unassigned_calls,
+                    "attendance_observations": attendance_observations,
+                    "hardware": hw,
+                }
+                if self._ws_send_queue is not None:
+                    self._enqueue_ws_message({"type": "telemetry", "payload": batch_payload})
+                else:
+                    self._send_telemetry_http_fallback(batch_payload)
+
+                # Brief yield lets RTSP reader & MJPEG stream encode run smoothly without CPU starvation
+                time.sleep(0.03)
+
+            if not did_work:
+                time.sleep(0.03)
+
+    def _live_stream_worker(self) -> None:
+        """On-demand RAM-only MJPEG frame sender (0% idle CPU/network when no viewers)."""
+        last_sent: dict[int, float] = {}
+
+        while not self._stop_event.is_set():
+            with self._config_lock:
+                active = [
+                    (cid, dict(pref))
+                    for cid, pref in self._live_stream_prefs.items()
+                    if pref.get("enabled", False)
+                ]
+
+            if not active:
+                time.sleep(0.15)
+                continue
+
+            did_send = False
+            for cid, pref in active:
+                if self._stop_event.is_set():
+                    break
+                fps_cap = min(15.0, max(1.0, float(pref.get("fps", 15.0))))
+                interval = 1.0 / fps_cap
+                now = time.monotonic()
+                if now - last_sent.get(cid, 0.0) < interval:
+                    continue
+
+                with self._config_lock:
+                    stream = self.streams.get(cid)
+                    analyzer = self.analyzers.get(cid)
+                    live_max_dim = max(480, min(2560, int(self.thresholds.live_stream_max_dim)))
+                    live_jpeg_quality = max(50, min(98, int(self.thresholds.live_stream_jpeg_quality)))
+                    live_sharpen = bool(self.thresholds.live_stream_sharpening)
+                if stream is None:
+                    continue
+
+                frame, _ = stream.get_latest_frame()
+                if frame is None:
+                    continue
+
+                did_send = True
+                last_sent[cid] = now
+                need_overlay = bool(pref.get("overlay", False))
+                preview_frame = _resize_for_inference(frame, live_max_dim)
+                if live_sharpen:
+                    preview_frame = _sharpen_preview_frame(preview_frame)
+                out_frame = (
+                    analyzer.render_overlay_on_frame(preview_frame)
+                    if (need_overlay and analyzer is not None)
+                    else preview_frame
+                )
+                ok_enc, buf = cv2.imencode(
+                    ".jpg", out_frame, [int(cv2.IMWRITE_JPEG_QUALITY), live_jpeg_quality]
+                )
+                if not ok_enc:
+                    continue
+                b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+                self._enqueue_ws_message(
+                    {
+                        "type": "live_frame",
+                        "camera_id": cid,
+                        "overlay": need_overlay,
+                        "jpeg_b64": b64,
+                    }
+                )
+
+            if not did_send:
+                time.sleep(0.02)
+
+    async def _ws_client_loop(self) -> None:
+        """Maintain persistent /ws/vision link for live config sync & snapshot requests."""
+        ws_url = f"{self.cfg.backend_ws_url.rstrip('/')}/ws/vision"
+        self._loop = asyncio.get_running_loop()
+        self._ws_send_queue = asyncio.Queue(maxsize=32)
+        backoff = 1.0
+
+        while not self._stop_event.is_set():
+            try:
+                async with websockets.connect(ws_url, max_size=8 * 1024 * 1024) as ws:
+                    logger.info("Connected to backend WebSocket: %s", ws_url)
+                    backoff = 1.0
+                    # Sync config immediately upon reconnect
+                    await asyncio.to_thread(self.fetch_and_apply_config)
+
+                    async def _sender():
+                        assert self._ws_send_queue is not None
+                        while not self._stop_event.is_set():
+                            msg = await self._ws_send_queue.get()
+                            await ws.send(msg)
+
+                    async def _receiver():
+                        async for raw in ws:
+                            data = json.loads(raw)
+                            msg_type = data.get("type")
+                            if msg_type == "config_updated":
+                                logger.info("Received config_updated signal; reloading...")
+                                await asyncio.to_thread(self.fetch_and_apply_config)
+                            elif msg_type == "zone_states":
+                                self.apply_zone_states(data.get("states", {}))
+                            elif msg_type == "snapshot_request":
+                                cam_id = int(data["camera_id"])
+                                stream = self.streams.get(cam_id)
+                                if stream:
+                                    jpeg_bytes = await asyncio.to_thread(stream.get_snapshot_jpeg)
+                                    if jpeg_bytes:
+                                        b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+                                        await ws.send(
+                                            json.dumps(
+                                                {
+                                                    "type": "snapshot_response",
+                                                    "camera_id": cam_id,
+                                                    "jpeg_b64": b64,
+                                                }
+                                            )
+                                        )
+                            elif msg_type == "auto_detect_request":
+                                req_id = str(data["request_id"])
+                                cam_id = int(data["camera_id"])
+                                conf = float(data.get("confidence", 0.20))
+                                boxes = await asyncio.to_thread(
+                                    self._run_furniture_detect_sync, cam_id, conf
+                                )
+                                await ws.send(
+                                    json.dumps(
+                                        {
+                                            "type": "auto_detect_response",
+                                            "request_id": req_id,
+                                            "camera_id": cam_id,
+                                            "boxes": boxes,
+                                        }
+                                    )
+                                )
+                            elif msg_type == "magic_snap_request":
+                                req_id = str(data["request_id"])
+                                cam_id = int(data["camera_id"])
+                                x_norm = float(data.get("x", 0.5))
+                                y_norm = float(data.get("y", 0.5))
+                                candidates = await asyncio.to_thread(
+                                    self._run_magic_snap_sync, cam_id, x_norm, y_norm
+                                )
+                                await ws.send(
+                                    json.dumps(
+                                        {
+                                            "type": "magic_snap_response",
+                                            "request_id": req_id,
+                                            "camera_id": cam_id,
+                                            "candidates": candidates,
+                                        }
+                                    )
+                                )
+                            elif msg_type == "set_live_stream":
+                                cam_id = int(data["camera_id"])
+                                enabled = bool(data.get("enabled", False))
+                                overlay = bool(data.get("overlay", False))
+                                fps = min(15.0, float(data.get("fps", 15.0)))
+                                with self._config_lock:
+                                    if enabled:
+                                        self._live_stream_prefs[cam_id] = {
+                                            "enabled": True,
+                                            "overlay": overlay,
+                                            "fps": fps,
+                                        }
+                                    else:
+                                        self._live_stream_prefs.pop(cam_id, None)
+                                logger.info(
+                                    "Live stream camera %d -> enabled=%s overlay=%s fps=%.1f",
+                                    cam_id,
+                                    enabled,
+                                    overlay,
+                                    fps,
+                                )
+                            elif msg_type == "reload_action_model":
+                                with self._config_lock:
+                                    analyzers = list(self.analyzers.values())
+                                for analyzer in analyzers:
+                                    await asyncio.to_thread(analyzer.reload_action_model)
+                                logger.info(
+                                    "Hot-reloaded action_classifier.onnx across %d analyzer(s).",
+                                    len(analyzers),
+                                )
+                            elif msg_type == "reload_employees":
+                                await asyncio.to_thread(self.fetch_and_apply_employees)
+                            elif msg_type == "reset_zone_hold":
+                                zid = int(data["zone_id"])
+                                cooldown = float(data.get("cooldown_seconds", 5.0))
+                                with self._config_lock:
+                                    analyzers = list(self.analyzers.values())
+                                for analyzer in analyzers:
+                                    analyzer.apply_attend_cooldown(zid, cooldown_seconds=cooldown)
+
+                    sender_task = asyncio.create_task(_sender())
+                    receiver_task = asyncio.create_task(_receiver())
+                    done, pending = await asyncio.wait(
+                        {sender_task, receiver_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    for task in done:
+                        exc = task.exception()
+                        if exc:
+                            raise exc
+            except Exception as exc:
+                with self._config_lock:
+                    self._live_stream_prefs.clear()
+                if self._stop_event.is_set():
+                    break
+                logger.warning("Backend WS disconnected (%s). Retrying in %.1fs...", exc, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(15.0, backoff * 2.0)
+
+    def run(self) -> None:
+        # Wait for backend initial config before starting inference
+        while not self._stop_event.is_set():
+            if self.fetch_and_apply_config():
+                break
+            logger.info("Waiting for backend API at %s...", self.cfg.backend_url)
+            time.sleep(2.0)
+
+        if self._stop_event.is_set():
+            return
+
+        worker = threading.Thread(
+            target=self._inference_worker,
+            name="vision-inference-worker",
+            daemon=True,
+        )
+        worker.start()
+
+        live_worker = threading.Thread(
+            target=self._live_stream_worker,
+            name="vision-live-stream-worker",
+            daemon=True,
+        )
+        live_worker.start()
+
+        try:
+            asyncio.run(self._ws_client_loop())
+        finally:
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        for stream in list(self.streams.values()):
+            stream.stop()
+        logger.info("Vision Engine shut down cleanly.")
+
+
+def main() -> None:
+    service = VisionEngineService()
+
+    def _handle_sig(*_):
+        service.shutdown()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_sig)
+
+    service.run()
+
+
+if __name__ == "__main__":
+    main()

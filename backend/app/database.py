@@ -1,0 +1,193 @@
+"""SQLAlchemy database engine and session management (SQLite or PostgreSQL)."""
+
+from collections.abc import Generator
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
+from app.config import get_settings
+
+
+class Base(DeclarativeBase):
+    """Declarative base for ORM models."""
+
+
+def _build_engine():
+    settings = get_settings()
+    db_url = settings.database_url.strip()
+
+    # Support Neon / Heroku style postgres:// URLs cleanly
+    if db_url.startswith("postgres://"):
+        db_url = db_url.replace("postgres://", "postgresql://", 1)
+
+    connect_args = {}
+    engine_kwargs: dict = {"pool_pre_ping": True}
+
+    if db_url.startswith("sqlite"):
+        connect_args["check_same_thread"] = False
+    else:
+        engine_kwargs["pool_size"] = 5
+        engine_kwargs["max_overflow"] = 10
+
+    return create_engine(db_url, connect_args=connect_args, **engine_kwargs)
+
+
+engine = _build_engine()
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+def get_db() -> Generator[Session, None, None]:
+    """Yield a transactional SQLAlchemy session."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def _ensure_settings_columns() -> None:
+    """Safely add newly introduced SystemSettings columns on existing databases."""
+    inspector = inspect(engine)
+    if "system_settings" not in inspector.get_table_names():
+        return
+    existing = {col["name"] for col in inspector.get_columns("system_settings")}
+    migrations = {
+        "zone_padding_ratio": "ALTER TABLE system_settings ADD COLUMN zone_padding_ratio FLOAT NOT NULL DEFAULT 0.15",
+        "furniture_detect_confidence": "ALTER TABLE system_settings ADD COLUMN furniture_detect_confidence FLOAT NOT NULL DEFAULT 0.20",
+        "live_stream_max_seconds": "ALTER TABLE system_settings ADD COLUMN live_stream_max_seconds FLOAT NOT NULL DEFAULT 300.0",
+        "hand_raise_head_clearance_ratio": "ALTER TABLE system_settings ADD COLUMN hand_raise_head_clearance_ratio FLOAT NOT NULL DEFAULT 0.28",
+        "action_confidence_threshold": "ALTER TABLE system_settings ADD COLUMN action_confidence_threshold FLOAT NOT NULL DEFAULT 0.62",
+        "max_wrist_jitter": "ALTER TABLE system_settings ADD COLUMN max_wrist_jitter FLOAT NOT NULL DEFAULT 0.035",
+        "sequence_window_frames": "ALTER TABLE system_settings ADD COLUMN sequence_window_frames INTEGER NOT NULL DEFAULT 10",
+        "vacate_grace_seconds": "ALTER TABLE system_settings ADD COLUMN vacate_grace_seconds FLOAT NOT NULL DEFAULT 12.0",
+        "dishware_interval_seconds": "ALTER TABLE system_settings ADD COLUMN dishware_interval_seconds FLOAT NOT NULL DEFAULT 4.0",
+        "staff_min_travel_norm": "ALTER TABLE system_settings ADD COLUMN staff_min_travel_norm FLOAT NOT NULL DEFAULT 0.35",
+        "dwell_reset_grace_seconds": "ALTER TABLE system_settings ADD COLUMN dwell_reset_grace_seconds FLOAT NOT NULL DEFAULT 2.5",
+        "stationary_staff_recovery_seconds": "ALTER TABLE system_settings ADD COLUMN stationary_staff_recovery_seconds FLOAT NOT NULL DEFAULT 10.0",
+        "empty_baseline_seconds": "ALTER TABLE system_settings ADD COLUMN empty_baseline_seconds FLOAT NOT NULL DEFAULT 15.0",
+        "baseline_prop_match_radius": "ALTER TABLE system_settings ADD COLUMN baseline_prop_match_radius FLOAT NOT NULL DEFAULT 0.06",
+        "min_person_zone_overlap": "ALTER TABLE system_settings ADD COLUMN min_person_zone_overlap FLOAT NOT NULL DEFAULT 0.25",
+        "enable_hires_call_fallback": "ALTER TABLE system_settings ADD COLUMN enable_hires_call_fallback BOOLEAN NOT NULL DEFAULT 1",
+        "attendance_enabled": "ALTER TABLE system_settings ADD COLUMN attendance_enabled BOOLEAN NOT NULL DEFAULT 1",
+        "face_match_threshold": "ALTER TABLE system_settings ADD COLUMN face_match_threshold FLOAT NOT NULL DEFAULT 0.34",
+        "attendance_exit_grace_seconds": "ALTER TABLE system_settings ADD COLUMN attendance_exit_grace_seconds FLOAT NOT NULL DEFAULT 600.0",
+        "attendance_recheck_seconds": "ALTER TABLE system_settings ADD COLUMN attendance_recheck_seconds FLOAT NOT NULL DEFAULT 3.0",
+        "face_roi_recheck_seconds": "ALTER TABLE system_settings ADD COLUMN face_roi_recheck_seconds FLOAT NOT NULL DEFAULT 0.25",
+        "face_min_pixel_size": "ALTER TABLE system_settings ADD COLUMN face_min_pixel_size FLOAT NOT NULL DEFAULT 14.0",
+        "live_stream_max_dim": "ALTER TABLE system_settings ADD COLUMN live_stream_max_dim INTEGER NOT NULL DEFAULT 1920",
+        "live_stream_jpeg_quality": "ALTER TABLE system_settings ADD COLUMN live_stream_jpeg_quality INTEGER NOT NULL DEFAULT 88",
+        "live_stream_sharpening": "ALTER TABLE system_settings ADD COLUMN live_stream_sharpening BOOLEAN NOT NULL DEFAULT 1",
+        "enable_torso_reid": "ALTER TABLE system_settings ADD COLUMN enable_torso_reid BOOLEAN NOT NULL DEFAULT 0",
+        "enable_chair_anchor_reattach": "ALTER TABLE system_settings ADD COLUMN enable_chair_anchor_reattach BOOLEAN NOT NULL DEFAULT 0",
+        "standing_ankle_span_ratio": "ALTER TABLE system_settings ADD COLUMN standing_ankle_span_ratio FLOAT NOT NULL DEFAULT 0.75",
+    }
+    with engine.begin() as conn:
+        for col_name, ddl in migrations.items():
+            if col_name not in existing:
+                conn.execute(text(ddl))
+
+        # Upgrade legacy factory defaults so ceiling-camera pose & hand-raise calibration takes effect cleanly
+        conn.execute(
+            text("UPDATE system_settings SET pose_confidence = 0.25 WHERE ABS(pose_confidence - 0.45) < 0.001")
+        )
+        conn.execute(
+            text(
+                "UPDATE system_settings SET hand_raise_head_clearance_ratio = 0.28 "
+                "WHERE ABS(hand_raise_head_clearance_ratio - 0.45) < 0.001 OR ABS(hand_raise_head_clearance_ratio - 0.30) < 0.001"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE system_settings SET action_confidence_threshold = 0.62 "
+                "WHERE ABS(action_confidence_threshold - 0.75) < 0.001 OR ABS(action_confidence_threshold - 0.72) < 0.001"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE system_settings SET face_match_threshold = 0.34 "
+                "WHERE ABS(face_match_threshold - 0.43) < 0.001 OR ABS(face_match_threshold - 0.38) < 0.001"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE system_settings SET live_stream_max_dim = 1920 "
+                "WHERE live_stream_max_dim = 1280"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE system_settings SET attendance_recheck_seconds = 3.0 "
+                "WHERE ABS(attendance_recheck_seconds - 5.0) < 0.001"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE system_settings SET attendance_exit_grace_seconds = 600.0 "
+                "WHERE ABS(attendance_exit_grace_seconds - 120.0) < 0.001"
+            )
+        )
+
+        if "alert_events" in inspector.get_table_names():
+            alert_cols_meta = {col["name"]: col for col in inspector.get_columns("alert_events")}
+            if "pose_sequence_json" not in alert_cols_meta:
+                conn.execute(text("ALTER TABLE alert_events ADD COLUMN pose_sequence_json TEXT"))
+            if "feedback_label" not in alert_cols_meta:
+                conn.execute(text("ALTER TABLE alert_events ADD COLUMN feedback_label VARCHAR(32)"))
+            zone_col = alert_cols_meta.get("zone_id")
+            if zone_col is not None and not zone_col.get("nullable", True) and engine.dialect.name == "sqlite":
+                conn.execute(text("PRAGMA foreign_keys=OFF"))
+                conn.execute(text("ALTER TABLE alert_events RENAME TO _alert_events_legacy"))
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE alert_events (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            zone_id INTEGER REFERENCES zones(id) ON DELETE CASCADE,
+                            zone_name VARCHAR(120) NOT NULL,
+                            camera_id INTEGER NOT NULL,
+                            event_type VARCHAR(40) NOT NULL,
+                            severity VARCHAR(20) NOT NULL DEFAULT 'warning',
+                            message VARCHAR(512) NOT NULL,
+                            status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+                            created_at DATETIME NOT NULL,
+                            resolved_at DATETIME,
+                            response_time_seconds FLOAT,
+                            resolved_by VARCHAR(64),
+                            pose_sequence_json TEXT,
+                            feedback_label VARCHAR(32)
+                        )
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO alert_events (
+                            id, zone_id, zone_name, camera_id, event_type, severity, message,
+                            status, created_at, resolved_at, response_time_seconds, resolved_by,
+                            pose_sequence_json, feedback_label
+                        )
+                        SELECT
+                            id, zone_id, zone_name, camera_id, event_type, severity, message,
+                            status, created_at, resolved_at, response_time_seconds, resolved_by,
+                            pose_sequence_json, feedback_label
+                        FROM _alert_events_legacy
+                        """
+                    )
+                )
+                conn.execute(text("DROP TABLE _alert_events_legacy"))
+                conn.execute(text("PRAGMA foreign_keys=ON"))
+
+        if "employees" in inspector.get_table_names():
+            emp_cols = {col["name"] for col in inspector.get_columns("employees")}
+            if "daily_reid_date" not in emp_cols:
+                conn.execute(text("ALTER TABLE employees ADD COLUMN daily_reid_date VARCHAR(16)"))
+            if "daily_reid_json" not in emp_cols:
+                conn.execute(text("ALTER TABLE employees ADD COLUMN daily_reid_json TEXT"))
+
+
+def init_db() -> None:
+    """Create database tables if they do not exist."""
+    from app import models  # noqa: F401
+
+    Base.metadata.create_all(bind=engine)
+    _ensure_settings_columns()
