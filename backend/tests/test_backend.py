@@ -232,7 +232,7 @@ def test_live_stream_viewer_refcounting_and_zero_idle_shutdown():
             "camera_id": 1,
             "enabled": True,
             "overlay": False,
-            "fps": 8.0,
+            "fps": 15.0,
         }
 
         assert await mgr.register_live_viewer(1, overlay=True) == 2

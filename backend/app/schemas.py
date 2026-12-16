@@ -55,6 +55,10 @@ class SystemSettingsBase(BaseModel):
     enable_torso_reid: bool = Field(default=False)
     enable_chair_anchor_reattach: bool = Field(default=False)
     standing_ankle_span_ratio: float = Field(default=0.75, ge=0.40, le=2.0)
+    early_arrival_threshold_minutes: int = Field(default=15, ge=1, le=240)
+    enable_body_reid: bool = Field(default=True)
+    body_reid_threshold: float = Field(default=0.70, ge=0.40, le=0.95)
+    body_reid_margin: float = Field(default=0.10, ge=0.02, le=0.40)
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -98,6 +102,10 @@ class SystemSettingsUpdate(BaseModel):
     enable_torso_reid: Optional[bool] = None
     enable_chair_anchor_reattach: Optional[bool] = None
     standing_ankle_span_ratio: Optional[float] = Field(default=None, ge=0.40, le=2.0)
+    early_arrival_threshold_minutes: Optional[int] = Field(default=None, ge=1, le=240)
+    enable_body_reid: Optional[bool] = None
+    body_reid_threshold: Optional[float] = Field(default=None, ge=0.40, le=0.95)
+    body_reid_margin: Optional[float] = Field(default=None, ge=0.02, le=0.40)
 
 
 class SystemSettingsOut(SystemSettingsBase):
@@ -406,12 +414,23 @@ class VisionEmployeeOut(BaseModel):
     face_embeddings: list[list[float]] = Field(default_factory=list)
     daily_face_embeddings: list[list[float]] = Field(default_factory=list)
     daily_torso_signatures: list[list[float]] = Field(default_factory=list)
+    daily_body_embeddings: list[list[float]] = Field(default_factory=list)
 
 
 class DailyReidUpdateBody(BaseModel):
     date_str: str = Field(..., min_length=8, max_length=16)
     daily_face_embeddings: list[list[float]] = Field(default_factory=list, max_length=6)
     daily_torso_signatures: list[list[float]] = Field(default_factory=list, max_length=6)
+    daily_body_embeddings: list[list[float]] = Field(default_factory=list, max_length=12)
+
+
+class AttendanceSessionOut(BaseModel):
+    id: int
+    in_at: datetime
+    out_at: Optional[datetime] = None
+    duration_minutes: float
+    camera_id: int
+    is_active: bool
 
 
 class AttendanceLogOut(BaseModel):
@@ -421,6 +440,7 @@ class AttendanceLogOut(BaseModel):
     employee_role: str
     department: str
     shift_start_time: str
+    shift_end_time: str = "19:00"
     date_str: str
     camera_id: int
     first_seen_at: datetime
@@ -430,6 +450,10 @@ class AttendanceLogOut(BaseModel):
     visit_count: int
     status: str
     late_minutes: int
+    overtime_minutes: int = 0
     total_present_minutes: float
+    total_span_minutes: float = 0.0
+    total_break_minutes: float = 0.0
     match_confidence: float
     owner_notified: bool
+    sessions: list[AttendanceSessionOut] = Field(default_factory=list)

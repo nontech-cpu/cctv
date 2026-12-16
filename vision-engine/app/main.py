@@ -167,6 +167,9 @@ class VisionEngineService:
             enable_torso_reid=bool(s.get("enable_torso_reid", False)),
             enable_chair_anchor_reattach=bool(s.get("enable_chair_anchor_reattach", False)),
             standing_ankle_span_ratio=float(s.get("standing_ankle_span_ratio", 0.75)),
+            enable_body_reid=bool(s.get("enable_body_reid", True)),
+            body_reid_threshold=float(s.get("body_reid_threshold", 0.70)),
+            body_reid_margin=float(s.get("body_reid_margin", 0.10)),
         )
 
         # Ensure models are loaded/exported for current imgsz
@@ -806,6 +809,9 @@ class VisionEngineService:
                     m_anchor = bool(thresholds.enable_chair_anchor_reattach)
                     m_roi_cd = float(thresholds.face_roi_recheck_seconds)
                     m_min_px = float(thresholds.face_min_pixel_size)
+                    m_body_reid = bool(thresholds.enable_body_reid)
+                    m_body_thresh = float(thresholds.body_reid_threshold)
+                    m_body_margin = float(thresholds.body_reid_margin)
 
                     def _run_face_job(
                         fm=face_matcher,
@@ -820,6 +826,9 @@ class VisionEngineService:
                         ea=m_anchor,
                         rc=m_roi_cd,
                         mp=m_min_px,
+                        ebr=m_body_reid,
+                        brt=m_body_thresh,
+                        brm=m_body_margin,
                     ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
                         ids_out, att_out = fm.identify_tracks(
                             raw_frame_bgr=fr,
@@ -833,6 +842,9 @@ class VisionEngineService:
                             enable_chair_anchor_reattach=ea,
                             roi_recheck_seconds=rc,
                             min_face_px=mp,
+                            enable_body_reid=ebr,
+                            body_reid_threshold=brt,
+                            body_reid_margin=brm,
                         )
                         return ids_out, att_out, fm.pop_dirty_daily_caches()
 

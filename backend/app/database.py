@@ -79,6 +79,10 @@ def _ensure_settings_columns() -> None:
         "enable_torso_reid": "ALTER TABLE system_settings ADD COLUMN enable_torso_reid BOOLEAN NOT NULL DEFAULT 0",
         "enable_chair_anchor_reattach": "ALTER TABLE system_settings ADD COLUMN enable_chair_anchor_reattach BOOLEAN NOT NULL DEFAULT 0",
         "standing_ankle_span_ratio": "ALTER TABLE system_settings ADD COLUMN standing_ankle_span_ratio FLOAT NOT NULL DEFAULT 0.75",
+        "early_arrival_threshold_minutes": "ALTER TABLE system_settings ADD COLUMN early_arrival_threshold_minutes INTEGER NOT NULL DEFAULT 15",
+        "enable_body_reid": "ALTER TABLE system_settings ADD COLUMN enable_body_reid BOOLEAN NOT NULL DEFAULT 1",
+        "body_reid_threshold": "ALTER TABLE system_settings ADD COLUMN body_reid_threshold FLOAT NOT NULL DEFAULT 0.70",
+        "body_reid_margin": "ALTER TABLE system_settings ADD COLUMN body_reid_margin FLOAT NOT NULL DEFAULT 0.10",
     }
     with engine.begin() as conn:
         for col_name, ddl in migrations.items():

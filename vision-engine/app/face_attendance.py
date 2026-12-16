@@ -20,10 +20,18 @@ import onnxruntime as ort
 logger = logging.getLogger("vision.attendance")
 
 EMBEDDING_DIM = 512
+BODY_REID_DIM = 256
 INSIGHTFACE_DIRNAME = "insightface"
 SCRFD_FILENAME = "det_10g.onnx"
 ARCFACE_FILENAME = "w600k_r50.onnx"
 BUFFALO_L_URL = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
+REID_DIRNAME = "reid"
+REID_XML_FILENAME = "person-reidentification-retail-0288.xml"
+REID_BIN_FILENAME = "person-reidentification-retail-0288.bin"
+REID_BASE_URL = (
+    "https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/"
+    "models_bin/1/person-reidentification-retail-0288/FP32"
+)
 
 # Canonical 5-point facial alignment template for 112x112 ArcFace input
 ARCFACE_DST_112 = np.array(
@@ -41,6 +49,8 @@ _MODEL_LOCK = threading.Lock()
 _SHARED_EXTRACTOR_LOCK = threading.Lock()
 _SHARED_SCRFD: Optional["_SCRFDDetector"] = None
 _SHARED_ARCFACE: Optional["_ArcFaceRecognizer"] = None
+_SHARED_REID: Optional["_DeepBodyReID"] = None
+_SHARED_REID_FAILED: bool = False
 _SHARED_MODELS_ROOT: Optional[Path] = None
 
 
@@ -67,6 +77,32 @@ def ensure_face_models(model_cache_dir: Path) -> tuple[Path, Path]:
                         out_f.write(src.read())
         zip_path.unlink(missing_ok=True)
     return det_path, rec_path
+
+
+def ensure_reid_model(model_cache_dir: Path) -> Optional[tuple[Path, Path]]:
+    """Ensure OpenVINO OSNet-AIN 360-degree Person Re-ID IR (.xml + .bin) exists locally."""
+    pack_dir = Path(model_cache_dir) / REID_DIRNAME
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    xml_path = pack_dir / REID_XML_FILENAME
+    bin_path = pack_dir / REID_BIN_FILENAME
+
+    with _MODEL_LOCK:
+        if (
+            xml_path.exists()
+            and xml_path.stat().st_size > 10_000
+            and bin_path.exists()
+            and bin_path.stat().st_size > 500_000
+        ):
+            return xml_path, bin_path
+        try:
+            logger.info("Downloading OpenVINO OSNet 360 Person Re-ID model -> %s", pack_dir)
+            urllib.request.urlretrieve(f"{REID_BASE_URL}/{REID_XML_FILENAME}", str(xml_path))
+            urllib.request.urlretrieve(f"{REID_BASE_URL}/{REID_BIN_FILENAME}", str(bin_path))
+            if xml_path.exists() and bin_path.exists() and bin_path.stat().st_size > 500_000:
+                return xml_path, bin_path
+        except Exception as exc:
+            logger.warning("Could not download OSNet Re-ID model (%s); continuing with face-only mode", exc)
+    return None
 
 
 class _SCRFDDetector:
@@ -289,6 +325,42 @@ class _ArcFaceRecognizer:
         return _normalize_vec(out)
 
 
+class _DeepBodyReID:
+    """OpenVINO CPU accelerated OSNet-AIN Person Re-ID (256-D front/side/back appearance embedding)."""
+
+    def __init__(self, xml_path: Path, bin_path: Path) -> None:
+        import openvino as ov
+
+        core = ov.Core()
+        model = core.read_model(str(xml_path), weights=str(bin_path))
+        self._compiled = core.compile_model(model, "CPU", {"PERFORMANCE_HINT": "LATENCY"})
+        self._output_port = self._compiled.output(0)
+
+    def extract(
+        self,
+        raw_frame_bgr: np.ndarray,
+        bbox_norm: tuple[float, float, float, float],
+    ) -> Optional[np.ndarray]:
+        if raw_frame_bgr is None or raw_frame_bgr.size == 0:
+            return None
+        rh, rw = raw_frame_bgr.shape[:2]
+        nx1, ny1, nx2, ny2 = bbox_norm
+        x1 = max(0, int(math.floor(nx1 * rw)))
+        y1 = max(0, int(math.floor(ny1 * rh)))
+        x2 = min(rw, int(math.ceil(nx2 * rw)))
+        y2 = min(rh, int(math.ceil(ny2 * rh)))
+        if (x2 - x1) < 20 or (y2 - y1) < 28:
+            return None
+        crop = raw_frame_bgr[y1:y2, x1:x2]
+        resized = cv2.resize(crop, (128, 256), interpolation=cv2.INTER_LINEAR)
+        blob = np.transpose(resized.astype(np.float32), (2, 0, 1))[None, ...]
+        out = np.asarray(self._compiled(blob)[self._output_port], dtype=np.float32).reshape(-1)
+        vec = _normalize_vec(out)
+        if vec.shape[0] != BODY_REID_DIM or float(np.linalg.norm(vec)) <= 1e-6:
+            return None
+        return vec
+
+
 def _get_shared_extractors(model_cache_dir: Path) -> tuple[_SCRFDDetector, _ArcFaceRecognizer]:
     global _SHARED_SCRFD, _SHARED_ARCFACE, _SHARED_MODELS_ROOT
     resolved = Path(model_cache_dir).resolve()
@@ -300,6 +372,39 @@ def _get_shared_extractors(model_cache_dir: Path) -> tuple[_SCRFDDetector, _ArcF
         _SHARED_ARCFACE = _ArcFaceRecognizer(rec_path)
         _SHARED_MODELS_ROOT = resolved
         return _SHARED_SCRFD, _SHARED_ARCFACE
+
+
+def _get_shared_reid_extractor(model_cache_dir: Path) -> Optional[_DeepBodyReID]:
+    global _SHARED_REID, _SHARED_REID_FAILED
+    resolved = Path(model_cache_dir).resolve()
+    with _SHARED_EXTRACTOR_LOCK:
+        if _SHARED_REID is not None:
+            return _SHARED_REID
+        if _SHARED_REID_FAILED:
+            return None
+        paths = ensure_reid_model(resolved)
+        if paths is None:
+            _SHARED_REID_FAILED = True
+            return None
+        try:
+            _SHARED_REID = _DeepBodyReID(paths[0], paths[1])
+            return _SHARED_REID
+        except Exception as exc:
+            logger.warning("Failed to initialize OpenVINO OSNet Re-ID: %s", exc)
+            _SHARED_REID_FAILED = True
+            return None
+
+
+def _is_back_turned_pose(kps_norm: Any) -> bool:
+    """Return True when COCO keypoints clearly show person is facing away (nose & both eyes absent)."""
+    if kps_norm is None or len(kps_norm) < 7:
+        return False
+    shoulders_ok = float(kps_norm[5][2]) >= 0.25 or float(kps_norm[6][2]) >= 0.25
+    if not shoulders_ok:
+        return False
+    nose_vis = float(kps_norm[0][2])
+    eyes_vis = max(float(kps_norm[1][2]), float(kps_norm[2][2]))
+    return nose_vis < 0.18 and eyes_vis < 0.18
 
 
 def _normalize_vec(vec: np.ndarray) -> np.ndarray:
@@ -428,6 +533,7 @@ class _EnrolledProfile:
     centroid: np.ndarray         # [128], L2-normalized mean
     session_embeddings: list[np.ndarray] = field(default_factory=list)
     torso_signatures: list[np.ndarray] = field(default_factory=list)
+    body_embeddings: list[np.ndarray] = field(default_factory=list)
 
 
 @dataclass
@@ -443,13 +549,17 @@ class _TrackIdentityState:
     candidate_misses: int = 0
     torso_emp_id: Optional[int] = None
     torso_hits: int = 0
+    body_reid_emp_id: Optional[int] = None
+    body_reid_hits: int = 0
     locked_by_torso: bool = False
     locked_by_anchor: bool = False
+    locked_by_body_reid: bool = False
     strong_face_verified: bool = False
     first_seen_at: float = 0.0
     candidate_last_at: float = -999.0
     last_checked_at: float = -999.0
     last_roi_at: float = -999.0
+    last_body_sample_at: float = -999.0
     last_seen_at: float = 0.0
     had_face_mismatch: bool = False
 
@@ -622,17 +732,24 @@ class FaceAttendanceMatcher:
         ] = {}
         self._anchor_empty_since: dict[int, float] = {}
         self._negative_torso_sigs: list[np.ndarray] = []
+        self._negative_body_embs: list[np.ndarray] = []
+        self._face_verified_today: set[int] = set()
         self._dirty_cache_emp_ids: set[int] = set()
         self._cache_date_str: str = datetime.now().strftime("%Y-%m-%d")
         self._detector: Any = None
         self._roi_detector: Any = None
         self._recognizer: Any = None
+        self._body_reid: Optional[_DeepBodyReID] = None
+        self._reid_init_attempted: bool = False
         self._det_size: tuple[int, int] = (0, 0)
         self._init_failed: bool = False
 
     def _ensure_runtime(self) -> bool:
         if self._init_failed:
             return False
+        if not self._reid_init_attempted:
+            self._reid_init_attempted = True
+            self._body_reid = _get_shared_reid_extractor(self.model_cache_dir)
         if self._detector is not None and self._recognizer is not None:
             return True
         try:
@@ -673,6 +790,7 @@ class FaceAttendanceMatcher:
             prev_prof = self._profiles.get(emp_id)
             preserved_session: list[np.ndarray] = []
             preserved_torsos: list[np.ndarray] = []
+            preserved_bodies: list[np.ndarray] = []
             if (
                 prev_prof is not None
                 and len(prev_prof.base_embeddings) == len(base_stacked)
@@ -680,8 +798,9 @@ class FaceAttendanceMatcher:
             ):
                 preserved_session = list(prev_prof.session_embeddings)
                 preserved_torsos = list(prev_prof.torso_signatures)
+                preserved_bodies = list(prev_prof.body_embeddings)
 
-            # Merge backend-persisted same-day face & torso cache only if consistent with clean base centroid
+            # Merge backend-persisted same-day face, torso & 360 body embeddings
             base_cent = _normalize_vec(base_stacked.mean(axis=0))
             for raw_df in (item.get("daily_face_embeddings") or []):
                 arr = np.asarray(raw_df, dtype=np.float32).reshape(-1)
@@ -690,15 +809,22 @@ class FaceAttendanceMatcher:
                     if float(base_cent @ nv) < 0.36:
                         continue
                     if not preserved_session or float(np.max(np.stack(preserved_session, axis=0) @ nv)) < 0.95:
-                        if len(preserved_session) < 4:
+                        if len(preserved_session) < 6:
                             preserved_session.append(nv)
             for raw_dt in (item.get("daily_torso_signatures") or []):
                 arr = np.asarray(raw_dt, dtype=np.float32).reshape(-1)
                 if arr.shape[0] == 576 and np.linalg.norm(arr) > 1e-6:
                     nv = _normalize_vec(arr)
                     if not preserved_torsos or float(np.max(np.stack(preserved_torsos, axis=0) @ nv)) < 0.95:
-                        if len(preserved_torsos) < 4:
+                        if len(preserved_torsos) < 6:
                             preserved_torsos.append(nv)
+            for raw_db in (item.get("daily_body_embeddings") or []):
+                arr = np.asarray(raw_db, dtype=np.float32).reshape(-1)
+                if arr.shape[0] == BODY_REID_DIM and np.linalg.norm(arr) > 1e-6:
+                    nv = _normalize_vec(arr)
+                    if not preserved_bodies or float(np.max(np.stack(preserved_bodies, axis=0) @ nv)) < 0.94:
+                        if len(preserved_bodies) < 12:
+                            preserved_bodies.append(nv)
             # Outlier-trim daily torso signatures so mixed chair/background crops cannot hijack coworkers
             if len(preserved_torsos) >= 3:
                 t_mat = np.stack(preserved_torsos, axis=0)
@@ -707,6 +833,9 @@ class FaceAttendanceMatcher:
                 kept_t = [preserved_torsos[i] for i in range(len(preserved_torsos)) if float(t_means[i]) >= 0.42]
                 if len(kept_t) >= 2:
                     preserved_torsos = kept_t
+
+            if preserved_session or preserved_bodies:
+                self._face_verified_today.add(emp_id)
 
             all_vecs = (
                 np.vstack([base_stacked, np.stack(preserved_session, axis=0)])
@@ -723,6 +852,7 @@ class FaceAttendanceMatcher:
                 centroid=centroid,
                 session_embeddings=preserved_session,
                 torso_signatures=preserved_torsos,
+                body_embeddings=preserved_bodies,
             )
 
         with self._lock:
@@ -789,6 +919,43 @@ class FaceAttendanceMatcher:
             live_prof.torso_signatures.append(tsig.copy())
             self._dirty_cache_emp_ids.add(emp_id)
 
+    def _record_body_embedding(self, emp_id: int, bvec: Optional[np.ndarray]) -> None:
+        """Store up to 12 diverse same-day OSNet 360 embeddings (front/side/back) from a verified track."""
+        if bvec is None or bvec.shape[0] != BODY_REID_DIM:
+            return
+        with self._lock:
+            live_prof = self._profiles.get(emp_id)
+            if live_prof is None or len(live_prof.body_embeddings) >= 12:
+                return
+            if live_prof.body_embeddings:
+                sim_existing = float(np.max(np.stack(live_prof.body_embeddings, axis=0) @ bvec))
+                # Reject near-duplicates (>=0.92) and bizarre crop glitches (<0.38)
+                if sim_existing >= 0.92 or sim_existing < 0.38:
+                    return
+            live_prof.body_embeddings.append(bvec.copy())
+            self._dirty_cache_emp_ids.add(emp_id)
+
+    def _record_negative_body(self, bvec: Optional[np.ndarray]) -> None:
+        """Cache OSNet appearance of verified un-enrolled coworkers so Re-ID never hijacks them."""
+        if bvec is None or bvec.shape[0] != BODY_REID_DIM:
+            return
+        if self._negative_body_embs:
+            sim_existing = float(np.max(np.stack(self._negative_body_embs, axis=0) @ bvec))
+            if sim_existing >= 0.92:
+                return
+        self._negative_body_embs.append(bvec.copy())
+        if len(self._negative_body_embs) > 32:
+            self._negative_body_embs.pop(0)
+
+    @staticmethod
+    def _score_body_gallery(bvec: np.ndarray, body_gallery: list[np.ndarray]) -> float:
+        if not body_gallery:
+            return 0.0
+        sims = np.sort(np.stack(body_gallery, axis=0) @ bvec)[::-1]
+        best = float(sims[0])
+        top3 = float(np.mean(sims[: min(3, len(sims))]))
+        return 0.65 * best + 0.35 * top3
+
     def _rollover_if_new_day(self) -> None:
         today_str = datetime.now().strftime("%Y-%m-%d")
         if today_str == self._cache_date_str:
@@ -798,15 +965,18 @@ class FaceAttendanceMatcher:
             self._employee_anchors.clear()
             self._anchor_empty_since.clear()
             self._negative_torso_sigs.clear()
+            self._negative_body_embs.clear()
+            self._face_verified_today.clear()
             self._dirty_cache_emp_ids.clear()
             for prof in self._profiles.values():
                 prof.session_embeddings.clear()
                 prof.torso_signatures.clear()
+                prof.body_embeddings.clear()
                 prof.embeddings = prof.base_embeddings
                 prof.centroid = _normalize_vec(prof.base_embeddings.mean(axis=0))
 
     def export_daily_cache(self, emp_id: int) -> Optional[dict[str, Any]]:
-        """Serialize today-only learned face & torso cache for an employee."""
+        """Serialize today-only learned face, torso & 360 body embeddings for an employee."""
         with self._lock:
             prof = self._profiles.get(emp_id)
             if prof is None:
@@ -814,8 +984,9 @@ class FaceAttendanceMatcher:
             return {
                 "employee_id": emp_id,
                 "date_str": self._cache_date_str,
-                "daily_face_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.session_embeddings[-4:]],
-                "daily_torso_signatures": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.torso_signatures[-4:]],
+                "daily_face_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.session_embeddings[-6:]],
+                "daily_torso_signatures": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.torso_signatures[-6:]],
+                "daily_body_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.body_embeddings[-12:]],
             }
 
     def pop_dirty_daily_caches(self) -> list[dict[str, Any]]:
@@ -845,8 +1016,11 @@ class FaceAttendanceMatcher:
         st.candidate_last_at = -999.0
         st.torso_emp_id = None
         st.torso_hits = 0
+        st.body_reid_emp_id = None
+        st.body_reid_hits = 0
         st.locked_by_torso = False
         st.locked_by_anchor = False
+        st.locked_by_body_reid = False
         st.strong_face_verified = False
 
     def _record_negative_torso(self, tsig: Optional[np.ndarray]) -> None:
@@ -923,8 +1097,11 @@ class FaceAttendanceMatcher:
         enable_chair_anchor_reattach: bool = False,
         roi_recheck_seconds: float = 0.25,
         min_face_px: float = 14.0,
+        enable_body_reid: bool = True,
+        body_reid_threshold: float = 0.70,
+        body_reid_margin: float = 0.10,
     ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
-        """Identify active tracks inside <1s (near or far doorway) via InsightFace SCRFD + ArcFace."""
+        """Identify tracks via InsightFace SCRFD + ArcFace, guarded by pose gating & 360 OSNet Re-ID."""
         self._rollover_if_new_day()
         with self._lock:
             profiles = dict(self._profiles)
@@ -941,6 +1118,9 @@ class FaceAttendanceMatcher:
         active_tids: set[int] = set()
         tracks_needing_check: list[tuple[int, tuple[float, float, float, float], _TrackIdentityState]] = []
         kps_map = kps_norms or {}
+        head_map = head_norms or {}
+        bbox_map = {tid: bbox_norm for tid, bbox_norm in tracked_norms}
+        back_turned_tids = {tid for tid, kp in kps_map.items() if _is_back_turned_pose(kp)}
         track_to_face_ctx: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
 
         for tid, bbox_norm in tracked_norms:
@@ -949,14 +1129,14 @@ class FaceAttendanceMatcher:
             if st.first_seen_at <= 0.0:
                 st.first_seen_at = now
             st.last_seen_at = now
-            # Auto-expire unverified locks (anchor, torso, or low-conf 2-hit) if never confirmed within 45s
+            # Auto-expire unverified locks (anchor/torso/low-conf) after 45s; body Re-ID after 90s unrefreshed
             if (
                 st.locked_emp_id is not None
                 and not st.strong_face_verified
-                and (now - st.last_verified_at) > 45.0
+                and (now - st.last_verified_at) > (90.0 if st.locked_by_body_reid else 45.0)
             ):
                 logger.info(
-                    "Expiring unverified identity lock on track #%d (%s) after 45s without frontal verification",
+                    "Expiring unverified identity lock on track #%d (%s) without confirmation",
                     tid,
                     st.locked_name,
                 )
@@ -966,13 +1146,25 @@ class FaceAttendanceMatcher:
                     check_interval = max(1.8, recheck_seconds * 0.65)
                 else:
                     check_interval = 0.0
-            elif st.locked_by_anchor:
-                check_interval = min(0.60, max(0.30, recheck_seconds))
+            elif st.locked_by_anchor or st.locked_by_body_reid:
+                check_interval = min(0.80, max(0.35, recheck_seconds))
             else:
                 check_interval = max(1.0, recheck_seconds)
             if (now - st.last_checked_at) >= check_interval:
                 st.last_checked_at = now
                 tracks_needing_check.append((tid, bbox_norm, st))
+
+        def _is_face_claimed_by_other_head(cand_tid: int, fcx_n: float, fcy_n: float, cand_dist: float) -> bool:
+            """Prevent a back-turned or adjacent foreground track from stealing a neighbor's visible face."""
+            if cand_tid in back_turned_tids:
+                return True
+            for other_tid, (ohx, ohy) in head_map.items():
+                if other_tid == cand_tid or other_tid not in active_tids or other_tid in back_turned_tids:
+                    continue
+                odist = math.hypot(fcx_n - ohx, fcy_n - ohy)
+                if odist <= 0.10 and odist < (cand_dist * 0.72):
+                    return True
+            return False
 
         # Layer 1: Full-context SCRFD pass (480x480) + Instant 320px native head-ROI fallback
         if tracks_needing_check:
@@ -986,7 +1178,6 @@ class FaceAttendanceMatcher:
                     interpolation=cv2.INTER_AREA,
                 )
             wh, ww = work_frame.shape[:2]
-            head_map = head_norms or {}
 
             faces = self._detector.detect(work_frame, input_size=(480, 480), score_threshold=0.40, max_num=24)
             if len(faces) > 0:
@@ -999,14 +1190,20 @@ class FaceAttendanceMatcher:
                     fcy = (float(f[1]) + fh_px * 0.5) / wh
 
                     for tid, (nx1, ny1, nx2, ny2), _ in tracks_needing_check:
+                        if tid in back_turned_tids:
+                            continue
                         bw_n = max(0.02, nx2 - nx1)
                         bh_n = max(0.02, ny2 - ny1)
-                        if not (nx1 <= fcx <= nx2 and (ny1 - 0.04 * bh_n) <= fcy <= (ny1 + 0.52 * bh_n)):
+                        if not (nx1 <= fcx <= nx2 and (ny1 - 0.04 * bh_n) <= fcy <= (ny1 + 0.50 * bh_n)):
                             continue
                         hx, hy = head_map.get(tid, ((nx1 + nx2) * 0.5, ny1 + 0.20 * bh_n))
                         dist = math.hypot(fcx - hx, fcy - hy)
-                        max_head_radius = max(0.09, 0.44 * max(bw_n, bh_n))
-                        if dist <= max_head_radius:
+                        max_head_radius = (
+                            max(0.065, 0.30 * max(bw_n, bh_n))
+                            if tid in head_map
+                            else max(0.085, 0.38 * max(bw_n, bh_n))
+                        )
+                        if dist <= max_head_radius and not _is_face_claimed_by_other_head(tid, fcx, fcy, dist):
                             candidate_pairs.append((dist, f_idx, tid))
 
                 candidate_pairs.sort(key=lambda item: item[0])
@@ -1045,6 +1242,8 @@ class FaceAttendanceMatcher:
                 )
             )
             for _, tid, (nx1, ny1, nx2, ny2), st_roi in roi_candidates[:4]:
+                if tid in back_turned_tids:
+                    continue
                 st_roi.last_roi_at = now
                 bw_n = max(0.02, nx2 - nx1)
                 bh_n = max(0.02, ny2 - ny1)
@@ -1070,7 +1269,11 @@ class FaceAttendanceMatcher:
                 if len(roi_faces) == 0:
                     continue
                 hx, hy = head_map.get(tid, ((nx1 + nx2) * 0.5, ny1 + 0.20 * bh_n))
-                max_head_radius = max(0.10, 0.46 * max(bw_n, bh_n))
+                max_head_radius = (
+                    max(0.075, 0.34 * max(bw_n, bh_n))
+                    if tid in head_map
+                    else max(0.095, 0.42 * max(bw_n, bh_n))
+                )
                 best_roi_face = None
                 best_roi_dist = 1e9
                 for rf in roi_faces:
@@ -1081,7 +1284,11 @@ class FaceAttendanceMatcher:
                     if not ((nx1 - pad_x_n) <= rfcx_nat <= (nx2 + pad_x_n)):
                         continue
                     d = math.hypot(rfcx_nat - hx, rfcy_nat - hy)
-                    if d <= max_head_radius and d < best_roi_dist:
+                    if (
+                        d <= max_head_radius
+                        and not _is_face_claimed_by_other_head(tid, rfcx_nat, rfcy_nat, d)
+                        and d < best_roi_dist
+                    ):
                         best_roi_dist = d
                         best_roi_face = rf
                 if best_roi_face is not None:
@@ -1107,6 +1314,7 @@ class FaceAttendanceMatcher:
                         st.had_face_mismatch = False
                         st.locked_by_torso = False
                         st.locked_by_anchor = False
+                        st.locked_by_body_reid = False
                         st.last_verified_at = now
                         st.locked_conf = max(st.locked_conf, l_max)
                         native_fw_v = float(best_face[2]) / max(1.0, up_scale)
@@ -1122,6 +1330,7 @@ class FaceAttendanceMatcher:
                             and base_cent_v >= max(0.28, match_threshold - 0.06)
                         ):
                             st.strong_face_verified = True
+                            self._face_verified_today.add(st.locked_emp_id)
                             self._maybe_adapt_session_gallery(
                                 locked_prof, emb, best_face, profiles, match_threshold
                             )
@@ -1133,26 +1342,37 @@ class FaceAttendanceMatcher:
                     other_prof, other_sim = self._match_embedding(
                         emb, other_profiles, match_threshold + 0.03
                     )
-                    is_strong_lock = st.locked_conf >= max(0.45, match_threshold + 0.10)
+                    is_strong_lock = st.strong_face_verified or st.locked_conf >= max(0.45, match_threshold + 0.10)
+                    is_reid_only_lock = st.locked_by_body_reid or st.locked_by_torso or st.locked_by_anchor
                     hard_negative_face = l_max < max(0.16, match_threshold - 0.18)
                     clear_unlock_seen = _is_clear_unlock_face(best_face, scale=up_scale)
                     strict_frontal_seen = _is_strict_frontal_clear_face(best_face, scale=up_scale)
-                    if other_prof is not None:
+                    if is_strong_lock and not is_reid_only_lock:
+                        # Strongly face-verified tracks NEVER flip on 1 borderline 0.37 hit ("Parul hijack" guard)
+                        if (
+                            other_prof is not None
+                            and strict_frontal_seen
+                            and other_sim >= max(0.46, match_threshold + 0.12)
+                        ):
+                            st.mismatch_strikes += 1
+                            required_strikes = 1 if other_sim >= 0.58 else 2
+                        elif hard_negative_face and strict_frontal_seen:
+                            st.mismatch_strikes += 1
+                            required_strikes = 3
+                        else:
+                            required_strikes = 4
+                    elif other_prof is not None:
                         st.mismatch_strikes += 1
                         required_strikes = 1 if clear_unlock_seen else 2
                     elif hard_negative_face and not st.locked_by_torso and (
-                        (st.locked_by_anchor and clear_unlock_seen) or strict_frontal_seen
+                        (st.locked_by_anchor and clear_unlock_seen)
+                        or (st.locked_by_body_reid and clear_unlock_seen)
+                        or strict_frontal_seen
                     ):
-                        # Instant 1-frame unlock on unmistakable wrong-person clear face (anchor or strict frontal)
+                        # Biometric face mismatch immediately overrides appearance Re-ID or seat anchor
                         st.mismatch_strikes += 1
                         required_strikes = 1
-                    elif is_strong_lock or st.locked_by_torso:
-                        # Never wipe a confirmed face or same-day torso match just for tilting head down/side
-                        if strict_frontal_seen:
-                            st.mismatch_strikes += 1
-                        required_strikes = 3 if st.locked_by_torso else 4
                     else:
-                        # Even for weak/re-attached locks, ignore side-profile desk typing (<0.22 eye / >0.78 yaw)
                         if clear_unlock_seen:
                             st.mismatch_strikes += 1
                         required_strikes = 2
@@ -1194,6 +1414,8 @@ class FaceAttendanceMatcher:
                             )
                             if not matches_emp_torso:
                                 self._record_negative_torso(neg_tsig)
+                        if self._body_reid is not None and tid in bbox_map:
+                            self._record_negative_body(self._body_reid.extract(raw_frame_bgr, bbox_map[tid]))
                     continue
 
                 matched_prof, sim, cent, second_max = self._match_embedding_detailed(
@@ -1244,6 +1466,7 @@ class FaceAttendanceMatcher:
                         st.locked_conf = sim
                         st.locked_by_torso = False
                         st.locked_by_anchor = False
+                        st.locked_by_body_reid = False
                         st.last_verified_at = now
                         st.mismatch_strikes = 0
                         st.candidate_misses = 0
@@ -1266,6 +1489,7 @@ class FaceAttendanceMatcher:
                         )
                         if strong_1hit or strong_multihit:
                             st.strong_face_verified = True
+                            self._face_verified_today.add(matched_prof.employee_id)
                             self._maybe_adapt_session_gallery(
                                 matched_prof, emb, best_face, profiles, match_threshold
                             )
@@ -1289,6 +1513,8 @@ class FaceAttendanceMatcher:
                             )
                             if not matches_emp_torso:
                                 self._record_negative_torso(neg_tsig)
+                        if self._body_reid is not None and tid in bbox_map:
+                            self._record_negative_body(self._body_reid.extract(raw_frame_bgr, bbox_map[tid]))
                     st.candidate_misses += 1
                     if st.candidate_misses >= 3:
                         st.candidate_emp_id = None
@@ -1448,7 +1674,7 @@ class FaceAttendanceMatcher:
                     st.torso_emp_id = None
                     st.torso_hits = 0
 
-        # Learn today's torso appearance ONLY from verified strong frontal face matches
+        # Learn today's torso & 360 OSNet appearance ONLY from verified strong face locks
         if kps_map:
             for tid, _ in tracked_norms:
                 st = self._track_states.get(tid)
@@ -1456,10 +1682,97 @@ class FaceAttendanceMatcher:
                     st is not None
                     and st.locked_emp_id is not None
                     and not st.locked_by_torso
+                    and not st.locked_by_body_reid
                     and st.strong_face_verified
                 ):
                     tsig = extract_pose_torso_signature(raw_frame_bgr, kps_map.get(tid))
                     self._record_torso_signature(st.locked_emp_id, tsig)
+
+        if enable_body_reid and self._body_reid is not None:
+            for tid, bbox_norm in tracked_norms:
+                st = self._track_states.get(tid)
+                if st is None or st.locked_emp_id is None:
+                    continue
+                sample_cd = 0.55 if tid in back_turned_tids else 1.5
+                if (now - st.last_body_sample_at) < sample_cd:
+                    continue
+                st.last_body_sample_at = now
+                if st.strong_face_verified and not st.locked_by_torso and not st.locked_by_anchor and not st.locked_by_body_reid:
+                    bvec = self._body_reid.extract(raw_frame_bgr, bbox_norm)
+                    self._record_body_embedding(st.locked_emp_id, bvec)
+                elif st.locked_by_body_reid and st.locked_emp_id in profiles:
+                    prof_r = profiles[st.locked_emp_id]
+                    if prof_r.body_embeddings:
+                        bvec = self._body_reid.extract(raw_frame_bgr, bbox_norm)
+                        if bvec is not None and self._score_body_gallery(bvec, prof_r.body_embeddings) >= max(0.56, body_reid_threshold - 0.12):
+                            st.last_verified_at = now
+
+            # 360 Deep Body Re-ID Recovery for back-turned / rotated / re-acquired tracks (Face-First verified employees only!)
+            reid_candidates = [
+                p
+                for p in profiles.values()
+                if p.body_embeddings and p.employee_id in self._face_verified_today
+            ]
+            if reid_candidates:
+                for tid, bbox_norm in tracked_norms:
+                    st = self._track_states.get(tid)
+                    if (
+                        st is None
+                        or st.locked_emp_id is not None
+                        or st.candidate_emp_id is not None
+                        or st.had_face_mismatch
+                    ):
+                        continue
+                    bvec = self._body_reid.extract(raw_frame_bgr, bbox_norm)
+                    if bvec is None:
+                        continue
+                    b_scores: list[tuple[float, _EnrolledProfile]] = []
+                    for prof in reid_candidates:
+                        b_scores.append((self._score_body_gallery(bvec, prof.body_embeddings), prof))
+                    b_scores.sort(key=lambda item: item[0], reverse=True)
+                    best_b, best_b_prof = b_scores[0]
+                    second_b = b_scores[1][0] if len(b_scores) >= 2 else 0.0
+                    neg_b = (
+                        float(np.max(np.stack(self._negative_body_embs, axis=0) @ bvec))
+                        if self._negative_body_embs
+                        else 0.0
+                    )
+                    margin_ok = len(b_scores) < 2 or (best_b - second_b) >= body_reid_margin
+                    neg_ok = (not self._negative_body_embs) or ((best_b - neg_b) >= body_reid_margin)
+                    if (
+                        best_b >= body_reid_threshold
+                        and margin_ok
+                        and neg_ok
+                        and best_b_prof.employee_id not in active_locked_emps
+                    ):
+                        if st.body_reid_emp_id == best_b_prof.employee_id:
+                            st.body_reid_hits += 1
+                        else:
+                            st.body_reid_emp_id = best_b_prof.employee_id
+                            st.body_reid_hits = 1
+                        if st.body_reid_hits >= 2:
+                            st.locked_emp_id = best_b_prof.employee_id
+                            st.locked_name = best_b_prof.name
+                            st.locked_role = best_b_prof.role
+                            st.locked_conf = round(min(0.84, max(0.55, best_b)), 3)
+                            st.locked_by_body_reid = True
+                            st.locked_by_torso = False
+                            st.locked_by_anchor = False
+                            st.strong_face_verified = False
+                            st.last_verified_at = now
+                            st.mismatch_strikes = 0
+                            active_locked_emps.add(best_b_prof.employee_id)
+                            logger.info(
+                                "360 OSNet Body Re-ID: re-locked track #%d -> %s (sim=%.3f, neg=%.3f, back=%s)",
+                                tid,
+                                best_b_prof.name,
+                                best_b,
+                                neg_b,
+                                tid in back_turned_tids,
+                            )
+                    else:
+                        st.body_reid_emp_id = None
+                        st.body_reid_hits = 0
 
         # Layer 4: Global 1-Employee-to-1-Track Mutual Exclusivity (no duplicate clones!)
         claims_by_emp: dict[int, list[tuple[int, _TrackIdentityState]]] = {}
@@ -1472,7 +1785,7 @@ class FaceAttendanceMatcher:
             if len(claimants) <= 1:
                 continue
             claimants.sort(
-                key=lambda item: (item[1].locked_conf, item[1].last_verified_at),
+                key=lambda item: (item[1].strong_face_verified, item[1].locked_conf, item[1].last_verified_at),
                 reverse=True,
             )
             winner_tid, _ = claimants[0]
@@ -1490,7 +1803,7 @@ class FaceAttendanceMatcher:
         for tid, bbox_norm in tracked_norms:
             st = self._track_states.get(tid)
             if st is not None and st.locked_emp_id is not None:
-                if not st.locked_by_torso and not st.locked_by_anchor:
+                if not st.locked_by_torso and not st.locked_by_anchor and not st.locked_by_body_reid:
                     self._employee_anchors[st.locked_emp_id] = (
                         (bbox_norm[0] + bbox_norm[2]) * 0.5,
                         (bbox_norm[1] + bbox_norm[3]) * 0.5,
@@ -1504,8 +1817,10 @@ class FaceAttendanceMatcher:
                     "role": st.locked_role,
                     "confidence": round(st.locked_conf, 3),
                 }
-                # Never write attendance heartbeats solely from pure torso/anchor guesses
-                if not st.locked_by_torso and not st.locked_by_anchor:
+                # Biometric face locks OR same-day face-verified 360 OSNet Re-ID maintain presence cleanly
+                if not st.locked_by_torso and not st.locked_by_anchor and (
+                    not st.locked_by_body_reid or st.locked_emp_id in self._face_verified_today
+                ):
                     prev = present_employees.get(st.locked_emp_id)
                     if prev is None or st.locked_conf > prev["confidence"]:
                         present_employees[st.locked_emp_id] = {

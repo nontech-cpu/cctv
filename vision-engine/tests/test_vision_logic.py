@@ -2325,6 +2325,110 @@ def test_insightface_sub1s_doorway_and_bdf2e433_accuracy():
     assert not any("Grooming" in lbl for lbl in bdf_labels), f"False Grooming in {bdf_labels}"
 
 
+def test_360_osnet_reid_back_view_and_anti_hijack():
+    from app.face_attendance import FaceAttendanceMatcher, _DeepBodyReID, _is_back_turned_pose, _normalize_vec
+
+    # 1. Pose orientation helper distinguishes back-turned (shoulders visible, no nose/eyes) vs front-facing
+    back_kps = [[0.5, 0.2, 0.05], [0.48, 0.19, 0.05], [0.52, 0.19, 0.05]] + [[0.5, 0.25, 0.2]] * 2 + [
+        [0.42, 0.35, 0.85],
+        [0.58, 0.35, 0.85],
+    ] + [[0.5, 0.6, 0.5]] * 10
+    front_kps = [[0.5, 0.2, 0.90], [0.48, 0.19, 0.88], [0.52, 0.19, 0.88]] + [[0.5, 0.25, 0.7]] * 2 + [
+        [0.42, 0.35, 0.85],
+        [0.58, 0.35, 0.85],
+    ] + [[0.5, 0.6, 0.5]] * 10
+    assert _is_back_turned_pose(back_kps) is True
+    assert _is_back_turned_pose(front_kps) is False
+
+    # 2. Verify OpenVINO OSNet 360 model loads and emits L2-normalized 256-D embeddings
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    reid_xml = models_dir / "reid" / "person-reidentification-retail-0288.xml"
+    reid_bin = models_dir / "reid" / "person-reidentification-retail-0288.bin"
+    if not (reid_xml.exists() and reid_bin.exists()):
+        pytest.skip("OpenVINO OSNet 0288 Re-ID model not present locally")
+
+    reid = _DeepBodyReID(reid_xml, reid_bin)
+    frame_a = np.zeros((480, 640, 3), dtype=np.uint8)
+    # Person A outfit (horizontal white stripes on navy upper torso + grey jeans)
+    frame_a[80:220, 200:320] = (110, 30, 20)
+    for y in range(95, 210, 22):
+        frame_a[y : y + 6, 200:320] = (235, 235, 235)
+    frame_a[220:360, 200:320] = (90, 90, 90)
+    emb_a = reid.extract(frame_a, (200 / 640.0, 80 / 480.0, 320 / 640.0, 360 / 480.0))
+    assert emb_a is not None and emb_a.shape == (256,)
+    assert abs(float(np.linalg.norm(emb_a)) - 1.0) < 1e-3
+
+    # Distinct Person B outfit (pastel peach sweater + dark trousers)
+    frame_b = np.zeros((480, 640, 3), dtype=np.uint8)
+    frame_b[80:220, 200:320] = (170, 185, 240)
+    frame_b[220:360, 200:320] = (30, 30, 35)
+    emb_b = reid.extract(frame_b, (200 / 640.0, 80 / 480.0, 320 / 640.0, 360 / 480.0))
+    assert emb_b is not None
+    assert float(emb_a @ emb_b) < 0.70
+
+    # 3. Verify Face-First gating + Back-Turned Deep Re-ID recovery + daily cache roundtrip
+    matcher = FaceAttendanceMatcher(models_dir)
+    assert matcher._ensure_runtime() is True
+    rng = np.random.default_rng(7)
+    vec_meeth = _normalize_vec(rng.normal(size=512).astype(np.float32))
+    vec_parul = _normalize_vec(rng.normal(size=512).astype(np.float32))
+    matcher.reload_employees(
+        [
+            {"id": 1, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [vec_meeth.tolist()]},
+            {"id": 2, "name": "Parul", "role": "employee", "active": True, "face_embeddings": [vec_parul.tolist()]},
+        ]
+    )
+
+    # Before biometric face verification today, a back-turned track MUST NOT lock from clothes alone
+    ids_before, att_before = matcher.identify_tracks(
+        frame_a,
+        tracked_norms=[(90, (200 / 640.0, 80 / 480.0, 320 / 640.0, 360 / 480.0))],
+        now=100.0,
+        kps_norms={90: back_kps},
+        enable_body_reid=True,
+        body_reid_threshold=0.70,
+        body_reid_margin=0.10,
+    )
+    assert 90 not in ids_before and att_before == []
+
+    # Simulate Meethanshu verified biometrically by Face earlier today -> learns 360 OSNet body vector
+    matcher._face_verified_today.add(1)
+    matcher._record_body_embedding(1, emb_a)
+    matcher._record_negative_body(emb_b)
+
+    # New back-turned track (#99) wearing Meethanshu's outfit re-locks cleanly in 2 hits & preserves presence!
+    for step_t in (110.0, 110.3):
+        ids_back, att_back = matcher.identify_tracks(
+            frame_a,
+            tracked_norms=[(99, (200 / 640.0, 80 / 480.0, 320 / 640.0, 360 / 480.0))],
+            now=step_t,
+            kps_norms={99: back_kps},
+            enable_body_reid=True,
+            body_reid_threshold=0.70,
+            body_reid_margin=0.10,
+        )
+    assert 99 in ids_back and ids_back[99]["name"] == "Meethanshu"
+    assert any(a["employee_id"] == 1 for a in att_back)
+
+    # Strangers / negative coworker appearance (#101 wearing Parul/coworker outfit) MUST NEVER hijack Meethanshu
+    for step_t in (120.0, 120.3):
+        ids_other, _ = matcher.identify_tracks(
+            frame_b,
+            tracked_norms=[(101, (200 / 640.0, 80 / 480.0, 320 / 640.0, 360 / 480.0))],
+            now=step_t,
+            kps_norms={101: back_kps},
+            enable_body_reid=True,
+            body_reid_threshold=0.70,
+            body_reid_margin=0.10,
+        )
+    assert 101 not in ids_other
+
+    # Verify daily cache export includes 256-D daily_body_embeddings
+    exported = matcher.export_daily_cache(1)
+    assert exported is not None and len(exported["daily_body_embeddings"]) == 1
+
+
+
 
 
 

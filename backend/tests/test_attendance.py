@@ -342,3 +342,136 @@ def test_real_cctv_photo_enrollment_and_vision_sync():
         # Re-uploading or clearing photos resets same-day Re-ID cache cleanly
         clr = client.delete(f"/api/employees/{emp['id']}/photos")
         assert clr.status_code == 200
+
+
+def test_multi_session_breaks_span_overtime_and_configurable_early():
+    from app.models import AttendanceSession
+
+    db = SessionLocal()
+    try:
+        cam = Camera(name="Gate Cam", source="0", location="Main", enabled=True)
+        db.add(cam)
+        settings = SystemSettings(
+            id=1,
+            attendance_exit_grace_seconds=60.0,
+            early_arrival_threshold_minutes=30,  # 25m before shift should stay ON_TIME (not hardcoded 15m!)
+        )
+        db.add(settings)
+        emp = Employee(
+            name="Meethanshu",
+            role="employee",
+            department="Engineering",
+            shift_start_time="10:00",
+            shift_end_time="18:00",
+            grace_minutes=15,
+            notify_owner_on_arrival=True,
+            active=True,
+        )
+        db.add(emp)
+        db.commit()
+        db.refresh(cam)
+        db.refresh(emp)
+
+        # Anchor timestamps on local calendar day 2026-12-16 so ALL events share the same local date_str
+        local_tz = datetime.now().astimezone().tzinfo
+
+        def _ts(hh: int, mm: int) -> tuple[datetime, datetime]:
+            local_dt = datetime(2026, 12, 16, hh, mm, 0, tzinfo=local_tz)
+            utc_dt = local_dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return utc_dt, local_dt
+
+        # 1. Arrives 09:35 local (-25m vs 10:00 -> ON_TIME because early cutoff is 30m)
+        t1, lt1 = _ts(9, 35)
+        emp.shift_start_time = "10:00"
+        emp.shift_end_time = "18:00"
+        db.commit()
+
+        _, arrival_alerts = process_attendance_observations(
+            db,
+            cam.id,
+            [AttendanceObservation(employee_id=emp.id, track_id=10, confidence=0.82)],
+            settings,
+            now=t1,
+            local_now_override=lt1,
+        )
+        assert len(arrival_alerts) == 1
+
+        # 2. Stays inside until 11:00 (85m Session #1)
+        t2, lt2 = _ts(11, 0)
+        process_attendance_observations(
+            db,
+            cam.id,
+            [AttendanceObservation(employee_id=emp.id, track_id=10, confidence=0.88)],
+            settings,
+            now=t2,
+            local_now_override=lt2,
+        )
+
+        # 3. Steps outside for a phone call -> absent at 11:02 (> 60s exit grace) -> closes Session #1 at 11:00
+        t_out, lt_out = _ts(11, 2)
+        process_attendance_observations(
+            db, cam.id, [], settings, now=t_out, local_now_override=lt_out
+        )
+        log = db.query(AttendanceLog).filter(AttendanceLog.employee_id == emp.id).first()
+        assert log.status == "ON_TIME"
+        assert log.is_currently_present is False
+        assert log.exit_at == t2
+
+        # 4. Returns at 11:30 (30m outside break) -> opens Session #2 without losing Session #1!
+        t3, lt3 = _ts(11, 30)
+        process_attendance_observations(
+            db,
+            cam.id,
+            [AttendanceObservation(employee_id=emp.id, track_id=25, confidence=0.86)],
+            settings,
+            now=t3,
+            local_now_override=lt3,
+        )
+
+        # 5. Works through 18:45 (435m Session #2, +45m past shift end)
+        t4, lt4 = _ts(18, 45)
+        process_attendance_observations(
+            db,
+            cam.id,
+            [AttendanceObservation(employee_id=emp.id, track_id=25, confidence=0.90)],
+            settings,
+            now=t4,
+            local_now_override=lt4,
+        )
+        sess_rows = (
+            db.query(AttendanceSession)
+            .filter(AttendanceSession.attendance_log_id == log.id)
+            .order_by(AttendanceSession.in_at.asc())
+            .all()
+        )
+        assert len(sess_rows) == 2
+        assert sess_rows[0].in_at == t1 and sess_rows[0].out_at == t2
+        assert sess_rows[1].in_at == t3 and sess_rows[1].out_at is None
+        target_date = lt1.strftime("%Y-%m-%d")
+    finally:
+        db.close()
+
+    with TestClient(app) as client:
+        rows = client.get(f"/api/attendance?date_str={target_date}").json()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["visit_count"] == 2
+        assert row["is_currently_present"] is True
+        assert row["total_present_minutes"] == pytest.approx(520.0, abs=0.2)
+        assert row["total_span_minutes"] == pytest.approx(550.0, abs=0.2)
+        assert row["total_break_minutes"] == pytest.approx(30.0, abs=0.2)
+        assert row["overtime_minutes"] == 45
+        assert len(row["sessions"]) == 2
+        assert row["sessions"][0]["duration_minutes"] == pytest.approx(85.0, abs=0.2)
+        assert row["sessions"][0]["is_active"] is False
+        assert row["sessions"][1]["duration_minutes"] == pytest.approx(435.0, abs=0.2)
+        assert row["sessions"][1]["is_active"] is True
+
+        csv_resp = client.get(f"/api/attendance/export?date_str={target_date}")
+        assert csv_resp.status_code == 200
+        assert "Total Span Minutes" in csv_resp.text
+        assert "Active Present Minutes" in csv_resp.text
+        assert "Break Minutes" in csv_resp.text
+        assert "Session Timeline (IN -> OUT)" in csv_resp.text
+        assert f"{t1.strftime('%H:%M:%S')} -> {t2.strftime('%H:%M:%S')} (85.0m)" in csv_resp.text
+        assert f"{t3.strftime('%H:%M:%S')} -> Inside (435.0m)" in csv_resp.text

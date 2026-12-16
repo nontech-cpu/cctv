@@ -73,6 +73,10 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
         enable_torso_reid: form.enable_torso_reid,
         enable_chair_anchor_reattach: form.enable_chair_anchor_reattach,
         standing_ankle_span_ratio: form.standing_ankle_span_ratio,
+        early_arrival_threshold_minutes: form.early_arrival_threshold_minutes,
+        enable_body_reid: form.enable_body_reid,
+        body_reid_threshold: form.body_reid_threshold,
+        body_reid_margin: form.body_reid_margin,
       });
       setForm(updated);
       setStatusMsg(
@@ -450,6 +454,45 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                     "1",
                     "MJPEG encoding sharpness 50-98 (default 88 for crisp live clarity)"
                   )}
+                  {numField(
+                    "Early Arrival Cutoff (min)",
+                    "early_arrival_threshold_minutes",
+                    "1",
+                    "Minutes before shift start to classify arrival as EARLY instead of ON_TIME (default 15m)"
+                  )}
+                  {numField(
+                    "360° Body Re-ID Threshold",
+                    "body_reid_threshold",
+                    "0.02",
+                    "OSNet front/side/back body match threshold after same-day face verification (default 0.70)"
+                  )}
+                  {numField(
+                    "360° Body Re-ID Margin",
+                    "body_reid_margin",
+                    "0.02",
+                    "Required score gap above coworkers & un-enrolled staff before back-view lock (default 0.10)"
+                  )}
+                  <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+                    <input
+                      id="body-reid-enabled-toggle"
+                      type="checkbox"
+                      checked={Boolean(form.enable_body_reid)}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, enable_body_reid: e.target.checked } : prev
+                        )
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <label htmlFor="body-reid-enabled-toggle" className="cursor-pointer">
+                      <span className="block text-xs font-medium text-slate-200">
+                        Enable 360° Deep Body Re-ID (Back-Turned Continuity After Face Verification)
+                      </span>
+                      <span className="block text-[11px] text-slate-500">
+                        Uses OpenVINO OSNet to keep verified employees recognized even when facing away or returning after brief occlusion
+                      </span>
+                    </label>
+                  </div>
                   <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
                     <input
                       id="live-stream-sharpening-toggle"

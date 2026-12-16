@@ -6,10 +6,11 @@ from typing import Any, Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.models import AlertEvent, AttendanceLog, Employee, SystemSettings, Zone, utcnow
+from app.models import AlertEvent, AttendanceLog, AttendanceSession, Employee, SystemSettings, Zone, utcnow
 from app.schemas import (
     AttendanceLogOut,
     AttendanceObservation,
+    AttendanceSessionOut,
     EmployeeOut,
     KPIStatsOut,
     UnassignedCallObservation,
@@ -384,13 +385,75 @@ def employee_to_out(emp: Employee) -> EmployeeOut:
     )
 
 
+def _parse_shift_hhmm(hhmm: str, ref_local: datetime, fallback_hour: int = 10) -> datetime:
+    """Parse HH:MM 24h shift boundary onto ref_local's calendar day cleanly."""
+    try:
+        hh_str, mm_str = hhmm.strip().split(":")
+        return ref_local.replace(
+            hour=int(hh_str), minute=int(mm_str), second=0, microsecond=0
+        )
+    except Exception:
+        return ref_local.replace(hour=fallback_hour, minute=0, second=0, microsecond=0)
+
+
 def attendance_to_out(log: AttendanceLog, emp: Employee) -> AttendanceLogOut:
     active_sec = (
         max(0.0, (log.last_seen_at - log.active_session_start).total_seconds())
         if log.is_currently_present
         else 0.0
     )
-    total_mins = round((log.accumulated_seconds + active_sec) / 60.0, 1)
+    total_active_sec = max(0.0, float(log.accumulated_seconds) + active_sec)
+    total_mins = round(total_active_sec / 60.0, 1)
+
+    span_sec = max(0.0, (log.last_seen_at - log.first_seen_at).total_seconds())
+    total_span_mins = round(span_sec / 60.0, 1)
+    total_break_mins = round(max(0.0, (span_sec - total_active_sec) / 60.0), 1)
+
+    last_local = log.last_seen_at.replace(tzinfo=timezone.utc).astimezone()
+    shift_end_local = _parse_shift_hhmm(emp.shift_end_time, last_local, fallback_hour=19)
+    overtime_mins = (
+        int((last_local - shift_end_local).total_seconds() // 60)
+        if last_local > shift_end_local
+        else 0
+    )
+
+    session_outs: list[AttendanceSessionOut] = []
+    raw_sessions = list(getattr(log, "sessions", None) or [])
+    if raw_sessions:
+        for sess in sorted(raw_sessions, key=lambda s: s.in_at):
+            if sess.out_at is not None:
+                dur_sec = max(
+                    0.0,
+                    float(sess.duration_seconds)
+                    if sess.duration_seconds > 0.0
+                    else (sess.out_at - sess.in_at).total_seconds(),
+                )
+                is_active = False
+            else:
+                dur_sec = max(0.0, (log.last_seen_at - sess.in_at).total_seconds())
+                is_active = bool(log.is_currently_present)
+            session_outs.append(
+                AttendanceSessionOut(
+                    id=sess.id,
+                    in_at=sess.in_at,
+                    out_at=sess.out_at,
+                    duration_minutes=round(dur_sec / 60.0, 1),
+                    camera_id=sess.camera_id,
+                    is_active=is_active,
+                )
+            )
+    else:
+        session_outs.append(
+            AttendanceSessionOut(
+                id=0,
+                in_at=log.first_seen_at,
+                out_at=None if log.is_currently_present else (log.exit_at or log.last_seen_at),
+                duration_minutes=total_mins,
+                camera_id=log.camera_id,
+                is_active=bool(log.is_currently_present),
+            )
+        )
+
     return AttendanceLogOut(
         id=log.id,
         employee_id=log.employee_id,
@@ -398,6 +461,7 @@ def attendance_to_out(log: AttendanceLog, emp: Employee) -> AttendanceLogOut:
         employee_role=emp.role,
         department=emp.department,
         shift_start_time=emp.shift_start_time,
+        shift_end_time=emp.shift_end_time,
         date_str=log.date_str,
         camera_id=log.camera_id,
         first_seen_at=log.first_seen_at,
@@ -407,9 +471,13 @@ def attendance_to_out(log: AttendanceLog, emp: Employee) -> AttendanceLogOut:
         visit_count=log.visit_count,
         status=log.status,
         late_minutes=log.late_minutes,
+        overtime_minutes=overtime_mins,
         total_present_minutes=total_mins,
+        total_span_minutes=total_span_mins,
+        total_break_minutes=total_break_mins,
         match_confidence=round(log.match_confidence, 3),
         owner_notified=log.owner_notified,
+        sessions=session_outs,
     )
 
 
@@ -459,19 +527,14 @@ def process_attendance_observations(
             log = existing_logs.get(emp_id)
 
             if log is None:
-                try:
-                    hh_str, mm_str = emp.shift_start_time.split(":")
-                    shift_dt = local_now.replace(
-                        hour=int(hh_str), minute=int(mm_str), second=0, microsecond=0
-                    )
-                except Exception:
-                    shift_dt = local_now.replace(hour=10, minute=0, second=0, microsecond=0)
+                shift_dt = _parse_shift_hhmm(emp.shift_start_time, local_now, fallback_hour=10)
+                early_threshold = abs(int(getattr(settings, "early_arrival_threshold_minutes", 15)))
 
                 delta_mins = int((local_now - shift_dt).total_seconds() // 60)
                 if delta_mins > emp.grace_minutes:
                     status = "LATE"
                     late_mins = delta_mins
-                elif delta_mins < -15:
+                elif delta_mins < -early_threshold:
                     status = "EARLY"
                     late_mins = 0
                 else:
@@ -495,6 +558,19 @@ def process_attendance_observations(
                     owner_notified=bool(emp.notify_owner_on_arrival),
                 )
                 db.add(log)
+                db.flush()
+                db.add(
+                    AttendanceSession(
+                        attendance_log_id=log.id,
+                        employee_id=emp.id,
+                        date_str=date_str,
+                        camera_id=camera_id,
+                        in_at=now,
+                        out_at=None,
+                        duration_seconds=0.0,
+                        status="ACTIVE",
+                    )
+                )
                 changed = True
 
                 if emp.notify_owner_on_arrival:
@@ -520,10 +596,36 @@ def process_attendance_observations(
                     created_alerts.append(alert)
             else:
                 if not log.is_currently_present:
+                    # Close any orphaned unclosed session before opening the new re-entry session
+                    open_sessions = (
+                        db.query(AttendanceSession)
+                        .filter(
+                            AttendanceSession.attendance_log_id == log.id,
+                            AttendanceSession.out_at.is_(None),
+                        )
+                        .all()
+                    )
+                    for osess in open_sessions:
+                        osess.out_at = log.last_seen_at
+                        osess.duration_seconds = max(0.0, (log.last_seen_at - osess.in_at).total_seconds())
+                        osess.status = "COMPLETED"
+
                     log.is_currently_present = True
                     log.active_session_start = now
                     log.exit_at = None
                     log.visit_count += 1
+                    db.add(
+                        AttendanceSession(
+                            attendance_log_id=log.id,
+                            employee_id=emp.id,
+                            date_str=date_str,
+                            camera_id=camera_id,
+                            in_at=now,
+                            out_at=None,
+                            duration_seconds=0.0,
+                            status="ACTIVE",
+                        )
+                    )
                     changed = True
                 log.last_seen_at = now
                 log.camera_id = camera_id
@@ -550,6 +652,32 @@ def process_attendance_observations(
             row.is_currently_present = False
             row.exit_at = row.last_seen_at
             row.updated_at = now
+            open_sessions = (
+                db.query(AttendanceSession)
+                .filter(
+                    AttendanceSession.attendance_log_id == row.id,
+                    AttendanceSession.out_at.is_(None),
+                )
+                .all()
+            )
+            if open_sessions:
+                for sess in open_sessions:
+                    sess.out_at = row.last_seen_at
+                    sess.duration_seconds = max(0.0, (row.last_seen_at - sess.in_at).total_seconds())
+                    sess.status = "COMPLETED"
+            else:
+                db.add(
+                    AttendanceSession(
+                        attendance_log_id=row.id,
+                        employee_id=row.employee_id,
+                        date_str=row.date_str,
+                        camera_id=row.camera_id,
+                        in_at=row.active_session_start,
+                        out_at=row.last_seen_at,
+                        duration_seconds=max(0.0, (row.last_seen_at - row.active_session_start).total_seconds()),
+                        status="COMPLETED",
+                    )
+                )
             changed = True
 
     if created_alerts or changed or seen_emp_ids:

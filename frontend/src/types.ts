@@ -47,6 +47,10 @@ export interface SystemSettings {
   enable_torso_reid: boolean;
   enable_chair_anchor_reattach: boolean;
   standing_ankle_span_ratio: number;
+  early_arrival_threshold_minutes: number;
+  enable_body_reid: boolean;
+  body_reid_threshold: number;
+  body_reid_margin: number;
   updated_at: string;
 }
 
@@ -181,6 +185,15 @@ export interface EmployeePhotoUploadOut {
   scores: number[];
 }
 
+export interface AttendanceSession {
+  id: number;
+  in_at: string;
+  out_at: string | null;
+  duration_minutes: number;
+  camera_id: number;
+  is_active: boolean;
+}
+
 export interface AttendanceLog {
   id: number;
   employee_id: number;
@@ -188,6 +201,7 @@ export interface AttendanceLog {
   employee_role: EmployeeRole;
   department: string;
   shift_start_time: string;
+  shift_end_time: string;
   date_str: string;
   camera_id: number;
   first_seen_at: string;
@@ -197,7 +211,11 @@ export interface AttendanceLog {
   visit_count: number;
   status: "ON_TIME" | "LATE" | "EARLY" | string;
   late_minutes: number;
+  overtime_minutes: number;
   total_present_minutes: number;
+  total_span_minutes: number;
+  total_break_minutes: number;
   match_confidence: number;
   owner_notified: boolean;
+  sessions: AttendanceSession[];
 }

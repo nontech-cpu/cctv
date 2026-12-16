@@ -59,6 +59,10 @@ class SystemSettings(Base):
     enable_torso_reid: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     enable_chair_anchor_reattach: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     standing_ankle_span_ratio: Mapped[float] = mapped_column(Float, default=0.75, nullable=False)
+    early_arrival_threshold_minutes: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    enable_body_reid: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    body_reid_threshold: Mapped[float] = mapped_column(Float, default=0.70, nullable=False)
+    body_reid_margin: Mapped[float] = mapped_column(Float, default=0.10, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
 
@@ -185,3 +189,31 @@ class AttendanceLog(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
     employee: Mapped["Employee"] = relationship("Employee", back_populates="attendance_logs")
+    sessions: Mapped[list["AttendanceSession"]] = relationship(
+        "AttendanceSession",
+        back_populates="attendance_log",
+        order_by="AttendanceSession.in_at.asc()",
+        cascade="all, delete-orphan",
+    )
+
+
+class AttendanceSession(Base):
+    """Individual IN -> OUT presence interval inside an employee's daily AttendanceLog."""
+
+    __tablename__ = "attendance_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    attendance_log_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("attendance_logs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    employee_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("employees.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    date_str: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    camera_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    in_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    out_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    duration_seconds: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="ACTIVE", nullable=False)
+
+    attendance_log: Mapped["AttendanceLog"] = relationship("AttendanceLog", back_populates="sessions")

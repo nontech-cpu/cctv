@@ -86,6 +86,9 @@ class DynamicThresholds:
     enable_torso_reid: bool = False
     enable_chair_anchor_reattach: bool = False
     standing_ankle_span_ratio: float = 0.75
+    enable_body_reid: bool = True
+    body_reid_threshold: float = 0.70
+    body_reid_margin: float = 0.10
 
 
 @dataclass
@@ -197,7 +200,7 @@ class _ByteTrackWrapper:
         self._init_tracker(self._frame_rate)
 
     def _init_tracker(self, frame_rate: int) -> None:
-        buf_frames = max(24, int(round(frame_rate * 12.0)))
+        buf_frames = max(48, int(round(frame_rate * 24.0)))
         if hasattr(sv, "ByteTrack"):
             self._sv_tracker = sv.ByteTrack(
                 track_activation_threshold=0.15,

@@ -351,18 +351,18 @@ export function AttendancePage({ attendanceVersion }: Props) {
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-800 text-slate-400">
-                    <th className="py-2.5 pr-3 font-semibold">Person</th>
+                    <th className="py-2.5 pr-3 font-semibold">Person &amp; Sessions</th>
                     <th className="py-2.5 px-3 font-semibold">Role &amp; Shift</th>
-                    <th className="py-2.5 px-3 font-semibold">Entry Time</th>
-                    <th className="py-2.5 px-3 font-semibold">Exit / Presence</th>
-                    <th className="py-2.5 px-3 font-semibold">Duration</th>
+                    <th className="py-2.5 px-3 font-semibold">First In / Last Seen</th>
+                    <th className="py-2.5 px-3 font-semibold">Presence</th>
+                    <th className="py-2.5 px-3 font-semibold">Office Span &amp; Active</th>
                     <th className="py-2.5 px-3 font-semibold">Status</th>
                     <th className="py-2.5 pl-3 text-right font-semibold">Match</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
                   {logs.map((row) => (
-                    <tr key={row.id} className="hover:bg-slate-800/30">
+                    <tr key={row.id} className="hover:bg-slate-800/30 align-top">
                       <td className="py-3 pr-3">
                         <div className="font-semibold text-white">
                           {row.employee_name}
@@ -370,6 +370,26 @@ export function AttendancePage({ attendanceVersion }: Props) {
                         <div className="text-[11px] text-slate-500">
                           {row.department} • {row.visit_count} visit(s)
                         </div>
+                        {row.sessions && row.sessions.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap gap-1">
+                            {row.sessions.map((sess, idx) => (
+                              <span
+                                key={`${row.id}-${sess.id}-${idx}`}
+                                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                  sess.is_active
+                                    ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                                    : "border border-slate-700 bg-slate-800/80 text-slate-300"
+                                }`}
+                              >
+                                #{idx + 1} {formatUtcToLocalTime(sess.in_at)} →{" "}
+                                {sess.is_active || !sess.out_at
+                                  ? "Inside"
+                                  : formatUtcToLocalTime(sess.out_at)}{" "}
+                                ({formatMinutes(sess.duration_minutes)})
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-3">
                         <span
@@ -382,11 +402,14 @@ export function AttendancePage({ attendanceVersion }: Props) {
                           {row.employee_role}
                         </span>
                         <div className="mt-0.5 text-[11px] text-slate-500">
-                          Shift {row.shift_start_time}
+                          Shift {row.shift_start_time}–{row.shift_end_time || "19:00"}
                         </div>
                       </td>
                       <td className="py-3 px-3 font-medium text-slate-200">
-                        {formatUtcToLocalTime(row.first_seen_at)}
+                        <div>In {formatUtcToLocalTime(row.first_seen_at)}</div>
+                        <div className="mt-0.5 text-[11px] text-slate-400">
+                          Last {formatUtcToLocalTime(row.last_seen_at)}
+                        </div>
                       </td>
                       <td className="py-3 px-3">
                         {row.is_currently_present ? (
@@ -400,23 +423,38 @@ export function AttendancePage({ attendanceVersion }: Props) {
                           </span>
                         )}
                       </td>
-                      <td className="py-3 px-3 text-slate-300">
-                        {formatMinutes(row.total_present_minutes)}
+                      <td className="py-3 px-3 text-slate-200">
+                        <div className="font-semibold">
+                          Span {formatMinutes(row.total_span_minutes || row.total_present_minutes)}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-slate-400">
+                          Inside {formatMinutes(row.total_present_minutes)}
+                          {row.total_break_minutes > 0
+                            ? ` • Break ${formatMinutes(row.total_break_minutes)}`
+                            : ""}
+                        </div>
                       </td>
                       <td className="py-3 px-3">
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                            row.status === "LATE"
-                              ? "bg-amber-500/20 text-amber-300"
-                              : row.status === "EARLY"
-                              ? "bg-sky-500/20 text-sky-300"
-                              : "bg-emerald-500/20 text-emerald-300"
-                          }`}
-                        >
-                          {row.status === "LATE"
-                            ? `LATE (+${row.late_minutes}m)`
-                            : row.status.replace("_", " ")}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              row.status === "LATE"
+                                ? "bg-amber-500/20 text-amber-300"
+                                : row.status === "EARLY"
+                                ? "bg-sky-500/20 text-sky-300"
+                                : "bg-emerald-500/20 text-emerald-300"
+                            }`}
+                          >
+                            {row.status === "LATE"
+                              ? `LATE (+${row.late_minutes}m)`
+                              : row.status.replace("_", " ")}
+                          </span>
+                          {row.overtime_minutes > 0 && (
+                            <span className="rounded-full bg-violet-500/20 px-2 py-0.5 text-[10px] font-semibold text-violet-300">
+                              +OT {row.overtime_minutes}m
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 pl-3 text-right font-mono text-slate-400">
                         {(row.match_confidence * 100).toFixed(0)}%

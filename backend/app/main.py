@@ -20,7 +20,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, W
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.auto_detect import (
     cluster_furniture_to_zones,
@@ -976,12 +976,14 @@ def get_vision_employees(date_str: Optional[str] = Query(default=None), db: Sess
             continue
         daily_faces: list[list[float]] = []
         daily_torsos: list[list[float]] = []
+        daily_bodies: list[list[float]] = []
         if emp.daily_reid_date == today_str and emp.daily_reid_json:
             try:
                 cached = json.loads(emp.daily_reid_json)
                 if isinstance(cached, dict):
-                    daily_faces = list(cached.get("daily_face_embeddings") or [])[:4]
-                    daily_torsos = list(cached.get("daily_torso_signatures") or [])[:4]
+                    daily_faces = list(cached.get("daily_face_embeddings") or [])[:6]
+                    daily_torsos = list(cached.get("daily_torso_signatures") or [])[:6]
+                    daily_bodies = list(cached.get("daily_body_embeddings") or [])[:12]
             except (TypeError, json.JSONDecodeError):
                 pass
         out.append(
@@ -993,6 +995,7 @@ def get_vision_employees(date_str: Optional[str] = Query(default=None), db: Sess
                 face_embeddings=embs,
                 daily_face_embeddings=daily_faces,
                 daily_torso_signatures=daily_torsos,
+                daily_body_embeddings=daily_bodies,
             )
         )
     return out
@@ -1004,13 +1007,14 @@ def save_vision_employee_daily_cache(
     payload: DailyReidUpdateBody,
     db: Session = Depends(get_db),
 ):
-    """Persist today-only learned CCTV face angles & torso signatures across Vision Engine restarts."""
+    """Persist today-only learned CCTV face angles, torso & OSNet 360 body embeddings across restarts."""
     emp = db.query(Employee).filter(Employee.id == employee_id, Employee.active.is_(True)).first()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
     cache_obj = {
-        "daily_face_embeddings": payload.daily_face_embeddings[-4:],
-        "daily_torso_signatures": payload.daily_torso_signatures[-4:],
+        "daily_face_embeddings": payload.daily_face_embeddings[-6:],
+        "daily_torso_signatures": payload.daily_torso_signatures[-6:],
+        "daily_body_embeddings": payload.daily_body_embeddings[-12:],
     }
     emp.daily_reid_date = payload.date_str.strip()
     emp.daily_reid_json = json.dumps(cache_obj)
@@ -1028,6 +1032,7 @@ def list_attendance_logs(
     target_date = date_str or datetime.now().strftime("%Y-%m-%d")
     query = (
         db.query(AttendanceLog, Employee)
+        .options(selectinload(AttendanceLog.sessions))
         .join(Employee, AttendanceLog.employee_id == Employee.id)
         .filter(AttendanceLog.date_str == target_date)
     )
@@ -1055,18 +1060,27 @@ def export_attendance_csv(
             "Role",
             "Department",
             "Shift Start",
-            "Entry Time (UTC)",
+            "Shift End",
+            "First Seen (UTC)",
             "Last Seen (UTC)",
             "Exit Time (UTC)",
             "Status",
             "Late Minutes",
-            "Present Minutes",
+            "Overtime Minutes",
+            "Total Span Minutes",
+            "Active Present Minutes",
+            "Break Minutes",
             "Currently Inside",
             "Visits",
+            "Session Timeline (IN -> OUT)",
             "Match Confidence",
         ]
     )
     for row in logs:
+        timeline = " | ".join(
+            f"{s.in_at.strftime('%H:%M:%S')} -> {s.out_at.strftime('%H:%M:%S') if s.out_at else 'Inside'} ({s.duration_minutes:.1f}m)"
+            for s in row.sessions
+        )
         writer.writerow(
             [
                 row.date_str,
@@ -1074,14 +1088,19 @@ def export_attendance_csv(
                 row.employee_role,
                 row.department,
                 row.shift_start_time,
+                row.shift_end_time,
                 row.first_seen_at.isoformat(),
                 row.last_seen_at.isoformat(),
                 row.exit_at.isoformat() if row.exit_at else "",
                 row.status,
                 row.late_minutes,
+                row.overtime_minutes,
+                row.total_span_minutes,
                 row.total_present_minutes,
+                row.total_break_minutes,
                 "YES" if row.is_currently_present else "NO",
                 row.visit_count,
+                timeline,
                 row.match_confidence,
             ]
         )
