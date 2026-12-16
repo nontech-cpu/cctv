@@ -34,10 +34,15 @@ set "PYTHON_CMD=%VISION_PYTHON_CMD%"
 set "NPM_CMD=%VISION_NPM_CMD%"
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [Setup] First-time setup: creating Python virtual environment with %PYTHON_CMD%...
-    call %PYTHON_CMD% -m venv .venv
+    echo [Setup] First-time setup: creating Python virtual environment with "%PYTHON_CMD%"...
+    "%PYTHON_CMD%" -m venv .venv
     if errorlevel 1 (
         echo [Error] Failed to create Python virtual environment.
+        if /I not "%~1"=="--autostart" pause
+        exit /b 1
+    )
+    if not exist ".venv\Scripts\python.exe" (
+        echo [Error] Virtual environment python.exe was not created.
         if /I not "%~1"=="--autostart" pause
         exit /b 1
     )

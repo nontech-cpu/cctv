@@ -1,6 +1,6 @@
 @echo off
 :: Shared runtime verifier & silent auto-installer for Python 3.11+, Node.js LTS, and optional Git (--with-git).
-:: Works with or without delayed expansion; exports VISION_PYTHON_CMD, VISION_NPM_CMD, and VISION_GIT_CMD.
+:: Verifies actual stdout + real sys.executable path (immune to Windows Store stubs and pymanager 0-exit errors).
 
 set "_NEED_GIT=0"
 if /I "%~1"=="--with-git" set "_NEED_GIT=1"
@@ -12,12 +12,23 @@ set "_FOUND_GIT="
 call :CHECK_PYTHON
 if not defined _FOUND_PY (
     echo [Setup] Python 3.10+ not found. Installing Python 3.11 automatically ^(Add to PATH^)...
+    where py >nul 2>&1
+    if not errorlevel 1 (
+        echo [Setup] Trying py install 3.11...
+        py install 3.11 <nul >nul 2>&1
+        call :REFRESH_PATH
+        call :CHECK_PYTHON
+    )
+)
+
+if not defined _FOUND_PY (
     where winget >nul 2>&1
     if not errorlevel 1 (
+        echo [Setup] Installing Python 3.11 via winget...
         winget install --id Python.Python.3.11 -e --silent --accept-package-agreements --accept-source-agreements --override "/quiet InstallAllUsers=1 PrependPath=1 Include_test=0"
+        call :REFRESH_PATH
+        call :CHECK_PYTHON
     )
-    call :REFRESH_PATH
-    call :CHECK_PYTHON
 )
 
 if not defined _FOUND_PY (
@@ -122,81 +133,79 @@ exit /b 0
 
 :CHECK_PYTHON
 set "_FOUND_PY="
-py -3.11 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if not errorlevel 1 (
-    set "_FOUND_PY=py -3.11"
-    exit /b 0
-)
-py -3.12 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if not errorlevel 1 (
-    set "_FOUND_PY=py -3.12"
-    exit /b 0
-)
-python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if not errorlevel 1 (
-    set "_FOUND_PY=python"
-    exit /b 0
-)
+call :PROBE_PY_EXE "py -3.11"
+if defined _FOUND_PY exit /b 0
+call :PROBE_PY_EXE "py -3.12"
+if defined _FOUND_PY exit /b 0
+call :PROBE_PY_EXE "python"
+if defined _FOUND_PY exit /b 0
 for %%P in (
     "%ProgramFiles%\Python311\python.exe"
     "%LocalAppData%\Programs\Python\Python311\python.exe"
+    "%LocalAppData%\Python\pythoncore-3.11-64\python.exe"
     "%ProgramFiles%\Python312\python.exe"
     "%LocalAppData%\Programs\Python\Python312\python.exe"
-) do call :TRY_PY_PATH "%%~P"
+    "%LocalAppData%\Python\pythoncore-3.12-64\python.exe"
+) do (
+    if not defined _FOUND_PY if exist "%%~P" call :PROBE_PY_EXE """%%~P"""
+)
 exit /b 0
 
-:TRY_PY_PATH
-if defined _FOUND_PY exit /b 0
-if not exist "%~1" exit /b 0
-"%~1" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if not errorlevel 1 set "_FOUND_PY=%~1"
+:PROBE_PY_EXE
+set "_CAND=%~1"
+if "%_CAND%"=="" exit /b 0
+set "_PROBE_OUT="
+for /f "usebackq delims=" %%R in (`%_CAND% -c "import sys, venv; print('VISION_PY_OK|' + sys.executable) if sys.version_info >= (3, 10) else None" 2^>nul`) do set "_PROBE_OUT=%%R"
+if not defined _PROBE_OUT exit /b 0
+for /f "tokens=1,2 delims=|" %%A in ("%_PROBE_OUT%") do (
+    if "%%A"=="VISION_PY_OK" if exist "%%~B" set "_FOUND_PY=%%~B"
+)
 exit /b 0
 
 :CHECK_NODE
 set "_FOUND_NPM="
 where npm.cmd >nul 2>&1
 if not errorlevel 1 (
-    for /f "delims=" %%N in ('where npm.cmd 2^>nul') do call :SET_NPM_ONCE "%%~N"
+    for /f "delims=" %%N in ('where npm.cmd 2^>nul') do call :PROBE_NPM "%%~N"
     if defined _FOUND_NPM exit /b 0
 )
-if exist "%ProgramFiles%\nodejs\npm.cmd" (
-    set "_FOUND_NPM=%ProgramFiles%\nodejs\npm.cmd"
-    exit /b 0
-)
-if exist "%LocalAppData%\Programs\nodejs\npm.cmd" (
-    set "_FOUND_NPM=%LocalAppData%\Programs\nodejs\npm.cmd"
-    exit /b 0
-)
+if exist "%ProgramFiles%\nodejs\npm.cmd" call :PROBE_NPM "%ProgramFiles%\nodejs\npm.cmd"
+if defined _FOUND_NPM exit /b 0
+if exist "%LocalAppData%\Programs\nodejs\npm.cmd" call :PROBE_NPM "%LocalAppData%\Programs\nodejs\npm.cmd"
 exit /b 0
 
-:SET_NPM_ONCE
-if not defined _FOUND_NPM set "_FOUND_NPM=%~1"
+:PROBE_NPM
+if defined _FOUND_NPM exit /b 0
+if not exist "%~1" exit /b 0
+for /f "delims=" %%V in ('call "%~1" --version 2^>nul') do (
+    if not "%%V"=="" set "_FOUND_NPM=%~1"
+)
 exit /b 0
 
 :CHECK_GIT
 set "_FOUND_GIT="
 where git.exe >nul 2>&1
 if not errorlevel 1 (
-    for /f "delims=" %%G in ('where git.exe 2^>nul') do call :SET_GIT_ONCE "%%~G"
+    for /f "delims=" %%G in ('where git.exe 2^>nul') do call :PROBE_GIT "%%~G"
     if defined _FOUND_GIT exit /b 0
 )
-if exist "%ProgramFiles%\Git\cmd\git.exe" (
-    set "_FOUND_GIT=%ProgramFiles%\Git\cmd\git.exe"
-    exit /b 0
-)
-if exist "%LocalAppData%\Programs\Git\cmd\git.exe" (
-    set "_FOUND_GIT=%LocalAppData%\Programs\Git\cmd\git.exe"
-    exit /b 0
-)
+if exist "%ProgramFiles%\Git\cmd\git.exe" call :PROBE_GIT "%ProgramFiles%\Git\cmd\git.exe"
+if defined _FOUND_GIT exit /b 0
+if exist "%LocalAppData%\Programs\Git\cmd\git.exe" call :PROBE_GIT "%LocalAppData%\Programs\Git\cmd\git.exe"
 exit /b 0
 
-:SET_GIT_ONCE
-if not defined _FOUND_GIT set "_FOUND_GIT=%~1"
+:PROBE_GIT
+if defined _FOUND_GIT exit /b 0
+if not exist "%~1" exit /b 0
+for /f "delims=" %%V in ('"%~1" --version 2^>nul') do (
+    if not "%%V"=="" set "_FOUND_GIT=%~1"
+)
 exit /b 0
 
 :REFRESH_PATH
 for /f "usebackq delims=" %%E in (`powershell -NoProfile -Command "[System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User')"`) do set "PATH=%%E"
 if exist "%ProgramFiles%\Python311" set "PATH=%ProgramFiles%\Python311;%ProgramFiles%\Python311\Scripts;%PATH%"
+if exist "%LocalAppData%\Programs\Python\Python311" set "PATH=%LocalAppData%\Programs\Python\Python311;%LocalAppData%\Programs\Python\Python311\Scripts;%PATH%"
 if exist "%ProgramFiles%\nodejs" set "PATH=%ProgramFiles%\nodejs;%PATH%"
 if exist "%ProgramFiles%\Git\cmd" set "PATH=%ProgramFiles%\Git\cmd;%PATH%"
 exit /b 0
