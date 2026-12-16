@@ -43,7 +43,8 @@ logs/
 *.mov
 *.mkv
 
-# OS / Editor artifacts
+# OS / Editor / Transfer archives
 .DS_Store
 Thumbs.db
 *.tmp
+*.zip
