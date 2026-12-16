@@ -81,8 +81,12 @@ def _ensure_settings_columns() -> None:
         "standing_ankle_span_ratio": "ALTER TABLE system_settings ADD COLUMN standing_ankle_span_ratio FLOAT NOT NULL DEFAULT 0.75",
         "early_arrival_threshold_minutes": "ALTER TABLE system_settings ADD COLUMN early_arrival_threshold_minutes INTEGER NOT NULL DEFAULT 15",
         "enable_body_reid": "ALTER TABLE system_settings ADD COLUMN enable_body_reid BOOLEAN NOT NULL DEFAULT 1",
-        "body_reid_threshold": "ALTER TABLE system_settings ADD COLUMN body_reid_threshold FLOAT NOT NULL DEFAULT 0.70",
-        "body_reid_margin": "ALTER TABLE system_settings ADD COLUMN body_reid_margin FLOAT NOT NULL DEFAULT 0.10",
+        "body_reid_threshold": "ALTER TABLE system_settings ADD COLUMN body_reid_threshold FLOAT NOT NULL DEFAULT 0.62",
+        "body_reid_margin": "ALTER TABLE system_settings ADD COLUMN body_reid_margin FLOAT NOT NULL DEFAULT 0.08",
+        "face_match_margin": "ALTER TABLE system_settings ADD COLUMN face_match_margin FLOAT NOT NULL DEFAULT 0.06",
+        "face_temporal_window": "ALTER TABLE system_settings ADD COLUMN face_temporal_window INTEGER NOT NULL DEFAULT 4",
+        "track_stitch_window_seconds": "ALTER TABLE system_settings ADD COLUMN track_stitch_window_seconds FLOAT NOT NULL DEFAULT 20.0",
+        "stitch_reid_threshold": "ALTER TABLE system_settings ADD COLUMN stitch_reid_threshold FLOAT NOT NULL DEFAULT 0.58",
     }
     with engine.begin() as conn:
         for col_name, ddl in migrations.items():
@@ -127,6 +131,18 @@ def _ensure_settings_columns() -> None:
             text(
                 "UPDATE system_settings SET attendance_exit_grace_seconds = 600.0 "
                 "WHERE ABS(attendance_exit_grace_seconds - 120.0) < 0.001"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE system_settings SET body_reid_threshold = 0.62 "
+                "WHERE ABS(body_reid_threshold - 0.70) < 0.001"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE system_settings SET body_reid_margin = 0.08 "
+                "WHERE ABS(body_reid_margin - 0.10) < 0.001"
             )
         )
 

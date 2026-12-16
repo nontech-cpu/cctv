@@ -168,8 +168,12 @@ class VisionEngineService:
             enable_chair_anchor_reattach=bool(s.get("enable_chair_anchor_reattach", False)),
             standing_ankle_span_ratio=float(s.get("standing_ankle_span_ratio", 0.75)),
             enable_body_reid=bool(s.get("enable_body_reid", True)),
-            body_reid_threshold=float(s.get("body_reid_threshold", 0.70)),
-            body_reid_margin=float(s.get("body_reid_margin", 0.10)),
+            body_reid_threshold=float(s.get("body_reid_threshold", 0.62)),
+            body_reid_margin=float(s.get("body_reid_margin", 0.08)),
+            face_match_margin=float(s.get("face_match_margin", 0.06)),
+            face_temporal_window=int(s.get("face_temporal_window", 4)),
+            track_stitch_window_seconds=float(s.get("track_stitch_window_seconds", 20.0)),
+            stitch_reid_threshold=float(s.get("stitch_reid_threshold", 0.58)),
         )
 
         # Ensure models are loaded/exported for current imgsz
@@ -812,6 +816,10 @@ class VisionEngineService:
                     m_body_reid = bool(thresholds.enable_body_reid)
                     m_body_thresh = float(thresholds.body_reid_threshold)
                     m_body_margin = float(thresholds.body_reid_margin)
+                    m_face_margin = float(thresholds.face_match_margin)
+                    m_face_win = int(thresholds.face_temporal_window)
+                    m_stitch_win = float(thresholds.track_stitch_window_seconds)
+                    m_stitch_thresh = float(thresholds.stitch_reid_threshold)
 
                     def _run_face_job(
                         fm=face_matcher,
@@ -829,6 +837,10 @@ class VisionEngineService:
                         ebr=m_body_reid,
                         brt=m_body_thresh,
                         brm=m_body_margin,
+                        fmm=m_face_margin,
+                        ftw=m_face_win,
+                        tsw=m_stitch_win,
+                        srt=m_stitch_thresh,
                     ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
                         ids_out, att_out = fm.identify_tracks(
                             raw_frame_bgr=fr,
@@ -845,6 +857,10 @@ class VisionEngineService:
                             enable_body_reid=ebr,
                             body_reid_threshold=brt,
                             body_reid_margin=brm,
+                            face_match_margin=fmm,
+                            face_temporal_window=ftw,
+                            track_stitch_window_seconds=tsw,
+                            stitch_reid_threshold=srt,
                         )
                         return ids_out, att_out, fm.pop_dirty_daily_caches()
 

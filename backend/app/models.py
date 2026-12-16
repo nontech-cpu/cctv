@@ -61,8 +61,12 @@ class SystemSettings(Base):
     standing_ankle_span_ratio: Mapped[float] = mapped_column(Float, default=0.75, nullable=False)
     early_arrival_threshold_minutes: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
     enable_body_reid: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    body_reid_threshold: Mapped[float] = mapped_column(Float, default=0.70, nullable=False)
-    body_reid_margin: Mapped[float] = mapped_column(Float, default=0.10, nullable=False)
+    body_reid_threshold: Mapped[float] = mapped_column(Float, default=0.62, nullable=False)
+    body_reid_margin: Mapped[float] = mapped_column(Float, default=0.08, nullable=False)
+    face_match_margin: Mapped[float] = mapped_column(Float, default=0.06, nullable=False)
+    face_temporal_window: Mapped[int] = mapped_column(Integer, default=4, nullable=False)
+    track_stitch_window_seconds: Mapped[float] = mapped_column(Float, default=20.0, nullable=False)
+    stitch_reid_threshold: Mapped[float] = mapped_column(Float, default=0.58, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
 

@@ -2428,6 +2428,116 @@ def test_360_osnet_reid_back_view_and_anti_hijack():
     assert exported is not None and len(exported["daily_body_embeddings"]) == 1
 
 
+def test_temporal_pooling_dual_crop_reid_and_track_stitcher():
+    from app.face_attendance import (
+        FaceAttendanceMatcher,
+        _DeepBodyReID,
+        _TrackIdentityState,
+        _is_back_turned_pose,
+        _normalize_vec,
+    )
+
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    reid_xml = models_dir / "reid" / "person-reidentification-retail-0288.xml"
+    reid_bin = models_dir / "reid" / "person-reidentification-retail-0288.bin"
+    if not (reid_xml.exists() and reid_bin.exists()):
+        pytest.skip("OpenVINO OSNet 0288 Re-ID model not present locally")
+
+    # 1. Head-down worker (faint eye/nose vis >= 0.16) is NOT misclassified as facing backwards
+    down_kps = [[0.5, 0.2, 0.25], [0.48, 0.19, 0.20], [0.52, 0.19, 0.15]] + [[0.5, 0.25, 0.3]] * 2 + [
+        [0.42, 0.35, 0.85],
+        [0.58, 0.35, 0.85],
+    ] + [[0.5, 0.6, 0.5]] * 10
+    back_kps = [[0.5, 0.2, 0.05], [0.48, 0.19, 0.05], [0.52, 0.19, 0.05]] + [[0.5, 0.25, 0.2]] * 2 + [
+        [0.42, 0.35, 0.85],
+        [0.58, 0.35, 0.85],
+    ] + [[0.5, 0.6, 0.5]] * 10
+    assert _is_back_turned_pose(down_kps) is False
+    assert _is_back_turned_pose(back_kps) is True
+
+    # 2. Verify dynamic face_match_margin (0.06) unblocks 0.08-gap match (previously dropped by hardcoded 0.12)
+    matcher = FaceAttendanceMatcher(models_dir)
+    assert matcher._ensure_runtime() is True
+    rng = np.random.default_rng(19)
+    base_a = _normalize_vec(rng.normal(size=512).astype(np.float32))
+    base_b = _normalize_vec(rng.normal(size=512).astype(np.float32))
+    ortho = _normalize_vec(rng.normal(size=512).astype(np.float32))
+    # Construct query ~0.40 sim to base_a and ~0.31 sim to base_b (gap = 0.09)
+    probe = _normalize_vec(0.42 * base_a + 0.32 * base_b + 0.84 * ortho)
+    matcher.reload_employees(
+        [
+            {"id": 1, "name": "Deepak", "role": "employee", "active": True, "face_embeddings": [base_a.tolist()]},
+            {"id": 2, "name": "Coworker", "role": "employee", "active": True, "face_embeddings": [base_b.tolist()]},
+        ]
+    )
+    prof_m, s_best, _, s_sec = matcher._match_embedding_detailed(
+        probe, matcher._profiles, threshold=0.34, min_margin=0.06
+    )
+    assert prof_m is not None and prof_m.name == "Deepak"
+    assert 0.06 <= (s_best - s_sec) < 0.12
+
+    # 3. Verify extract_dual + 1-Frame Zero-Flicker Track-Break Stitcher (#4 dropped -> #334 back-turned stitched immediately)
+    reid = _DeepBodyReID(reid_xml, reid_bin)
+    frame_mitali = np.zeros((480, 640, 3), dtype=np.uint8)
+    # White zip hoodie top + denim bottom seated bottom-right
+    frame_mitali[260:345, 400:560] = (230, 232, 235)
+    frame_mitali[345:410, 400:560] = (140, 90, 50)
+    m_box = (400 / 640.0, 260 / 480.0, 560 / 640.0, 410 / 480.0)
+    dual_vecs = reid.extract_dual(frame_mitali, m_box)
+    assert len(dual_vecs) == 2 and all(v.shape == (256,) for v in dual_vecs)
+
+    matcher_st = FaceAttendanceMatcher(models_dir)
+    assert matcher_st._ensure_runtime() is True
+    matcher_st.reload_employees(
+        [
+            {"id": 3, "name": "Mitali", "role": "employee", "active": True, "face_embeddings": [base_a.tolist()]},
+        ]
+    )
+    matcher_st._face_verified_today.add(3)
+    matcher_st._track_states[4] = _TrackIdentityState(
+        locked_emp_id=3,
+        locked_name="Mitali",
+        locked_role="employee",
+        locked_conf=0.68,
+        strong_face_verified=True,
+        last_verified_at=199.0,
+        last_seen_at=199.0,
+    )
+    # Sample track #4 while visible -> captures dual OSNet crops
+    matcher_st.identify_tracks(
+        frame_mitali,
+        tracked_norms=[(4, m_box)],
+        now=200.0,
+        kps_norms={4: down_kps},
+        enable_body_reid=True,
+        track_stitch_window_seconds=20.0,
+        stitch_reid_threshold=0.58,
+    )
+    # Brief ByteTrack drop at t=202.0 moves #4 into _lost_verified_tracks
+    matcher_st.identify_tracks(
+        frame_mitali,
+        tracked_norms=[],
+        now=202.0,
+        enable_body_reid=True,
+        track_stitch_window_seconds=20.0,
+        stitch_reid_threshold=0.58,
+    )
+    assert 4 in matcher_st._lost_verified_tracks
+
+    # At t=203.0 Mitali is now track #334 facing 180 deg opposite camera (back_kps) -> stitched in 1 FRAME!
+    ids_stitched, att_stitched = matcher_st.identify_tracks(
+        frame_mitali,
+        tracked_norms=[(334, m_box)],
+        now=203.0,
+        kps_norms={334: back_kps},
+        enable_body_reid=True,
+        track_stitch_window_seconds=20.0,
+        stitch_reid_threshold=0.58,
+    )
+    assert 334 in ids_stitched and ids_stitched[334]["name"] == "Mitali"
+    assert any(a["employee_id"] == 3 for a in att_stitched)
+
+
 
 
 

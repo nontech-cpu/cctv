@@ -51,6 +51,10 @@ export interface SystemSettings {
   enable_body_reid: boolean;
   body_reid_threshold: number;
   body_reid_margin: number;
+  face_match_margin: number;
+  face_temporal_window: number;
+  track_stitch_window_seconds: number;
+  stitch_reid_threshold: number;
   updated_at: string;
 }
 

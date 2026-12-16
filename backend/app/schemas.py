@@ -57,8 +57,12 @@ class SystemSettingsBase(BaseModel):
     standing_ankle_span_ratio: float = Field(default=0.75, ge=0.40, le=2.0)
     early_arrival_threshold_minutes: int = Field(default=15, ge=1, le=240)
     enable_body_reid: bool = Field(default=True)
-    body_reid_threshold: float = Field(default=0.70, ge=0.40, le=0.95)
-    body_reid_margin: float = Field(default=0.10, ge=0.02, le=0.40)
+    body_reid_threshold: float = Field(default=0.62, ge=0.40, le=0.95)
+    body_reid_margin: float = Field(default=0.08, ge=0.02, le=0.40)
+    face_match_margin: float = Field(default=0.06, ge=0.02, le=0.25)
+    face_temporal_window: int = Field(default=4, ge=1, le=8)
+    track_stitch_window_seconds: float = Field(default=20.0, ge=2.0, le=60.0)
+    stitch_reid_threshold: float = Field(default=0.58, ge=0.40, le=0.90)
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -106,6 +110,10 @@ class SystemSettingsUpdate(BaseModel):
     enable_body_reid: Optional[bool] = None
     body_reid_threshold: Optional[float] = Field(default=None, ge=0.40, le=0.95)
     body_reid_margin: Optional[float] = Field(default=None, ge=0.02, le=0.40)
+    face_match_margin: Optional[float] = Field(default=None, ge=0.02, le=0.25)
+    face_temporal_window: Optional[int] = Field(default=None, ge=1, le=8)
+    track_stitch_window_seconds: Optional[float] = Field(default=None, ge=2.0, le=60.0)
+    stitch_reid_threshold: Optional[float] = Field(default=None, ge=0.40, le=0.90)
 
 
 class SystemSettingsOut(SystemSettingsBase):

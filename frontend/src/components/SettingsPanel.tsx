@@ -77,6 +77,10 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
         enable_body_reid: form.enable_body_reid,
         body_reid_threshold: form.body_reid_threshold,
         body_reid_margin: form.body_reid_margin,
+        face_match_margin: form.face_match_margin,
+        face_temporal_window: form.face_temporal_window,
+        track_stitch_window_seconds: form.track_stitch_window_seconds,
+        stitch_reid_threshold: form.stitch_reid_threshold,
       });
       setForm(updated);
       setStatusMsg(
@@ -461,16 +465,40 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                     "Minutes before shift start to classify arrival as EARLY instead of ON_TIME (default 15m)"
                   )}
                   {numField(
+                    "Face Coworker Margin",
+                    "face_match_margin",
+                    "0.01",
+                    "Minimum ArcFace separation over next-best coworker for multi-frame temporal lock (default 0.06)"
+                  )}
+                  {numField(
+                    "Temporal Face Window (frames)",
+                    "face_temporal_window",
+                    "1",
+                    "Frames pooled into averaged biometric vector to lock far or downward-looking faces (default 4)"
+                  )}
+                  {numField(
+                    "Track Stitch Memory (seconds)",
+                    "track_stitch_window_seconds",
+                    "1",
+                    "Bridges dropped track IDs cleanly on Frame 1 when turning or behind monitors (default 20s)"
+                  )}
+                  {numField(
+                    "Track Stitch Re-ID Threshold",
+                    "stitch_reid_threshold",
+                    "0.02",
+                    "OSNet body+upper appearance similarity required to stitch a broken track (default 0.58)"
+                  )}
+                  {numField(
                     "360° Body Re-ID Threshold",
                     "body_reid_threshold",
                     "0.02",
-                    "OSNet front/side/back body match threshold after same-day face verification (default 0.70)"
+                    "OSNet front/side/back body match threshold after same-day face verification (default 0.62)"
                   )}
                   {numField(
                     "360° Body Re-ID Margin",
                     "body_reid_margin",
                     "0.02",
-                    "Required score gap above coworkers & un-enrolled staff before back-view lock (default 0.10)"
+                    "Required score gap above coworkers & un-enrolled staff before back-view lock (default 0.08)"
                   )}
                   <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
                     <input

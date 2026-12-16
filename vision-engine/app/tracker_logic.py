@@ -87,8 +87,12 @@ class DynamicThresholds:
     enable_chair_anchor_reattach: bool = False
     standing_ankle_span_ratio: float = 0.75
     enable_body_reid: bool = True
-    body_reid_threshold: float = 0.70
-    body_reid_margin: float = 0.10
+    body_reid_threshold: float = 0.62
+    body_reid_margin: float = 0.08
+    face_match_margin: float = 0.06
+    face_temporal_window: int = 4
+    track_stitch_window_seconds: float = 20.0
+    stitch_reid_threshold: float = 0.58
 
 
 @dataclass
