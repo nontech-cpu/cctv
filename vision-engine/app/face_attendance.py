@@ -759,6 +759,35 @@ def _bbox_norm_iou(
     return inter / (area_a + area_b - inter)
 
 
+def _point_segment_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    if denom <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denom))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _point_near_polygon(pt: tuple[float, float], poly: list[list[float]], margin: float = 0.08) -> bool:
+    """True if normalized pt lies inside polygon or within normalized edge margin."""
+    if len(poly) < 3:
+        return False
+    px, py = float(pt[0]), float(pt[1])
+    inside = False
+    min_d = float("inf")
+    n = len(poly)
+    for i in range(n):
+        j = (i - 1) % n
+        xi, yi = float(poly[i][0]), float(poly[i][1])
+        xj, yj = float(poly[j][0]), float(poly[j][1])
+        if (yi > py) != (yj > py) and px < ((xj - xi) * (py - yi) / (yj - yi + 1e-9) + xi):
+            inside = not inside
+        d = _point_segment_dist(px, py, xi, yi, xj, yj)
+        if d < min_d:
+            min_d = d
+    return inside or min_d <= margin
+
+
 class FaceAttendanceMatcher:
     """Matches live ByteTrack persons against SFace embeddings with 5-layer anti-false-match guards."""
 
@@ -775,6 +804,10 @@ class FaceAttendanceMatcher:
         self._negative_body_embs: list[np.ndarray] = []
         self._face_verified_today: set[int] = set()
         self._lost_verified_tracks: dict[int, dict[str, Any]] = {}
+        self._emp_trajectories: dict[int, list[tuple[float, float, float]]] = {}
+        self._departed_main_door_emps: set[int] = set()
+        self._inner_room_emps: set[int] = set()
+        self._exit_gate_configured: bool = False
         self._dirty_cache_emp_ids: set[int] = set()
         self._cache_date_str: str = datetime.now().strftime("%Y-%m-%d")
         self._detector: Any = None
@@ -1158,6 +1191,8 @@ class FaceAttendanceMatcher:
         face_temporal_window: int = 4,
         track_stitch_window_seconds: float = 20.0,
         stitch_reid_threshold: float = 0.58,
+        door_zones: Optional[list[dict[str, Any]]] = None,
+        door_proximity_margin: float = 0.08,
     ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
         """Identify tracks via TTA+Temporal ArcFace, 1-frame Track Stitcher & Dual-Crop 360 OSNet Re-ID."""
         self._rollover_if_new_day()
@@ -2062,4 +2097,54 @@ class FaceAttendanceMatcher:
         for tid in stale:
             self._track_states.pop(tid, None)
 
+        # Update per-employee trajectory & classify Main Exit vs Inner Door departures (zero hardcoding)
+        entry_polys = [
+            dz.get("points", [])
+            for dz in (door_zones or [])
+            if dz.get("zone_type") == "entry_exit" and len(dz.get("points") or []) >= 3
+        ]
+        inner_polys = [
+            dz.get("points", [])
+            for dz in (door_zones or [])
+            if dz.get("zone_type") == "inner_door" and len(dz.get("points") or []) >= 3
+        ]
+        self._exit_gate_configured = len(entry_polys) > 0
+        present_emp_ids = set(present_employees.keys())
+
+        for eid, info in present_employees.items():
+            b = bbox_map.get(int(info["track_id"]))
+            if b is not None:
+                cx_t = (b[0] + b[2]) * 0.5
+                cy_t = (b[1] + b[3]) * 0.5
+                foot_y_t = b[3]
+                traj = self._emp_trajectories.setdefault(eid, [])
+                traj.append((cx_t, cy_t, now))
+                traj.append((cx_t, foot_y_t, now))
+                self._emp_trajectories[eid] = [p for p in traj if p[2] >= now - 6.0][-16:]
+            self._departed_main_door_emps.discard(eid)
+            self._inner_room_emps.discard(eid)
+
+        if self._exit_gate_configured:
+            margin = max(0.02, float(door_proximity_margin))
+            for eid, traj in list(self._emp_trajectories.items()):
+                if eid in present_emp_ids or not traj:
+                    continue
+                recent_pts = [(px, py) for px, py, ts in traj if ts >= now - 15.0] or [(traj[-1][0], traj[-1][1])]
+                if any(_point_near_polygon(pt, poly, margin=margin) for pt in recent_pts for poly in entry_polys):
+                    self._departed_main_door_emps.add(eid)
+                    self._inner_room_emps.discard(eid)
+                elif any(_point_near_polygon(pt, poly, margin=margin) for pt in recent_pts for poly in inner_polys):
+                    self._inner_room_emps.add(eid)
+                    self._departed_main_door_emps.discard(eid)
+                else:
+                    self._inner_room_emps.add(eid)
+
         return track_identities, list(present_employees.values())
+
+    def get_departure_summary(self) -> tuple[bool, list[int], list[int]]:
+        """Return (exit_gate_configured, departed_via_main_door_emp_ids, inner_room_emp_ids)."""
+        return (
+            bool(self._exit_gate_configured),
+            sorted(self._departed_main_door_emps),
+            sorted(self._inner_room_emps),
+        )

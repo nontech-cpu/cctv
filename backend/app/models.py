@@ -75,6 +75,12 @@ class SystemSettings(Base):
     telegram_bot_token: Mapped[str] = mapped_column(String(256), default="", nullable=False)
     telegram_chat_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     telegram_attendance_only: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    door_proximity_margin: Mapped[float] = mapped_column(Float, default=0.08, nullable=False)
+    inner_room_grace_seconds: Mapped[float] = mapped_column(Float, default=3600.0, nullable=False)
+    enable_clutter_detection: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    clutter_alert_seconds: Mapped[float] = mapped_column(Float, default=600.0, nullable=False)
+    clutter_confidence: Mapped[float] = mapped_column(Float, default=0.28, nullable=False)
+    clutter_scan_interval_seconds: Mapped[float] = mapped_column(Float, default=12.0, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
 
@@ -114,8 +120,10 @@ class Zone(Base):
     last_staff_visit_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     calling_since: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     dirty_since: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    clutter_since: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     occupant_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     dishware_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    clutter_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     active_track_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -198,6 +206,8 @@ class AttendanceLog(Base):
     late_minutes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     match_confidence: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     owner_notified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_departure_route: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    current_activity: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
     employee: Mapped["Employee"] = relationship("Employee", back_populates="attendance_logs")

@@ -630,3 +630,92 @@ def test_legacy_attendance_log_backfills_prior_session_on_reentry():
         assert sess_rows[1].in_at == t_back and sess_rows[1].out_at is None and sess_rows[1].status == "ACTIVE"
     finally:
         db.close()
+
+
+def test_door_aware_main_exit_vs_inner_door_and_clothes_clutter_alert():
+    """Verify Inner Door holds IN status while Brown Main Door logs OUT, plus 10m Clothes Clutter Alert."""
+    from app.models import AlertEvent, Zone
+    from app.rule_engine import apply_zone_observation
+    from app.schemas import ZoneObservation
+
+    db = SessionLocal()
+    try:
+        cam = Camera(name="Office Cam", source="0", location="Main", enabled=True)
+        db.add(cam)
+        settings = SystemSettings(
+            id=1,
+            attendance_exit_grace_seconds=45.0,
+            inner_room_grace_seconds=3600.0,
+            clutter_alert_seconds=600.0,
+        )
+        db.add(settings)
+        e1 = Employee(name="Meethanshu", role="employee", shift_start_time="10:00", active=True)
+        e2 = Employee(name="Sunil", role="employee", shift_start_time="10:00", active=True)
+        db.add_all([e1, e2])
+        db.flush()
+        floor_z = Zone(
+            camera_id=cam.id,
+            name="Clothing Table",
+            zone_type="floor_display",
+            points_json='[[0.5, 0.5], [0.9, 0.5], [0.9, 0.9], [0.5, 0.9]]',
+        )
+        db.add(floor_z)
+        db.commit()
+        db.refresh(cam)
+        db.refresh(e1)
+        db.refresh(e2)
+        db.refresh(floor_z)
+
+        local_tz = datetime.now().astimezone().tzinfo
+        t0 = datetime(2026, 12, 17, 10, 0, 0, tzinfo=local_tz).astimezone(timezone.utc).replace(tzinfo=None)
+        lt0 = datetime(2026, 12, 17, 10, 0, 0, tzinfo=local_tz)
+        process_attendance_observations(
+            db,
+            cam.id,
+            [
+                AttendanceObservation(employee_id=e1.id, track_id=1, confidence=0.88, current_activity="Laptop Work"),
+                AttendanceObservation(employee_id=e2.id, track_id=2, confidence=0.86, current_activity="Phone"),
+            ],
+            settings,
+            now=t0,
+            local_now_override=lt0,
+            exit_gate_configured=True,
+        )
+        # 5 minutes later: Sunil exited via Inner Door (left glass door); Meethanshu exited via Main Brown Door
+        t_5m = t0 + timedelta(minutes=5)
+        lt_5m = lt0 + timedelta(minutes=5)
+        process_attendance_observations(
+            db,
+            cam.id,
+            [],
+            settings,
+            now=t_5m,
+            local_now_override=lt_5m,
+            exit_gate_configured=True,
+            departed_via_main_door_emp_ids=[e1.id],
+            inner_room_emp_ids=[e2.id],
+        )
+        log1 = db.query(AttendanceLog).filter(AttendanceLog.employee_id == e1.id).first()
+        log2 = db.query(AttendanceLog).filter(AttendanceLog.employee_id == e2.id).first()
+        assert log1.is_currently_present is False  # Exited Brown Main Gate -> OUT!
+        assert log2.is_currently_present is True   # Entered Left Inner Office -> stays IN!
+        assert log1.current_activity == "Laptop Work"
+
+        # Test unattended folded/scattered clothes alert (> 600s) & auto-clear
+        obs_c1 = ZoneObservation(zone_id=floor_z.id, clutter_count=2)
+        _, alerts_1m = apply_zone_observation(db, floor_z, obs_c1, settings, now=t0 + timedelta(minutes=2))
+        assert alerts_1m == []
+        assert floor_z.state == "EMPTY"
+
+        _, alerts_11m = apply_zone_observation(db, floor_z, obs_c1, settings, now=t0 + timedelta(minutes=13))
+        assert len(alerts_11m) == 1
+        assert alerts_11m[0].event_type == "CLUTTER_ALERT"
+        assert floor_z.state == "NEEDS_CLEANING"
+
+        obs_clean = ZoneObservation(zone_id=floor_z.id, clutter_count=0)
+        apply_zone_observation(db, floor_z, obs_clean, settings, now=t0 + timedelta(minutes=14))
+        assert floor_z.state == "EMPTY"
+        active_c = db.query(AlertEvent).filter(AlertEvent.event_type == "CLUTTER_ALERT", AlertEvent.status == "ACTIVE").count()
+        assert active_c == 0
+    finally:
+        db.close()

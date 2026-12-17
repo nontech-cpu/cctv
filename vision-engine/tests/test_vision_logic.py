@@ -2606,6 +2606,115 @@ def test_parul_ear_phone_call_never_triggers_waiter_call():
         )
 
 
+def test_rich_activity_door_departure_and_floor_clutter():
+    """Verify Reading/Writing, Discussion/Talking, Door Exit trajectory classification, and Clutter counts."""
+    from app.face_attendance import FaceAttendanceMatcher, _TrackIdentityState
+    from app.furniture_vision import detect_unworn_clothes_clutter
+
+    analyzer = CameraZoneAnalyzer(camera_id=101)
+    analyzer.update_zones(
+        [
+            ZoneConfig(id=1, camera_id=101, name="Main Door", zone_type="entry_exit", points=[[0.40, 0.05], [0.55, 0.05], [0.55, 0.42], [0.40, 0.42]], state="EMPTY"),
+            ZoneConfig(id=2, camera_id=101, name="Left Office", zone_type="inner_door", points=[[0.01, 0.10], [0.12, 0.10], [0.12, 0.70], [0.01, 0.70]], state="EMPTY"),
+            ZoneConfig(id=3, camera_id=101, name="Store Floor", zone_type="floor_display", points=[[0.55, 0.45], [0.95, 0.45], [0.95, 0.90], [0.55, 0.90]], state="EMPTY"),
+            ZoneConfig(id=4, camera_id=101, name="Desk A", zone_type="desk", points=[[0.15, 0.35], [0.52, 0.35], [0.52, 0.85], [0.15, 0.85]], state="OCCUPIED"),
+        ]
+    )
+    th = DynamicThresholds(target_fps=4.0, enable_clutter_detection=True)
+    fw, fh = 1280, 720
+    kps_a = _build_person_kps(cx=310, shoulder_y=360, hip_y=450, knee_y=470, left_wrist_y=410, left_wrist_x=340)
+    kps_b = _build_person_kps(cx=440, shoulder_y=365, hip_y=455, knee_y=475, left_wrist_y=415, left_wrist_x=415)
+    pose_pair = _make_pose_result([[240, 310, 380, 560], [390, 315, 510, 565]], [kps_a, kps_b], [0.9, 0.9])
+    # COCO 73 book near person A's hands
+    det_book = _make_det_result([[315.0, 395.0, 365.0, 435.0]], [73], [0.85])
+    det_book.names[73] = "book"
+    clutter_in = [{"x1": 0.65, "y1": 0.60, "x2": 0.78, "y2": 0.75, "cx": 0.715, "cy": 0.675, "confidence": 0.7, "label": "folded clothes"}]
+
+    obs, _ = analyzer.process_frame(
+        (fh, fw), pose_pair, det_book, th, now=2000.0,
+        frame_gray=np.full((fh, fw), 100, dtype=np.uint8),
+        clutter_boxes=clutter_in,
+    )
+    obs_by_id = {o["zone_id"]: o for o in obs}
+    assert obs_by_id[1]["occupied_confirmed"] is False and obs_by_id[1]["clutter_count"] == 0
+    assert obs_by_id[2]["occupied_confirmed"] is False and obs_by_id[2]["clutter_count"] == 0
+    assert obs_by_id[3]["occupied_confirmed"] is False and obs_by_id[3]["clutter_count"] == 1
+    assert any("Reading/Writing" in str(p.get("action_label", "")) for p in analyzer.last_overlay_persons)
+
+    # Verify talking detection when 2 nearby upright persons sit without desk props
+    obs2, _ = analyzer.process_frame(
+        (fh, fw), pose_pair, None, th, now=2000.5,
+        frame_gray=np.full((fh, fw), 100, dtype=np.uint8),
+    )
+    assert any(p.get("activity_tag") == "Talking" for p in analyzer.last_overlay_persons)
+
+    # Verify Door Trajectory Departure classification in FaceAttendanceMatcher
+    from app.face_attendance import _EnrolledProfile
+    matcher = FaceAttendanceMatcher(model_cache_dir=Path("vision-engine/models"))
+    class _EmptyDetector:
+        def detect(self, *args, **kwargs):
+            return []
+    matcher._detector = _EmptyDetector()
+    matcher._recognizer = object()
+    dummy_emb = np.ones((1, 512), dtype=np.float32) / np.sqrt(512.0)
+    matcher._profiles = {
+        1: _EnrolledProfile(employee_id=1, name="Sunil", role="employee", base_embeddings=dummy_emb, embeddings=dummy_emb, centroid=dummy_emb[0]),
+        2: _EnrolledProfile(employee_id=2, name="Parul", role="employee", base_embeddings=dummy_emb, embeddings=dummy_emb, centroid=dummy_emb[0]),
+    }
+    door_zones = [
+        {"zone_type": "entry_exit", "points": [[0.40, 0.05], [0.55, 0.05], [0.55, 0.42], [0.40, 0.42]]},
+        {"zone_type": "inner_door", "points": [[0.01, 0.10], [0.12, 0.10], [0.12, 0.70], [0.01, 0.70]]},
+    ]
+    matcher._track_states[11] = _TrackIdentityState(
+        locked_emp_id=1, locked_name="Sunil", locked_role="employee", locked_conf=0.80,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    matcher._track_states[12] = _TrackIdentityState(
+        locked_emp_id=2, locked_name="Parul", locked_role="employee", locked_conf=0.80,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    # Seed active tracks right in front of Main Door (emp 1) and Left Inner Door (emp 2)
+    blank = np.zeros((360, 640, 3), dtype=np.uint8)
+    matcher.identify_tracks(
+        blank,
+        tracked_norms=[(11, (0.44, 0.18, 0.52, 0.40)), (12, (0.04, 0.28, 0.11, 0.62))],
+        now=100.0,
+        door_zones=door_zones,
+    )
+    # Both step out of camera view at t=105.0
+    matcher.identify_tracks(blank, tracked_norms=[], now=105.0, door_zones=door_zones)
+    exit_cfg, main_ids, inner_ids = matcher.get_departure_summary()
+    assert exit_cfg is True
+    assert 1 in main_ids
+    assert 2 in inner_ids
+
+    # Verify worn-clothing exclusion filter in detect_unworn_clothes_clutter
+    class _FakeBoxes:
+        def __init__(self, xyxy, cls, conf):
+            self.xyxy = torch.tensor(xyxy, dtype=torch.float32)
+            self.cls = torch.tensor(cls, dtype=torch.float32)
+            self.conf = torch.tensor(conf, dtype=torch.float32)
+        def __len__(self):
+            return len(self.xyxy)
+    class _FakeRes:
+        def __init__(self):
+            self.boxes = _FakeBoxes(
+                [[100, 100, 200, 240], [500, 260, 590, 330]],
+                [0, 1],
+                [0.85, 0.72],
+            )
+            self.names = {0: "shirt", 1: "folded clothes"}
+    class _FakeYoloe:
+        def predict(self, *args, **kwargs):
+            return [_FakeRes()]
+    # Person stands at [80, 60, 220, 320] wearing box 0 ([100,100,200,240]); box 1 is unattended on floor!
+    res_clutter = detect_unworn_clothes_clutter(
+        _FakeYoloe(), blank, person_boxes_px=np.array([[80, 60, 220, 320]], dtype=np.float32), confidence=0.25
+    )
+    assert len(res_clutter) == 1
+    assert res_clutter[0]["label"] == "folded clothes"
+
+
 
 
 

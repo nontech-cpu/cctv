@@ -14,6 +14,9 @@ ZoneState = Literal[
 ]
 
 
+ZoneType = Literal["table", "desk", "walkway", "entry_exit", "inner_door", "floor_display"]
+
+
 class SystemSettingsBase(BaseModel):
     target_fps: float = Field(default=4.0, ge=0.5, le=30.0)
     inference_imgsz: int = Field(default=480, ge=320, le=1280)
@@ -71,6 +74,12 @@ class SystemSettingsBase(BaseModel):
     telegram_bot_token: str = Field(default="", max_length=256)
     telegram_chat_id: str = Field(default="", max_length=64)
     telegram_attendance_only: bool = True
+    door_proximity_margin: float = Field(default=0.08, ge=0.02, le=0.25)
+    inner_room_grace_seconds: float = Field(default=3600.0, ge=60.0, le=28800.0)
+    enable_clutter_detection: bool = True
+    clutter_alert_seconds: float = Field(default=600.0, ge=15.0, le=3600.0)
+    clutter_confidence: float = Field(default=0.28, ge=0.10, le=0.85)
+    clutter_scan_interval_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -130,6 +139,12 @@ class SystemSettingsUpdate(BaseModel):
     telegram_bot_token: Optional[str] = Field(default=None, max_length=256)
     telegram_chat_id: Optional[str] = Field(default=None, max_length=64)
     telegram_attendance_only: Optional[bool] = None
+    door_proximity_margin: Optional[float] = Field(default=None, ge=0.02, le=0.25)
+    inner_room_grace_seconds: Optional[float] = Field(default=None, ge=60.0, le=28800.0)
+    enable_clutter_detection: Optional[bool] = None
+    clutter_alert_seconds: Optional[float] = Field(default=None, ge=15.0, le=3600.0)
+    clutter_confidence: Optional[float] = Field(default=None, ge=0.10, le=0.85)
+    clutter_scan_interval_seconds: Optional[float] = Field(default=None, ge=2.0, le=60.0)
 
 
 class SystemSettingsOut(SystemSettingsBase):
@@ -168,7 +183,7 @@ class CameraOut(BaseModel):
 class ZoneCreate(BaseModel):
     camera_id: int
     name: str = Field(..., min_length=1, max_length=120)
-    zone_type: Literal["table", "desk", "walkway"] = "table"
+    zone_type: ZoneType = "table"
     points: list[list[float]] = Field(..., min_length=3)
 
     @field_validator("points")
@@ -189,7 +204,7 @@ class ZoneCreate(BaseModel):
 
 class ZoneUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=120)
-    zone_type: Optional[Literal["table", "desk", "walkway"]] = None
+    zone_type: Optional[ZoneType] = None
     points: Optional[list[list[float]]] = None
 
     @field_validator("points")
@@ -212,8 +227,10 @@ class ZoneOut(BaseModel):
     last_staff_visit_at: Optional[datetime] = None
     calling_since: Optional[datetime] = None
     dirty_since: Optional[datetime] = None
+    clutter_since: Optional[datetime] = None
     occupant_count: int
     dishware_count: int
+    clutter_count: int = 0
     active_track_ids: list[int] = Field(default_factory=list)
     updated_at: datetime
 
@@ -253,6 +270,7 @@ class ZoneObservation(BaseModel):
     hand_raise_confirmed: bool = False
     staff_present_near_zone: bool = False
     dishware_count: int = 0
+    clutter_count: int = 0
     active_track_ids: list[int] = Field(default_factory=list)
     pose_sequence: Optional[list[list[list[float]]]] = None
 
@@ -277,6 +295,7 @@ class AttendanceObservation(BaseModel):
     employee_id: int
     track_id: int = 0
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    current_activity: str = Field(default="", max_length=64)
 
 
 class UnassignedCallObservation(BaseModel):
@@ -290,6 +309,9 @@ class VisionTelemetryBatch(BaseModel):
     observations: list[ZoneObservation] = Field(default_factory=list)
     unassigned_calls: list[UnassignedCallObservation] = Field(default_factory=list)
     attendance_observations: list[AttendanceObservation] = Field(default_factory=list)
+    exit_gate_configured: bool = False
+    departed_via_main_door_emp_ids: list[int] = Field(default_factory=list)
+    inner_room_emp_ids: list[int] = Field(default_factory=list)
     hardware: Optional[HardwareTelemetryPayload] = None
 
 
@@ -492,4 +514,5 @@ class AttendanceLogOut(BaseModel):
     total_break_minutes: float = 0.0
     match_confidence: float
     owner_notified: bool
+    current_activity: str = ""
     sessions: list[AttendanceSessionOut] = Field(default_factory=list)

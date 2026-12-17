@@ -50,6 +50,7 @@ class ActionEvaluation:
     two_hands_elevated: bool
     active_phone_use: bool = False
     active_grooming: bool = False
+    activity_tag: str = "Sitting"
     rejection_reason: Optional[str] = None
     pose_sequence: Optional[list[list[list[float]]]] = None
 
@@ -148,6 +149,9 @@ class ActionSequenceClassifier:
         action_confidence_threshold: float = 0.62,
         phone_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         laptop_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        book_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        keyboard_mouse_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        dishware_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         ignore_standing_veto: bool = False,
     ) -> ActionEvaluation:
         """
@@ -399,18 +403,33 @@ class ActionSequenceClassifier:
                 curr[w_idx, 1] < curr[sh_idx, 1] - min_lift_ratio * eff_torso_h and forearm_pointing_up
             )
 
-        at_laptop_desk = False
-        if laptop_boxes_norm:
-            lpad = min(0.025, max(0.01, eff_sh_w * 0.22))
+        def _wrists_near_boxes(
+            boxes: Optional[Sequence[tuple[float, float, float, float]]],
+            pad: float,
+        ) -> bool:
+            if not boxes:
+                return False
             for lw_i in (9, 10):
                 if curr[lw_i, 2] >= conf_th:
                     lwx, lwy = float(curr[lw_i, 0]), float(curr[lw_i, 1])
-                    for lx1, ly1, lx2, ly2 in laptop_boxes_norm:
-                        if (lx1 - lpad) <= lwx <= (lx2 + lpad) and (ly1 - lpad) <= lwy <= (ly2 + lpad):
-                            at_laptop_desk = True
-                            break
-                if at_laptop_desk:
-                    break
+                    for bx1, by1, bx2, by2 in boxes:
+                        if (bx1 - pad) <= lwx <= (bx2 + pad) and (by1 - pad) <= lwy <= (by2 + pad):
+                            return True
+            return False
+
+        workstation_boxes = list(laptop_boxes_norm or []) + list(keyboard_mouse_boxes_norm or [])
+        at_laptop_desk = _wrists_near_boxes(
+            workstation_boxes,
+            min(0.030, max(0.012, eff_sh_w * 0.25)),
+        )
+        near_book_or_notes = _wrists_near_boxes(
+            book_boxes_norm,
+            min(0.048, max(0.018, eff_sh_w * 0.36)),
+        )
+        near_dishware = _wrists_near_boxes(
+            dishware_boxes_norm,
+            min(0.045, max(0.016, eff_sh_w * 0.35)),
+        )
 
         # Detect two-hand texting/holding phone close together in front of chest/lap (vs wide keyboard typing)
         both_wrists_close = False
@@ -562,6 +581,25 @@ class ActionSequenceClassifier:
             top_conf = calling_prob
             seq_snapshot = np.round(resample_pose_sequence(arr), 5).tolist()
 
+        if is_waiter_call:
+            activity_tag = "Calling Waiter"
+        elif predicted_class == "standing_or_walking" and not ignore_standing_veto:
+            activity_tag = "Standing"
+        elif active_phone_use:
+            activity_tag = "Phone"
+        elif at_laptop_desk:
+            activity_tag = "Laptop Work"
+        elif near_book_or_notes:
+            activity_tag = "Reading/Writing"
+        elif near_dishware:
+            activity_tag = "Eating/Drinking"
+        elif active_grooming:
+            activity_tag = "Grooming"
+        elif predicted_class == "stretching":
+            activity_tag = "Stretching"
+        else:
+            activity_tag = "Sitting"
+
         return ActionEvaluation(
             predicted_class=predicted_class,
             confidence=round(top_conf, 4),
@@ -575,6 +613,7 @@ class ActionSequenceClassifier:
             two_hands_elevated=two_hands_elevated,
             active_phone_use=active_phone_use,
             active_grooming=active_grooming,
+            activity_tag=activity_tag,
             rejection_reason=rejection_reason,
             pose_sequence=seq_snapshot,
         )
@@ -594,6 +633,9 @@ class ActionSequenceClassifier:
         sequence_window_seconds: float = 2.5,
         phone_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         laptop_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        book_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        keyboard_mouse_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        dishware_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         ignore_standing_veto: bool = False,
         replace_last: bool = False,
     ) -> tuple[bool, ActionEvaluation]:
@@ -630,6 +672,9 @@ class ActionSequenceClassifier:
             action_confidence_threshold=action_confidence_threshold,
             phone_boxes_norm=phone_boxes_norm,
             laptop_boxes_norm=laptop_boxes_norm,
+            book_boxes_norm=book_boxes_norm,
+            keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
+            dishware_boxes_norm=dishware_boxes_norm,
             ignore_standing_veto=ignore_standing_veto,
         )
 
@@ -658,6 +703,9 @@ class ActionSequenceClassifier:
         sequence_window_seconds: float = 2.5,
         phone_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         laptop_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        book_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        keyboard_mouse_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        dishware_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
     ) -> Optional[ActionEvaluation]:
         """Re-evaluate buffered sequence without standing veto once seat posture is confirmed."""
         buf = self._buffers.get(track_id)
@@ -679,6 +727,9 @@ class ActionSequenceClassifier:
             action_confidence_threshold=action_confidence_threshold,
             phone_boxes_norm=phone_boxes_norm,
             laptop_boxes_norm=laptop_boxes_norm,
+            book_boxes_norm=book_boxes_norm,
+            keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
+            dishware_boxes_norm=dishware_boxes_norm,
             ignore_standing_veto=True,
         )
 

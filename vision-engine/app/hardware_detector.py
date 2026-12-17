@@ -44,6 +44,7 @@ class AdaptiveModelManager:
         self.hires_autodetect_model: Any = None
         self.hires_pose_model: Any = None
         self.yoloe_autodetect_model: Any = None
+        self.clutter_yoloe_model: Any = None
         self.fastsam_model: Any = None
         self._crop_pose_models: dict[int, Any] = {}
 
@@ -270,6 +271,17 @@ class AdaptiveModelManager:
         self.yoloe_autodetect_model = load_cached_yoloe_model(self.model_cache_dir)
         logger.info("YOLOE open-vocabulary furniture model ready (%s)", self.model_cache_dir)
         return self.yoloe_autodetect_model
+
+    def get_clutter_yoloe_model(self) -> Any:
+        """Lazy-load YOLOE-11s-seg with cached text embeddings for unworn clothes/clutter alerts."""
+        if self.clutter_yoloe_model is not None:
+            return self.clutter_yoloe_model
+
+        from app.furniture_vision import load_cached_clutter_yoloe_model
+
+        self.clutter_yoloe_model = load_cached_clutter_yoloe_model(self.model_cache_dir)
+        logger.info("YOLOE open-vocabulary clothes/clutter model ready (%s)", self.model_cache_dir)
+        return self.clutter_yoloe_model
 
     def get_fastsam_model(self) -> Any:
         """Lazy-load FastSAM-s.pt for 1-click Magic Snap segmentation in /calibrate."""

@@ -346,6 +346,30 @@ def test_kinematic_gaze_and_onnx_filtering(tmp_path):
     assert parul_res.active_phone_use is True
     assert parul_res.rejection_reason == "phone_call_ear_posture"
 
+    # 18. Rich multi-modal activity tags: Laptop Work, Reading/Writing (book), Eating/Drinking
+    typing_seq = _make_full_upper_seq("normal_sitting")
+    wx_t, wy_t = float(typing_seq[0, 9, 0]), float(typing_seq[0, 9, 1])
+    laptop_res = clf.classify_sequence(
+        typing_seq,
+        ignore_standing_veto=True,
+        laptop_boxes_norm=[(wx_t - 0.04, wy_t - 0.04, wx_t + 0.05, wy_t + 0.04)],
+    )
+    assert laptop_res.activity_tag == "Laptop Work"
+
+    book_res = clf.classify_sequence(
+        typing_seq,
+        ignore_standing_veto=True,
+        book_boxes_norm=[(wx_t - 0.04, wy_t - 0.04, wx_t + 0.05, wy_t + 0.04)],
+    )
+    assert book_res.activity_tag == "Reading/Writing"
+
+    cup_res = clf.classify_sequence(
+        typing_seq,
+        ignore_standing_veto=True,
+        dishware_boxes_norm=[(wx_t - 0.03, wy_t - 0.03, wx_t + 0.04, wy_t + 0.03)],
+    )
+    assert cup_res.activity_tag == "Eating/Drinking"
+
 
 def test_active_learning_false_alarm_retraining(tmp_path):
     onnx_file = tmp_path / "action_classifier_al.onnx"

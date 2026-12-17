@@ -19,6 +19,9 @@ from app.schemas import (
 )
 
 
+NON_OCCUPANCY_ZONE_TYPES = {"walkway", "entry_exit", "inner_door"}
+
+
 def zone_to_out(zone: Zone) -> ZoneOut:
     """Convert ORM Zone model to ZoneOut schema."""
     try:
@@ -41,8 +44,10 @@ def zone_to_out(zone: Zone) -> ZoneOut:
         last_staff_visit_at=zone.last_staff_visit_at,
         calling_since=zone.calling_since,
         dirty_since=zone.dirty_since,
+        clutter_since=zone.clutter_since,
         occupant_count=zone.occupant_count,
         dishware_count=zone.dishware_count,
+        clutter_count=int(getattr(zone, "clutter_count", 0) or 0),
         active_track_ids=track_ids,
         updated_at=zone.updated_at,
     )
@@ -73,6 +78,8 @@ def _resolve_active_alerts(
         )
         if calling_feedback_label and alert.event_type == "CALLING_WAITER":
             alert.feedback_label = calling_feedback_label
+    if active_alerts:
+        db.flush()
     return active_alerts
 
 
@@ -128,11 +135,69 @@ def apply_zone_observation(
     prev_state = zone.state
     prev_occ = zone.occupant_count
     prev_dish = zone.dishware_count
+    prev_clutter = int(getattr(zone, "clutter_count", 0) or 0)
     created_alerts: list[AlertEvent] = []
 
-    zone.occupant_count = obs.occupant_count
+    if zone.zone_type in NON_OCCUPANCY_ZONE_TYPES:
+        zone.occupant_count = 0
+        zone.dishware_count = 0
+        zone.clutter_count = 0
+        zone.active_track_ids_json = "[]"
+        zone.updated_at = now
+        return False, []
+
+    zone.occupant_count = 0 if zone.zone_type == "floor_display" else obs.occupant_count
     zone.dishware_count = obs.dishware_count
+    zone.clutter_count = int(getattr(obs, "clutter_count", 0) or 0)
     zone.active_track_ids_json = json.dumps(obs.active_track_ids)
+
+    # Track unattended folded/scattered clothes & clutter (default 10 minutes) across floor/desk/table zones
+    if zone.clutter_count > 0:
+        if zone.clutter_since is None:
+            zone.clutter_since = now
+        clutter_elapsed = (now - zone.clutter_since).total_seconds()
+        if clutter_elapsed >= float(getattr(settings, "clutter_alert_seconds", 600.0)):
+            mins = max(1, int(round(clutter_elapsed / 60.0)))
+            alert = _create_alert_if_missing(
+                db,
+                zone,
+                event_type="CLUTTER_ALERT",
+                severity="warning",
+                message=(
+                    f"Unattended folded/scattered clothes detected in {zone.name} "
+                    f"for {mins}+ min ({zone.clutter_count} item(s))."
+                ),
+                now=now,
+            )
+            if alert:
+                created_alerts.append(alert)
+            if zone.state == "EMPTY":
+                zone.state = "NEEDS_CLEANING"
+                zone.state_changed_at = now
+    else:
+        if zone.clutter_since is not None:
+            zone.clutter_since = None
+        _resolve_active_alerts(
+            db, zone.id, {"CLUTTER_ALERT"}, now, resolved_by="Area Cleared"
+        )
+
+    if zone.zone_type == "floor_display":
+        clutter_overdue = bool(
+            zone.clutter_count > 0
+            and zone.clutter_since is not None
+            and (now - zone.clutter_since).total_seconds() >= float(getattr(settings, "clutter_alert_seconds", 600.0))
+        )
+        zone.state = "NEEDS_CLEANING" if (clutter_overdue or zone.dishware_count > 0) else "EMPTY"
+        if zone.state != prev_state:
+            zone.state_changed_at = now
+        zone.updated_at = now
+        changed = (
+            zone.state != prev_state
+            or zone.clutter_count != prev_clutter
+            or zone.dishware_count != prev_dish
+            or len(created_alerts) > 0
+        )
+        return changed, created_alerts
 
     # Track staff attendance when staff approaches an occupied zone
     if obs.staff_present_near_zone and zone.state in {
@@ -234,9 +299,9 @@ def apply_zone_observation(
                 zone.dirty_since = None
 
         elif zone.state == "NEEDS_CLEANING":
-            if obs.dishware_count == 0:
+            if obs.dishware_count == 0 and zone.clutter_count == 0:
                 _resolve_active_alerts(
-                    db, zone.id, {"NEEDS_CLEANING"}, now, resolved_by="Table Cleared"
+                    db, zone.id, {"NEEDS_CLEANING", "CLUTTER_ALERT"}, now, resolved_by="Table Cleared"
                 )
                 zone.state = "EMPTY"
                 zone.state_changed_at = now
@@ -260,6 +325,7 @@ def apply_zone_observation(
         zone.state != prev_state
         or zone.occupant_count != prev_occ
         or zone.dishware_count != prev_dish
+        or zone.clutter_count != prev_clutter
         or len(created_alerts) > 0
     )
     return changed, created_alerts
@@ -288,7 +354,9 @@ def mark_zone_attended(
     if zone.state == "NEEDS_CLEANING":
         zone.state = "EMPTY"
         zone.dirty_since = None
+        zone.clutter_since = None
         zone.dishware_count = 0
+        zone.clutter_count = 0
     elif zone.state in {"CALLING_WAITER", "UNATTENDED_ALERT"}:
         zone.state = "OCCUPIED" if zone.occupant_count > 0 else "EMPTY"
         if not is_false_alarm:
@@ -341,7 +409,7 @@ def compute_daily_kpis(db: Session) -> KPIStatsOut:
         or 0
     )
 
-    zones = db.query(Zone).filter(Zone.zone_type != "walkway").all()
+    zones = db.query(Zone).filter(~Zone.zone_type.in_(list(NON_OCCUPANCY_ZONE_TYPES))).all()
     total_zones_count = len(zones)
     occupied_zones_count = sum(
         1 for z in zones if z.state in {"OCCUPIED", "CALLING_WAITER", "UNATTENDED_ALERT"}
@@ -487,6 +555,7 @@ def attendance_to_out(
         total_break_minutes=total_break_mins,
         match_confidence=round(log.match_confidence, 3),
         owner_notified=log.owner_notified,
+        current_activity=str(getattr(log, "current_activity", "") or ""),
         sessions=session_outs,
     )
 
@@ -498,6 +567,9 @@ def process_attendance_observations(
     settings: SystemSettings,
     now: Optional[datetime] = None,
     local_now_override: Optional[datetime] = None,
+    exit_gate_configured: bool = False,
+    departed_via_main_door_emp_ids: Optional[list[int]] = None,
+    inner_room_emp_ids: Optional[list[int]] = None,
 ) -> tuple[bool, list[AlertEvent]]:
     """Update daily employee/cleaning arrival, continuous presence, and automatic exit logs."""
     if not settings.attendance_enabled:
@@ -566,6 +638,7 @@ def process_attendance_observations(
                     late_minutes=late_mins,
                     match_confidence=float(obs.confidence),
                     owner_notified=bool(emp.notify_owner_on_arrival),
+                    current_activity=str(getattr(obs, "current_activity", "") or "")[:64],
                 )
                 db.add(log)
                 db.flush()
@@ -658,12 +731,18 @@ def process_attendance_observations(
                     changed = True
                 log.last_seen_at = now
                 log.camera_id = camera_id
+                log.last_departure_route = ""
+                if getattr(obs, "current_activity", ""):
+                    log.current_activity = str(obs.current_activity)[:64]
                 if float(obs.confidence) > log.match_confidence:
                     log.match_confidence = float(obs.confidence)
                 log.updated_at = now
 
-    # Check active present records for automatic exit after attendance_exit_grace_seconds
+    # Check active present records for automatic exit (door-aware when entry_exit gate is calibrated)
     exit_grace = max(5.0, float(settings.attendance_exit_grace_seconds))
+    inner_grace = max(exit_grace, float(getattr(settings, "inner_room_grace_seconds", 3600.0)))
+    main_door_set = set(departed_via_main_door_emp_ids or [])
+    inner_door_set = set(inner_room_emp_ids or [])
     present_rows = (
         db.query(AttendanceLog)
         .filter(
@@ -675,8 +754,20 @@ def process_attendance_observations(
     for row in present_rows:
         if row.employee_id in seen_emp_ids:
             continue
+        if exit_gate_configured:
+            if row.employee_id in main_door_set:
+                row.last_departure_route = "MAIN_EXIT"
+            elif row.employee_id in inner_door_set:
+                row.last_departure_route = "INNER_DOOR"
+            effective_grace = (
+                exit_grace
+                if row.last_departure_route == "MAIN_EXIT"
+                else inner_grace
+            )
+        else:
+            effective_grace = exit_grace
         absent_sec = (now - row.last_seen_at).total_seconds()
-        if absent_sec >= exit_grace:
+        if absent_sec >= effective_grace:
             row.accumulated_seconds += max(0.0, (row.last_seen_at - row.active_session_start).total_seconds())
             row.is_currently_present = False
             row.exit_at = row.last_seen_at
@@ -729,7 +820,7 @@ def process_unassigned_call_alerts(
         return []
     has_zones = (
         db.query(Zone.id)
-        .filter(Zone.camera_id == camera_id, Zone.zone_type != "walkway")
+        .filter(Zone.camera_id == camera_id, ~Zone.zone_type.in_(list(NON_OCCUPANCY_ZONE_TYPES)))
         .first()
         is not None
     )

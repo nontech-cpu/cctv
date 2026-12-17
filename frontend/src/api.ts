@@ -13,6 +13,7 @@ import type {
   RetrainActionResponse,
   SystemSettings,
   Zone,
+  ZoneType,
 } from "./types";
 
 function isLocalhostUrl(url: string): boolean {
@@ -156,7 +157,7 @@ export const api = {
   createZone: (data: {
     camera_id: number;
     name: string;
-    zone_type: "table" | "desk" | "walkway";
+    zone_type: ZoneType;
     points: [number, number][];
   }) =>
     request<Zone>("/api/zones", {
@@ -167,7 +168,7 @@ export const api = {
     zones: {
       camera_id: number;
       name: string;
-      zone_type: "table" | "desk" | "walkway";
+      zone_type: ZoneType;
       points: [number, number][];
     }[]
   ) =>
@@ -179,7 +180,7 @@ export const api = {
     id: number,
     data: {
       name?: string;
-      zone_type?: "table" | "desk" | "walkway";
+      zone_type?: ZoneType;
       points?: [number, number][];
     }
   ) =>

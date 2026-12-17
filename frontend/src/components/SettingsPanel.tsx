@@ -91,6 +91,12 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
         telegram_bot_token: form.telegram_bot_token,
         telegram_chat_id: form.telegram_chat_id,
         telegram_attendance_only: form.telegram_attendance_only,
+        door_proximity_margin: form.door_proximity_margin,
+        inner_room_grace_seconds: form.inner_room_grace_seconds,
+        enable_clutter_detection: form.enable_clutter_detection,
+        clutter_alert_seconds: form.clutter_alert_seconds,
+        clutter_confidence: form.clutter_confidence,
+        clutter_scan_interval_seconds: form.clutter_scan_interval_seconds,
       });
       setForm(updated);
       setStatusMsg(
@@ -603,6 +609,57 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                       </span>
                       <span className="block text-[11px] text-slate-500">
                         Continuously drains queued FFmpeg packets so live video stays locked to real-time motion
+                      </span>
+                    </label>
+                  </div>
+                  {numField(
+                    "Door Boundary Margin (0.02-0.25)",
+                    "door_proximity_margin",
+                    "0.01",
+                    "Proximity radius to detect leaving through calibrated Main Exit vs Inner Door (default 0.08)"
+                  )}
+                  {numField(
+                    "Inner-Room Absence Grace (s)",
+                    "inner_room_grace_seconds",
+                    "60",
+                    "Keeps employee marked IN when stepping into inner door or mid-room blindspot (default 3600s)"
+                  )}
+                  {numField(
+                    "Clothes Clutter Alert Delay (s)",
+                    "clutter_alert_seconds",
+                    "30",
+                    "Continuous time unattended folded/scattered clothes must stay before alerting (default 600s = 10m)"
+                  )}
+                  {numField(
+                    "Clutter Detection Confidence",
+                    "clutter_confidence",
+                    "0.02",
+                    "Open-vocabulary YOLOE threshold for folded/scattered clothes (default 0.28)"
+                  )}
+                  {numField(
+                    "Clutter Scan Interval (s)",
+                    "clutter_scan_interval_seconds",
+                    "1",
+                    "How often YOLOE checks floors/desks for clothes clutter (default 12s)"
+                  )}
+                  <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+                    <input
+                      id="clutter-detection-toggle"
+                      type="checkbox"
+                      checked={Boolean(form.enable_clutter_detection)}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, enable_clutter_detection: e.target.checked } : prev
+                        )
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <label htmlFor="clutter-detection-toggle" className="cursor-pointer">
+                      <span className="block text-xs font-medium text-slate-200">
+                        Enable Unattended Clothes &amp; Clutter Detection (Floor / Desk 10-Min Alert)
+                      </span>
+                      <span className="block text-[11px] text-slate-500">
+                        Uses YOLOE open-vocabulary garment recognition with person-wearer exclusion
                       </span>
                     </label>
                   </div>

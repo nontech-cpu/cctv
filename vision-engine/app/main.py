@@ -29,7 +29,11 @@ import websockets
 from app.camera_stream import CameraStream
 from app.config import get_vision_settings
 from app.face_attendance import FaceAttendanceMatcher
-from app.furniture_vision import extract_snap_candidates_from_frame, run_yoloe_furniture_boxes
+from app.furniture_vision import (
+    detect_unworn_clothes_clutter,
+    extract_snap_candidates_from_frame,
+    run_yoloe_furniture_boxes,
+)
 from app.hardware_detector import AdaptiveModelManager
 from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds, ZoneConfig
 
@@ -183,6 +187,12 @@ class VisionEngineService:
             ear_phone_clearance_ratio=float(s.get("ear_phone_clearance_ratio", 0.72)),
             live_stream_low_latency=bool(s.get("live_stream_low_latency", True)),
             rtsp_low_latency_drain=bool(s.get("rtsp_low_latency_drain", True)),
+            door_proximity_margin=float(s.get("door_proximity_margin", 0.08)),
+            inner_room_grace_seconds=float(s.get("inner_room_grace_seconds", 3600.0)),
+            enable_clutter_detection=bool(s.get("enable_clutter_detection", True)),
+            clutter_alert_seconds=float(s.get("clutter_alert_seconds", 600.0)),
+            clutter_confidence=float(s.get("clutter_confidence", 0.28)),
+            clutter_scan_interval_seconds=float(s.get("clutter_scan_interval_seconds", 12.0)),
         )
 
         # Ensure models are loaded/exported for current imgsz
@@ -514,6 +524,7 @@ class VisionEngineService:
         """Main CV loop running in a dedicated thread with configurable frame-skipping."""
         last_processed: dict[int, float] = {}
         last_det_run: dict[int, float] = {}
+        last_clutter_run: dict[int, float] = {}
         ema_fps = 0.0
         ema_latency_ms = 0.0
         last_hw_push = 0.0
@@ -599,6 +610,43 @@ class VisionEngineService:
                             verbose=False,
                         )
                         last_det_run[cid] = now
+
+                clutter_boxes: Optional[list[dict[str, Any]]] = None
+                has_clutter_targets = bool(
+                    analyzer is not None
+                    and any(
+                        z.zone_type not in {"walkway", "entry_exit", "inner_door"}
+                        for z in analyzer.zones
+                    )
+                )
+                if (
+                    thresholds.enable_clutter_detection
+                    and has_clutter_targets
+                    and (
+                        (cid not in last_clutter_run)
+                        or ((now - last_clutter_run[cid]) >= max(2.0, thresholds.clutter_scan_interval_seconds))
+                    )
+                ):
+                    try:
+                        with self._infer_lock:
+                            clutter_model = self.model_manager.get_clutter_yoloe_model()
+                            pose0 = pose_results[0] if pose_results else None
+                            p_boxes_px = (
+                                pose0.boxes.xyxy.cpu().numpy()
+                                if pose0 is not None and pose0.boxes is not None and len(pose0.boxes) > 0
+                                else None
+                            )
+                            clutter_boxes = detect_unworn_clothes_clutter(
+                                clutter_model,
+                                inf_frame,
+                                person_boxes_px=p_boxes_px,
+                                confidence=thresholds.clutter_confidence,
+                                imgsz=min(640, max(480, int(thresholds.inference_imgsz))),
+                            )
+                    except Exception as exc:
+                        logger.debug("Clutter YOLOE scan skipped on cam %d: %s", cid, exc)
+                        clutter_boxes = None
+                    last_clutter_run[cid] = now
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 inst_fps = 1000.0 / max(1.0, elapsed_ms)
                 ema_latency_ms = elapsed_ms if ema_latency_ms == 0 else (0.8 * ema_latency_ms + 0.2 * elapsed_ms)
@@ -794,6 +842,7 @@ class VisionEngineService:
                     hires_pose_fn=_hires_upper_pose_lookup if thresholds.enable_hires_call_fallback else None,
                     hires_person_pose_fn=_hires_person_pose_lookup if thresholds.enable_hires_call_fallback else None,
                     track_identities=prev_identities,
+                    clutter_boxes=clutter_boxes,
                 )
 
                 attendance_observations: list[dict[str, Any]] = []
@@ -803,6 +852,12 @@ class VisionEngineService:
                     self._face_futures.pop(cid, None)
                     try:
                         f_identities, f_att_obs, f_dirty = pending_future.result()
+                        act_by_tid = {
+                            int(p["tid"]): str(p.get("activity_tag") or "")
+                            for p in analyzer.last_overlay_persons
+                        }
+                        for att_item in f_att_obs:
+                            att_item["current_activity"] = act_by_tid.get(int(att_item.get("track_id", 0)), "")
                         attendance_observations = f_att_obs
                         if f_dirty:
                             self._sync_daily_caches_async(f_dirty)
@@ -854,6 +909,12 @@ class VisionEngineService:
                     m_face_win = int(thresholds.face_temporal_window)
                     m_stitch_win = float(thresholds.track_stitch_window_seconds)
                     m_stitch_thresh = float(thresholds.stitch_reid_threshold)
+                    m_door_margin = float(thresholds.door_proximity_margin)
+                    door_zones_snapshot = [
+                        {"zone_type": z.zone_type, "points": z.points}
+                        for z in analyzer.zones
+                        if z.zone_type in {"entry_exit", "inner_door"}
+                    ]
 
                     def _run_face_job(
                         fm=face_matcher,
@@ -875,6 +936,8 @@ class VisionEngineService:
                         ftw=m_face_win,
                         tsw=m_stitch_win,
                         srt=m_stitch_thresh,
+                        dz=door_zones_snapshot,
+                        dm=m_door_margin,
                     ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
                         ids_out, att_out = fm.identify_tracks(
                             raw_frame_bgr=fr,
@@ -895,10 +958,18 @@ class VisionEngineService:
                             face_temporal_window=ftw,
                             track_stitch_window_seconds=tsw,
                             stitch_reid_threshold=srt,
+                            door_zones=dz,
+                            door_proximity_margin=dm,
                         )
                         return ids_out, att_out, fm.pop_dirty_daily_caches()
 
                     self._face_futures[cid] = self._face_executor.submit(_run_face_job)
+
+                exit_gate_cfg = False
+                main_door_emps: list[int] = []
+                inner_room_emps: list[int] = []
+                if face_matcher is not None:
+                    exit_gate_cfg, main_door_emps, inner_room_emps = face_matcher.get_departure_summary()
 
                 hw = self.model_manager.collect_hardware_stats(
                     fps=ema_fps,
@@ -913,6 +984,9 @@ class VisionEngineService:
                     "observations": observations,
                     "unassigned_calls": analyzer.last_unassigned_calls,
                     "attendance_observations": attendance_observations,
+                    "exit_gate_configured": exit_gate_cfg,
+                    "departed_via_main_door_emp_ids": main_door_emps,
+                    "inner_room_emp_ids": inner_room_emps,
                     "hardware": hw,
                 }
                 if self._ws_send_queue is not None:

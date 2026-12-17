@@ -98,6 +98,12 @@ class DynamicThresholds:
     ear_phone_clearance_ratio: float = 0.72
     live_stream_low_latency: bool = True
     rtsp_low_latency_drain: bool = True
+    door_proximity_margin: float = 0.08
+    inner_room_grace_seconds: float = 3600.0
+    enable_clutter_detection: bool = True
+    clutter_alert_seconds: float = 600.0
+    clutter_confidence: float = 0.28
+    clutter_scan_interval_seconds: float = 12.0
 
 
 @dataclass
@@ -280,6 +286,8 @@ class CameraZoneAnalyzer:
         self._zone_last_occupant_count: dict[int, int] = {}
         self._zone_cooldown_until: dict[int, float] = {}
         self._last_dishware_counts: dict[int, int] = {}
+        self._last_clutter_counts: dict[int, int] = {}
+        self.last_clutter_boxes: list[dict[str, Any]] = []
         self._empty_zone_patches: dict[int, np.ndarray] = {}
         self._last_zone_bg_update: dict[int, float] = {}
         self._zone_empty_since: dict[int, float] = {}
@@ -796,6 +804,7 @@ class CameraZoneAnalyzer:
             Callable[[tuple[float, float, float, float]], Optional[tuple[np.ndarray, np.ndarray]]]
         ] = None,
         track_identities: Optional[dict[int, dict[str, Any]]] = None,
+        clutter_boxes: Optional[list[dict[str, Any]]] = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Run tracking, anti-false-positive rules, and dishware counts for all zones in this camera.
 
@@ -813,13 +822,25 @@ class CameraZoneAnalyzer:
         self._ensure_polygon_zones(frame_w, frame_h)
 
         walkway_zones = [z for z in self.zones if z.zone_type == "walkway"]
-        seat_zones = [z for z in self.zones if z.zone_type != "walkway"]
+        door_zones = [z for z in self.zones if z.zone_type in {"entry_exit", "inner_door"}]
+        seat_zones = [
+            z
+            for z in self.zones
+            if z.zone_type not in {"walkway", "entry_exit", "inner_door", "floor_display"}
+        ]
+        _non_seat_zone_types = {"walkway", "entry_exit", "inner_door"}
 
-        # 1. Extract dishware, phone boxes (COCO 67), bag boxes (24/26/28) & ROI-boosted person object detections
+        if clutter_boxes is not None:
+            self.last_clutter_boxes = list(clutter_boxes)
+
+        # 1. Extract dishware, workstation props (laptop 63, mouse 64, keyboard 66, book 73), phones (67) & bags
         dishware_sv = sv.Detections.empty()
         obj_person_sv = sv.Detections.empty()
         phone_boxes_norm: list[tuple[float, float, float, float]] = []
         laptop_boxes_norm: list[tuple[float, float, float, float]] = []
+        keyboard_mouse_boxes_norm: list[tuple[float, float, float, float]] = []
+        book_boxes_norm: list[tuple[float, float, float, float]] = []
+        dishware_boxes_norm: list[tuple[float, float, float, float]] = []
         bag_boxes_px: list[np.ndarray] = []
         bag_centers_norm: list[tuple[float, float]] = []
         if detect_result is not None and detect_result.boxes is not None and len(detect_result.boxes) > 0:
@@ -829,17 +850,31 @@ class CameraZoneAnalyzer:
             )
             conf_mask = sv_det.confidence >= thresholds.object_confidence
             dishware_sv = sv_det[class_mask & conf_mask]
-
-            laptop_mask = (sv_det.class_id == 63) & (sv_det.confidence >= 0.25)
-            for l_box in sv_det[laptop_mask].xyxy:
-                laptop_boxes_norm.append(
+            for d_box in dishware_sv.xyxy:
+                dishware_boxes_norm.append(
                     (
-                        float(l_box[0]) / max(1, frame_w),
-                        float(l_box[1]) / max(1, frame_h),
-                        float(l_box[2]) / max(1, frame_w),
-                        float(l_box[3]) / max(1, frame_h),
+                        float(d_box[0]) / max(1, frame_w),
+                        float(d_box[1]) / max(1, frame_h),
+                        float(d_box[2]) / max(1, frame_w),
+                        float(d_box[3]) / max(1, frame_h),
                     )
                 )
+
+            def _extract_cls_norms(cls_ids: tuple[int, ...], min_conf: float) -> list[tuple[float, float, float, float]]:
+                cmask = np.isin(sv_det.class_id, list(cls_ids)) & (sv_det.confidence >= min_conf)
+                return [
+                    (
+                        float(bx[0]) / max(1, frame_w),
+                        float(bx[1]) / max(1, frame_h),
+                        float(bx[2]) / max(1, frame_w),
+                        float(bx[3]) / max(1, frame_h),
+                    )
+                    for bx in sv_det[cmask].xyxy
+                ]
+
+            laptop_boxes_norm = _extract_cls_norms((63,), 0.25)
+            keyboard_mouse_boxes_norm = _extract_cls_norms((64, 66), 0.22)
+            book_boxes_norm = _extract_cls_norms((73,), 0.22)
 
             phone_mask = (sv_det.class_id == 67) & (sv_det.confidence >= 0.18)
             for p_box in sv_det[phone_mask].xyxy:
@@ -1148,6 +1183,9 @@ class CameraZoneAnalyzer:
         person_pose_sequences: dict[int, Optional[list[list[list[float]]]]] = {}
         person_action_label: dict[int, str] = {}
         person_action_is_call: dict[int, bool] = {}
+        person_activity_tag: dict[int, str] = {}
+        person_looking_down: dict[int, bool] = {}
+        person_travel_span: dict[int, float] = {}
         hires_crops_this_frame = 0
 
         for tid, bbox, kps in tracked_persons:
@@ -1226,6 +1264,9 @@ class CameraZoneAnalyzer:
                     sequence_window_frames=thresholds.sequence_window_frames,
                     phone_boxes_norm=phone_boxes_norm,
                     laptop_boxes_norm=laptop_boxes_norm,
+                    book_boxes_norm=book_boxes_norm,
+                    keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
+                    dishware_boxes_norm=dishware_boxes_norm,
                 )
                 standing_predicted = (
                     action_eval.predicted_class == "standing_or_walking"
@@ -1274,6 +1315,9 @@ class CameraZoneAnalyzer:
                     sequence_window_frames=thresholds.sequence_window_frames,
                     phone_boxes_norm=phone_boxes_norm,
                     laptop_boxes_norm=laptop_boxes_norm,
+                    book_boxes_norm=book_boxes_norm,
+                    keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
+                    dishware_boxes_norm=dishware_boxes_norm,
                 )
                 if seated_recheck is not None:
                     action_eval = seated_recheck
@@ -1453,6 +1497,9 @@ class CameraZoneAnalyzer:
                             sequence_window_frames=thresholds.sequence_window_frames,
                             phone_boxes_norm=phone_boxes_norm,
                             laptop_boxes_norm=laptop_boxes_norm,
+                            book_boxes_norm=book_boxes_norm,
+                            keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
+                            dishware_boxes_norm=dishware_boxes_norm,
                             ignore_standing_veto=True,
                             replace_last=True,
                         )
@@ -1461,47 +1508,79 @@ class CameraZoneAnalyzer:
                             kps = best_hi_kps
 
             person_zones_inside[tid] = inside_ids
+            person_looking_down[tid] = bool(action_eval and action_eval.looking_down)
+            person_travel_span[tid] = recent_travel_span
 
-            if action_eval is not None and is_sitting and not hist.is_staff:
-                person_hand_raised[tid] = action_eval.is_waiter_call
-                person_pose_sequences[tid] = action_eval.pose_sequence
-                person_action_is_call[tid] = action_eval.is_waiter_call
+            if action_eval is not None and is_sitting:
+                person_hand_raised[tid] = (False if hist.is_staff else action_eval.is_waiter_call)
+                person_pose_sequences[tid] = (None if hist.is_staff else action_eval.pose_sequence)
+                person_action_is_call[tid] = (False if hist.is_staff else action_eval.is_waiter_call)
                 pct = int(round(action_eval.confidence * 100))
-                if action_eval.predicted_class == "calling_waiter":
+                tag = action_eval.activity_tag or "Sitting"
+                if hist.is_staff and tag == "Calling Waiter":
+                    tag = "Sitting"
+                    person_action_is_call[tid] = False
+                person_activity_tag[tid] = tag
+                if tag == "Calling Waiter":
                     person_action_label[tid] = f"Calling Waiter ({pct}%)"
-                elif action_eval.active_phone_use:
-                    person_action_label[tid] = f"Phone ({pct}%)"
-                elif action_eval.active_grooming:
-                    person_action_label[tid] = f"Grooming ({pct}%)"
-                elif action_eval.predicted_class == "stretching":
-                    person_action_label[tid] = f"Stretching ({pct}%)"
-                else:
+                elif tag == "Sitting":
                     sit_prob = max(0.65, 1.0 - action_eval.probabilities.get("standing_or_walking", 0.0))
                     sit_pct = int(round(sit_prob * 100))
                     person_action_label[tid] = f"Sitting ({sit_pct}%)"
+                else:
+                    person_action_label[tid] = f"{tag} ({pct}%)"
             else:
                 person_hand_raised[tid] = False
                 person_pose_sequences[tid] = None
                 person_action_is_call[tid] = False
                 if hist.is_staff:
-                    person_action_label[tid] = "Staff"
+                    person_activity_tag[tid] = "Walking" if recent_travel_span >= 0.07 else "Staff"
+                    person_action_label[tid] = "Walking | Staff" if recent_travel_span >= 0.07 else "Staff"
                 elif in_walkway:
-                    person_action_label[tid] = "Walkway"
+                    person_activity_tag[tid] = "Walking" if recent_travel_span >= 0.07 else "Walkway"
+                    person_action_label[tid] = "Walking" if recent_travel_span >= 0.07 else "Walkway"
                 elif not is_sitting:
-                    if action_eval is not None:
+                    if recent_travel_span >= 0.08:
+                        person_activity_tag[tid] = "Walking"
+                        person_action_label[tid] = "Walking"
+                    elif action_eval is not None:
                         bw_p = max(1.0, float(bbox[2] - bbox[0]))
                         bh_p = max(1.0, float(bbox[3] - bbox[1]))
                         asp_p = bh_p / bw_p
                         raw_stand = float(action_eval.probabilities.get("standing_or_walking", 0.0))
                         est_stand = min(0.96, max(0.62, 0.58 + (asp_p - 1.45) * 0.55))
                         pct = int(round(max(raw_stand, est_stand) * 100))
+                        person_activity_tag[tid] = "Standing"
                         person_action_label[tid] = f"Standing ({pct}%)"
                     else:
+                        person_activity_tag[tid] = "Standing"
                         person_action_label[tid] = "Standing"
                 elif kps is None:
+                    person_activity_tag[tid] = "Sitting"
                     person_action_label[tid] = "Sitting (Occluded)"
                 else:
+                    person_activity_tag[tid] = "Sitting"
                     person_action_label[tid] = "Sitting"
+
+        # Smart multi-person Discussion / Talking enrichment (zero hardcoding):
+        # nearby upright tracks not focused on a device/book/call -> Talking
+        idle_for_talk = [
+            tid
+            for tid, _, _ in tracked_persons
+            if person_activity_tag.get(tid) in {"Sitting", "Standing"}
+            and not person_looking_down.get(tid, False)
+            and tid in person_torso_norm
+        ]
+        for idx_a, tid_a in enumerate(idle_for_talk):
+            ta = person_torso_norm[tid_a]
+            for tid_b in idle_for_talk[idx_a + 1 :]:
+                tb = person_torso_norm[tid_b]
+                if math.hypot(ta[0] - tb[0], ta[1] - tb[1]) <= 0.19:
+                    person_activity_tag[tid_a] = "Talking"
+                    person_activity_tag[tid_b] = "Talking"
+                    person_action_label[tid_a] = "Talking"
+                    person_action_label[tid_b] = "Talking"
+                    break
 
         # Prune stale tracker histories (> 2 minutes unseen)
         active_tids = {tid for tid, _, _ in tracked_persons}
@@ -1560,7 +1639,7 @@ class CameraZoneAnalyzer:
         dwell_reset_grace = max(grace_seconds, thresholds.dwell_reset_grace_seconds)
 
         for z in self.zones:
-            if z.zone_type == "walkway":
+            if z.zone_type in _non_seat_zone_types:
                 observations.append(
                     {
                         "zone_id": z.id,
@@ -1569,6 +1648,46 @@ class CameraZoneAnalyzer:
                         "hand_raise_confirmed": False,
                         "staff_present_near_zone": False,
                         "dishware_count": 0,
+                        "clutter_count": 0,
+                        "active_track_ids": [],
+                        "pose_sequence": None,
+                    }
+                )
+                continue
+
+            if clutter_boxes is not None:
+                c_count = sum(
+                    1
+                    for cb in clutter_boxes
+                    if self._point_in_normalized_polygon(
+                        (float(cb["cx"]), float(cb["cy"])),
+                        z.points,
+                        padding_ratio=0.02,
+                    )
+                )
+                self._last_clutter_counts[z.id] = c_count
+            else:
+                c_count = self._last_clutter_counts.get(z.id, 0)
+
+            if z.zone_type == "floor_display":
+                d_count_floor = 0
+                if detect_result is not None:
+                    poly_zone = self._dishware_zones.get(z.id)
+                    if poly_zone is not None and len(dishware_sv) > 0:
+                        in_zone_mask = poly_zone.trigger(detections=dishware_sv)
+                        d_count_floor = int(np.sum(in_zone_mask))
+                    self._last_dishware_counts[z.id] = d_count_floor
+                else:
+                    d_count_floor = self._last_dishware_counts.get(z.id, 0)
+                observations.append(
+                    {
+                        "zone_id": z.id,
+                        "occupied_confirmed": False,
+                        "occupant_count": 0,
+                        "hand_raise_confirmed": False,
+                        "staff_present_near_zone": False,
+                        "dishware_count": d_count_floor,
+                        "clutter_count": c_count,
                         "active_track_ids": [],
                         "pose_sequence": None,
                     }
@@ -1799,6 +1918,7 @@ class CameraZoneAnalyzer:
                     "hand_raise_confirmed": hand_raise_confirmed,
                     "staff_present_near_zone": staff_near,
                     "dishware_count": dishware_count,
+                    "clutter_count": c_count,
                     "active_track_ids": zone_occupant_ids,
                     "pose_sequence": winning_pose_sequence,
                 }
@@ -1843,6 +1963,7 @@ class CameraZoneAnalyzer:
                     "employee_name": ident.get("name") if ident else None,
                     "employee_role": ident.get("role") if ident else None,
                     "action_label": person_action_label.get(tid, "Sitting"),
+                    "activity_tag": person_activity_tag.get(tid, "Sitting"),
                     "action_is_call": person_action_is_call.get(tid, False),
                     "kps_norm": kps_norm,
                 }
@@ -1944,21 +2065,44 @@ class CameraZoneAnalyzer:
         for z in self.zones:
             if len(z.points) < 3:
                 continue
-            color = (0, 165, 255) if z.zone_type == "walkway" else state_bgr.get(z.state, (168, 148, 130))
+            if z.zone_type == "walkway":
+                color = (0, 165, 255)
+            elif z.zone_type == "entry_exit":
+                color = (80, 210, 110)
+            elif z.zone_type == "inner_door":
+                color = (180, 130, 240)
+            elif z.zone_type == "floor_display":
+                color = (30, 160, 255) if self._last_clutter_counts.get(z.id, 0) > 0 else (180, 165, 110)
+            else:
+                color = state_bgr.get(z.state, (168, 148, 130))
             pts = np.array(
                 [[int(round(px * w)), int(round(py * h))] for px, py in z.points],
                 dtype=np.int32,
             )
-            thickness = 2 if z.state in {"CALLING_WAITER", "UNATTENDED_ALERT"} else 1
+            thickness = 2 if (z.state in {"CALLING_WAITER", "UNATTENDED_ALERT"} or z.zone_type in {"entry_exit", "inner_door"}) else 1
             cv2.polylines(out, [pts], isClosed=True, color=color, thickness=thickness, lineType=cv2.LINE_AA)
             min_x = int(pts[:, 0].min())
             min_y = int(pts[:, 1].min())
-            tag = (
-                f"{z.name} WALK"
-                if z.zone_type == "walkway"
-                else f"{z.name}: {short_state.get(z.state, z.state)}"
-            )
+            if z.zone_type == "walkway":
+                tag = f"{z.name} WALK"
+            elif z.zone_type == "entry_exit":
+                tag = f"{z.name} MAIN DOOR"
+            elif z.zone_type == "inner_door":
+                tag = f"{z.name} INNER DOOR"
+            elif z.zone_type == "floor_display":
+                c_cnt = self._last_clutter_counts.get(z.id, 0)
+                tag = f"{z.name}: CLUTTER ({c_cnt})" if c_cnt > 0 else f"{z.name}: FLOOR"
+            else:
+                tag = f"{z.name}: {short_state.get(z.state, z.state)}"
             _place_pill(min_x + 4, min_y + 4, tag, color, font_scale=0.40)
+
+        for cb in self.last_clutter_boxes:
+            cx1 = max(2, int(round(float(cb["x1"]) * w)))
+            cy1 = max(2, int(round(float(cb["y1"]) * h)))
+            cx2 = min(w - 2, int(round(float(cb["x2"]) * w)))
+            cy2 = min(h - 2, int(round(float(cb["y2"]) * h)))
+            cv2.rectangle(out, (cx1, cy1), (cx2, cy2), (0, 140, 255), 2, cv2.LINE_AA)
+            _place_pill(cx1, max(4, cy1 - 18), f"Clothes: {cb.get('label', 'clutter')}", (0, 140, 255), font_scale=0.36)
 
         # 2. Clean corner-bracket person reticles & collision-free status tags
         skeleton_edges = (

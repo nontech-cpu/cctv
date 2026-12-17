@@ -172,6 +172,9 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
         observations=batch.attendance_observations,
         settings=settings_row,
         now=now,
+        exit_gate_configured=bool(batch.exit_gate_configured),
+        departed_via_main_door_emp_ids=batch.departed_via_main_door_emp_ids,
+        inner_room_emp_ids=batch.inner_room_emp_ids,
     )
     for alert in att_alerts:
         new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))

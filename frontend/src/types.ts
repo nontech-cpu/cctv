@@ -63,8 +63,22 @@ export interface SystemSettings {
   telegram_bot_token: string;
   telegram_chat_id: string;
   telegram_attendance_only: boolean;
+  door_proximity_margin: number;
+  inner_room_grace_seconds: number;
+  enable_clutter_detection: boolean;
+  clutter_alert_seconds: number;
+  clutter_confidence: number;
+  clutter_scan_interval_seconds: number;
   updated_at: string;
 }
+
+export type ZoneType =
+  | "table"
+  | "desk"
+  | "walkway"
+  | "entry_exit"
+  | "inner_door"
+  | "floor_display";
 
 export interface Camera {
   id: number;
@@ -80,7 +94,7 @@ export interface Zone {
   id: number;
   camera_id: number;
   name: string;
-  zone_type: "table" | "desk" | "walkway";
+  zone_type: ZoneType;
   points: [number, number][];
   state: ZoneState;
   state_changed_at: string;
@@ -88,8 +102,10 @@ export interface Zone {
   last_staff_visit_at: string | null;
   calling_since: string | null;
   dirty_since: string | null;
+  clutter_since?: string | null;
   occupant_count: number;
   dishware_count: number;
+  clutter_count?: number;
   active_track_ids: number[];
   updated_at: string;
 }
@@ -231,5 +247,6 @@ export interface AttendanceLog {
   total_break_minutes: number;
   match_confidence: number;
   owner_notified: boolean;
+  current_activity?: string;
   sessions: AttendanceSession[];
 }

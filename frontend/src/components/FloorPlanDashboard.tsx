@@ -252,7 +252,7 @@ export function FloorPlanDashboard({
     selectedCamId === "all"
       ? zones
       : zones.filter((z) => z.camera_id === selectedCamId)
-  ).filter((z) => z.zone_type !== "walkway");
+  ).filter((z) => !["walkway", "entry_exit", "inner_door"].includes(z.zone_type));
 
   const cameraMap = new Map(cameras.map((c) => [c.id, c]));
 
@@ -509,11 +509,13 @@ export function FloorPlanDashboard({
                         </div>
                         <div className="rounded-lg bg-slate-950/60 px-2.5 py-1.5">
                           <div className="text-[10px] text-slate-500">
-                            Dishware
+                            {zone.zone_type === "floor_display" || (zone.clutter_count ?? 0) > 0
+                              ? "Clutter / Props"
+                              : "Dishware"}
                           </div>
                           <div className="flex items-center gap-1 font-semibold text-white">
                             <Coffee className="h-3 w-3 text-amber-400" />
-                            {zone.dishware_count}
+                            {zone.dishware_count + (zone.clutter_count ?? 0)}
                           </div>
                         </div>
                         <div className="rounded-lg bg-slate-950/60 px-2.5 py-1.5">

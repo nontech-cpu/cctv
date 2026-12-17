@@ -95,6 +95,12 @@ def _ensure_settings_columns() -> None:
         "telegram_bot_token": "ALTER TABLE system_settings ADD COLUMN telegram_bot_token VARCHAR(256) NOT NULL DEFAULT ''",
         "telegram_chat_id": "ALTER TABLE system_settings ADD COLUMN telegram_chat_id VARCHAR(64) NOT NULL DEFAULT ''",
         "telegram_attendance_only": "ALTER TABLE system_settings ADD COLUMN telegram_attendance_only BOOLEAN NOT NULL DEFAULT 1",
+        "door_proximity_margin": "ALTER TABLE system_settings ADD COLUMN door_proximity_margin FLOAT NOT NULL DEFAULT 0.08",
+        "inner_room_grace_seconds": "ALTER TABLE system_settings ADD COLUMN inner_room_grace_seconds FLOAT NOT NULL DEFAULT 3600.0",
+        "enable_clutter_detection": "ALTER TABLE system_settings ADD COLUMN enable_clutter_detection BOOLEAN NOT NULL DEFAULT 1",
+        "clutter_alert_seconds": "ALTER TABLE system_settings ADD COLUMN clutter_alert_seconds FLOAT NOT NULL DEFAULT 600.0",
+        "clutter_confidence": "ALTER TABLE system_settings ADD COLUMN clutter_confidence FLOAT NOT NULL DEFAULT 0.28",
+        "clutter_scan_interval_seconds": "ALTER TABLE system_settings ADD COLUMN clutter_scan_interval_seconds FLOAT NOT NULL DEFAULT 12.0",
     }
     with engine.begin() as conn:
         for col_name, ddl in migrations.items():
@@ -159,6 +165,20 @@ def _ensure_settings_columns() -> None:
                 "WHERE ABS(body_reid_margin - 0.10) < 0.001"
             )
         )
+
+        if "zones" in inspector.get_table_names():
+            zone_cols = {col["name"] for col in inspector.get_columns("zones")}
+            if "clutter_since" not in zone_cols:
+                conn.execute(text("ALTER TABLE zones ADD COLUMN clutter_since DATETIME"))
+            if "clutter_count" not in zone_cols:
+                conn.execute(text("ALTER TABLE zones ADD COLUMN clutter_count INTEGER NOT NULL DEFAULT 0"))
+
+        if "attendance_logs" in inspector.get_table_names():
+            att_cols = {col["name"] for col in inspector.get_columns("attendance_logs")}
+            if "last_departure_route" not in att_cols:
+                conn.execute(text("ALTER TABLE attendance_logs ADD COLUMN last_departure_route VARCHAR(32) NOT NULL DEFAULT ''"))
+            if "current_activity" not in att_cols:
+                conn.execute(text("ALTER TABLE attendance_logs ADD COLUMN current_activity VARCHAR(64) NOT NULL DEFAULT ''"))
 
         if "alert_events" in inspector.get_table_names():
             alert_cols_meta = {col["name"]: col for col in inspector.get_columns("alert_events")}

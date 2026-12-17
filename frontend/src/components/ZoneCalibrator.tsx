@@ -17,7 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
-import type { AutoDetectMode, Camera, Zone } from "../types";
+import type { AutoDetectMode, Camera, Zone, ZoneType } from "../types";
 
 interface Props {
   cameras: Camera[];
@@ -28,7 +28,7 @@ interface Props {
 interface DraftZone {
   tempId: string;
   name: string;
-  zone_type: "table" | "desk" | "walkway";
+  zone_type: ZoneType;
   points: [number, number][];
   origin: "manual" | "auto";
   sourceLabel: string;
@@ -111,9 +111,7 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
 
   const [draftZones, setDraftZones] = useState<DraftZone[]>([]);
   const [savedNameEdits, setSavedNameEdits] = useState<Record<number, string>>({});
-  const [savedTypeEdits, setSavedTypeEdits] = useState<
-    Record<number, "table" | "desk" | "walkway">
-  >({});
+  const [savedTypeEdits, setSavedTypeEdits] = useState<Record<number, ZoneType>>({});
   const [savedPointsEdits, setSavedPointsEdits] = useState<
     Record<number, [number, number][]>
   >({});
@@ -319,25 +317,54 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
       );
     }
 
-    // 1. Saved zones (solid emerald for tables/desks, orange dashed for walkways)
     for (const z of cameraZones) {
       const isSelected =
         selectedTarget?.kind === "saved" && selectedTarget.id === z.id;
       const pts = savedPointsEdits[z.id] ?? z.points;
       const effType = savedTypeEdits[z.id] ?? z.zone_type;
-      const isWalkway = effType === "walkway";
+      const baseName = savedNameEdits[z.id] ?? z.name;
+      const zoneStyleMap: Record<
+        string,
+        { fill: string; stroke: string; tag: string; dashed: boolean; labelBg?: string }
+      > = {
+        walkway: {
+          fill: "rgba(249, 115, 22, 0.16)",
+          stroke: "#f97316",
+          tag: `${baseName} [Walkway]`,
+          dashed: !isSelected,
+          labelBg: "rgba(124, 45, 18, 0.90)",
+        },
+        entry_exit: {
+          fill: "rgba(34, 197, 94, 0.18)",
+          stroke: "#22c55e",
+          tag: `${baseName} [Main Door]`,
+          dashed: !isSelected,
+          labelBg: "rgba(20, 83, 45, 0.92)",
+        },
+        inner_door: {
+          fill: "rgba(168, 85, 247, 0.18)",
+          stroke: "#a855f7",
+          tag: `${baseName} [Inner Door]`,
+          dashed: !isSelected,
+          labelBg: "rgba(88, 28, 135, 0.92)",
+        },
+        floor_display: {
+          fill: "rgba(14, 165, 233, 0.18)",
+          stroke: "#0ea5e9",
+          tag: `${baseName} [Floor/Clothes]`,
+          dashed: !isSelected,
+          labelBg: "rgba(12, 74, 110, 0.92)",
+        },
+      };
+      const customStyle = zoneStyleMap[effType];
       drawPolygonShape(ctx, pts, w, h, {
-        fill: isWalkway
-          ? "rgba(249, 115, 22, 0.16)"
-          : isSelected
-          ? "rgba(16, 185, 129, 0.30)"
-          : "rgba(16, 185, 129, 0.20)",
-        stroke: isWalkway ? "#f97316" : "#10b981",
-        label: isWalkway
-          ? `${savedNameEdits[z.id] ?? z.name} [Walkway]`
-          : savedNameEdits[z.id] ?? z.name,
-        dashed: isWalkway && !isSelected,
-        labelBg: isWalkway ? "rgba(124, 45, 18, 0.90)" : undefined,
+        fill:
+          customStyle?.fill ??
+          (isSelected ? "rgba(16, 185, 129, 0.30)" : "rgba(16, 185, 129, 0.20)"),
+        stroke: customStyle?.stroke ?? "#10b981",
+        label: customStyle?.tag ?? baseName,
+        dashed: customStyle?.dashed ?? false,
+        labelBg: customStyle?.labelBg,
         selected: isSelected,
       });
     }
@@ -1299,10 +1326,7 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
                                 item.tempId === d.tempId
                                   ? {
                                       ...item,
-                                      zone_type: e.target.value as
-                                        | "table"
-                                        | "desk"
-                                        | "walkway",
+                                      zone_type: e.target.value as ZoneType,
                                     }
                                   : item
                               )
@@ -1313,6 +1337,9 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
                           <option value="table">Table</option>
                           <option value="desk">Desk</option>
                           <option value="walkway">Walkway (No-Sit)</option>
+                          <option value="entry_exit">Main Exit Door (Brown Gate)</option>
+                          <option value="inner_door">Inner Office Door (No Exit)</option>
+                          <option value="floor_display">Floor / Display (Clothes Clutter)</option>
                         </select>
                         <button
                           type="button"
@@ -1401,10 +1428,7 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
                             onChange={(e) =>
                               setSavedTypeEdits((prev) => ({
                                 ...prev,
-                                [z.id]: e.target.value as
-                                  | "table"
-                                  | "desk"
-                                  | "walkway",
+                                [z.id]: e.target.value as ZoneType,
                               }))
                             }
                             className="rounded border border-slate-800 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-300 focus:outline-none"
@@ -1412,6 +1436,9 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
                             <option value="table">Table</option>
                             <option value="desk">Desk</option>
                             <option value="walkway">Walkway</option>
+                            <option value="entry_exit">Main Exit Door</option>
+                            <option value="inner_door">Inner Room Door</option>
+                            <option value="floor_display">Floor / Clothes</option>
                           </select>
                         </div>
                         <div className="text-[10px] text-slate-500">

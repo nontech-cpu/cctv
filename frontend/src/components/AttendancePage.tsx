@@ -476,12 +476,19 @@ export function AttendancePage({ attendanceVersion }: Props) {
                             {formatUtcToLocalTime(row.first_seen_at)}
                           </td>
                           <td className="py-3 px-3">
-                            {row.is_currently_present ? (
+                                {row.is_currently_present ? (
                               <div>
                                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
                                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
                                   Inside Now
                                 </span>
+                                {row.current_activity && (
+                                  <div className="mt-1">
+                                    <span className="inline-block rounded bg-sky-500/15 border border-sky-500/30 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                      {row.current_activity}
+                                    </span>
+                                  </div>
+                                )}
                                 {row.last_completed_out_at && (
                                   <div className="mt-0.5 text-[11px] text-amber-300/90">
                                     Last Out {formatUtcToLocalTime(row.last_completed_out_at)}

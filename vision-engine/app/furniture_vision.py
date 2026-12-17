@@ -14,10 +14,22 @@ DINING_TABLE_CLASS_ID = 60
 
 YOLOE_MODEL_NAME = "yoloe-11s-seg.pt"
 YOLOE_PE_CACHE_NAME = "yoloe_furniture_pe.pt"
+YOLOE_CLUTTER_PE_CACHE_NAME = "yoloe_clutter_pe.pt"
 FASTSAM_MODEL_NAME = "FastSAM-s.pt"
 
 YOLOE_TABLE_PROMPTS = {"dining table", "wooden table", "office desk"}
 YOLOE_SEAT_PROMPTS = {"chair", "office chair", "wooden chair", "stool", "bean bag"}
+YOLOE_CLUTTER_PROMPTS = [
+    "folded clothes",
+    "pile of clothes",
+    "scattered clothes",
+    "shirt",
+    "t-shirt",
+    "jeans",
+    "trousers",
+    "garment",
+    "towel",
+]
 YOLOE_ALL_PROMPTS = [
     "dining table",
     "wooden table",
@@ -31,30 +43,133 @@ YOLOE_ALL_PROMPTS = [
 ]
 
 
-def load_cached_yoloe_model(model_cache_dir: Path) -> Any:
+def _load_cached_yoloe_with_prompts(
+    model_cache_dir: Path,
+    pe_filename: str,
+    prompts: list[str],
+) -> Any:
     """Load YOLOE-11s-seg with cached ~20KB text embeddings for instant zero-CLIP startup."""
     import torch
     from ultralytics import YOLOE
 
     model_path = model_cache_dir / YOLOE_MODEL_NAME
     model_ref = str(model_path) if model_path.exists() else YOLOE_MODEL_NAME
-    pe_path = model_cache_dir / YOLOE_PE_CACHE_NAME
+    pe_path = model_cache_dir / pe_filename
 
     model = YOLOE(model_ref)
     if pe_path.exists():
         cached = torch.load(str(pe_path), map_location="cpu")
-        if cached.get("classes") == YOLOE_ALL_PROMPTS and cached.get("pe") is not None:
+        if cached.get("classes") == prompts and cached.get("pe") is not None:
             model.set_classes(cached["classes"], cached["pe"])
             return model
 
-    pe = model.get_text_pe(YOLOE_ALL_PROMPTS)
-    model.set_classes(YOLOE_ALL_PROMPTS, pe)
+    pe = model.get_text_pe(prompts)
+    model.set_classes(prompts, pe)
     try:
         model_cache_dir.mkdir(parents=True, exist_ok=True)
-        torch.save({"classes": YOLOE_ALL_PROMPTS, "pe": pe.cpu()}, str(pe_path))
+        torch.save({"classes": prompts, "pe": pe.cpu()}, str(pe_path))
     except Exception:
         pass
     return model
+
+
+def load_cached_yoloe_model(model_cache_dir: Path) -> Any:
+    """Load YOLOE-11s-seg configured for table/seat open-vocabulary detection."""
+    return _load_cached_yoloe_with_prompts(model_cache_dir, YOLOE_PE_CACHE_NAME, YOLOE_ALL_PROMPTS)
+
+
+def load_cached_clutter_yoloe_model(model_cache_dir: Path) -> Any:
+    """Load YOLOE-11s-seg configured for folded/scattered clothes & garment clutter detection."""
+    return _load_cached_yoloe_with_prompts(
+        model_cache_dir, YOLOE_CLUTTER_PE_CACHE_NAME, YOLOE_CLUTTER_PROMPTS
+    )
+
+
+def detect_unworn_clothes_clutter(
+    yoloe_model: Any,
+    frame_bgr: np.ndarray,
+    person_boxes_px: Optional[np.ndarray] = None,
+    confidence: float = 0.28,
+    imgsz: int = 640,
+) -> list[dict[str, Any]]:
+    """Detect folded or scattered clothes not worn by any tracked person."""
+    if yoloe_model is None or frame_bgr is None or frame_bgr.size == 0:
+        return []
+    h, w = frame_bgr.shape[:2]
+    if h <= 0 or w <= 0:
+        return []
+
+    res_list = yoloe_model.predict(
+        frame_bgr,
+        imgsz=imgsz,
+        conf=max(0.10, float(confidence)),
+        iou=0.45,
+        rect=True,
+        verbose=False,
+    )
+    if not res_list or res_list[0].boxes is None or len(res_list[0].boxes) == 0:
+        return []
+
+    res = res_list[0]
+    boxes_xyxy = res.boxes.xyxy.cpu().numpy()
+    cls_ids = res.boxes.cls.cpu().numpy()
+    confs = res.boxes.conf.cpu().numpy()
+
+    p_norms: list[tuple[float, float, float, float]] = []
+    if person_boxes_px is not None and len(person_boxes_px) > 0:
+        for pb in person_boxes_px:
+            p_norms.append(
+                (
+                    float(pb[0]) / w,
+                    float(pb[1]) / h,
+                    float(pb[2]) / w,
+                    float(pb[3]) / h,
+                )
+            )
+
+    clutter_boxes: list[dict[str, Any]] = []
+    for xyxy, cid_raw, conf_val in zip(boxes_xyxy, cls_ids, confs):
+        x1 = min(1.0, max(0.0, float(xyxy[0]) / w))
+        y1 = min(1.0, max(0.0, float(xyxy[1]) / h))
+        x2 = min(1.0, max(0.0, float(xyxy[2]) / w))
+        y2 = min(1.0, max(0.0, float(xyxy[3]) / h))
+        area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        if not (0.0015 <= area <= 0.42):
+            continue
+
+        cx = (x1 + x2) * 0.5
+        cy = (y1 + y2) * 0.5
+        is_worn = False
+        for px1, py1, px2, py2 in p_norms:
+            ix1, iy1 = max(x1, px1), max(y1, py1)
+            ix2, iy2 = min(x2, px2), min(y2, py2)
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if inter <= 0.0:
+                continue
+            p_area = max(1e-6, (px2 - px1) * (py2 - py1))
+            containment = inter / max(1e-6, area)
+            iou = inter / max(1e-6, area + p_area - inter)
+            in_person_torso = px1 <= cx <= px2 and py1 <= cy <= (py1 + 0.85 * (py2 - py1))
+            if containment >= 0.45 or iou >= 0.22 or in_person_torso:
+                is_worn = True
+                break
+        if is_worn:
+            continue
+
+        label = str(res.names[int(cid_raw)]) if res.names else "clothes"
+        clutter_boxes.append(
+            {
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "cx": cx,
+                "cy": cy,
+                "confidence": float(conf_val),
+                "label": label,
+            }
+        )
+    return clutter_boxes
 
 
 def run_yoloe_furniture_boxes(
