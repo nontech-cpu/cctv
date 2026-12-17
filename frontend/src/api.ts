@@ -93,6 +93,11 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(data),
     }),
+  sendTestTelegram: (data?: { bot_token?: string; chat_id?: string }) =>
+    request<{ ok: boolean; detail: string }>("/api/settings/telegram-test", {
+      method: "POST",
+      body: JSON.stringify(data || {}),
+    }),
 
   listCameras: () => request<Camera[]>("/api/cameras"),
   createCamera: (data: {

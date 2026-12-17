@@ -510,3 +510,57 @@ def test_binary_lvf1_live_frame_relay_and_low_latency_settings():
         assert vcfg["settings"]["live_stream_low_latency"] is False
         assert vcfg["settings"]["rtsp_low_latency_drain"] is True
 
+
+def test_telegram_attendance_only_filtering_and_dispatch(monkeypatch):
+    """Telegram dispatches ONLY EMPLOYEE_ARRIVED when telegram_attendance_only=True, skipping restaurant alerts."""
+    from types import SimpleNamespace
+    from app import telegram_notifier
+
+    assert telegram_notifier.should_dispatch_telegram("EMPLOYEE_ARRIVED", True) is True
+    assert telegram_notifier.should_dispatch_telegram("CALLING_WAITER", True) is False
+    assert telegram_notifier.should_dispatch_telegram("UNATTENDED_ALERT", True) is False
+    assert telegram_notifier.should_dispatch_telegram("NEEDS_CLEANING", True) is False
+    assert telegram_notifier.should_dispatch_telegram("CALLING_WAITER", False) is True
+
+    sent_texts: list[str] = []
+
+    def _fake_send(token: str, chat_id: str, text: str, timeout: float = 6.0):
+        sent_texts.append(text)
+        return True, "ok"
+
+    monkeypatch.setattr(telegram_notifier, "send_telegram_message_sync", _fake_send)
+    # Call dispatch directly on sample mixed alerts
+    fake_settings = SimpleNamespace(
+        telegram_enabled=True,
+        telegram_bot_token="123:TEST",
+        telegram_chat_id="999",
+        telegram_attendance_only=True,
+    )
+    cnt = telegram_notifier.dispatch_telegram_alerts_async(
+        [
+            {"event_type": "CALLING_WAITER", "message": "Seat 1 waiter", "severity": "critical"},
+            {"event_type": "NEEDS_CLEANING", "message": "Seat 2 dirty", "severity": "warning"},
+            {"event_type": "EMPLOYEE_ARRIVED", "message": "Parul reached office at 10:00 AM.", "severity": "info"},
+        ],
+        fake_settings,
+    )
+    assert cnt == 1
+
+    with TestClient(app) as client:
+        r = client.put(
+            "/api/settings",
+            json={
+                "telegram_enabled": True,
+                "telegram_bot_token": "123:TEST",
+                "telegram_chat_id": "999",
+                "telegram_attendance_only": True,
+            },
+        )
+        assert r.status_code == 200
+        assert r.json()["telegram_attendance_only"] is True
+        import app.main as backend_main
+        monkeypatch.setattr(backend_main, "send_telegram_message_sync", _fake_send)
+        tr = client.post("/api/settings/telegram-test")
+        assert tr.status_code == 200
+        assert tr.json()["ok"] is True
+

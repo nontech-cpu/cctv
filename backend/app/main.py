@@ -64,6 +64,8 @@ from app.schemas import (
     RetrainActionResponse,
     SystemSettingsOut,
     SystemSettingsUpdate,
+    TelegramTestRequest,
+    TelegramTestResponse,
     VisionConfigOut,
     VisionEmployeeOut,
     VisionTelemetryBatch,
@@ -72,13 +74,28 @@ from app.schemas import (
     ZoneOut,
     ZoneUpdate,
 )
+from app.telegram_notifier import (
+    dispatch_telegram_alerts_async,
+    resolve_telegram_config,
+    send_telegram_message_sync,
+)
 from app.ws_manager import ws_manager
 
 
 def _get_or_create_settings(db: Session) -> SystemSettings:
     row = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
     if not row:
-        row = SystemSettings(id=1)
+        cfg = get_settings()
+        if not os.environ.get("PYTEST_CURRENT_TEST") and cfg.telegram_bot_token and cfg.telegram_chat_id:
+            row = SystemSettings(
+                id=1,
+                telegram_enabled=bool(cfg.telegram_enabled),
+                telegram_bot_token=cfg.telegram_bot_token.strip(),
+                telegram_chat_id=cfg.telegram_chat_id.strip(),
+                telegram_attendance_only=bool(cfg.telegram_attendance_only),
+            )
+        else:
+            row = SystemSettings(id=1)
         db.add(row)
         db.commit()
         db.refresh(row)
@@ -183,6 +200,9 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
         hw_dict["timestamp"] = now.isoformat()
         ws_manager.update_hardware_telemetry(hw_dict)
         await ws_manager.broadcast_dashboard({"type": "hardware_update", "hardware": hw_dict})
+
+    if new_alerts:
+        dispatch_telegram_alerts_async(new_alerts, settings_row)
 
     if changed_zones or new_alerts or attendance_changed or periodic_attendance_sync:
         kpis = compute_daily_kpis(db).model_dump(mode="json")
@@ -311,12 +331,35 @@ async def update_system_settings(payload: SystemSettingsUpdate, db: Session = De
     row = _get_or_create_settings(db)
     update_data = payload.model_dump(exclude_unset=True)
     for field, value in update_data.items():
+        if isinstance(value, str):
+            value = value.strip()
         setattr(row, field, value)
     row.updated_at = utcnow()
     db.commit()
     db.refresh(row)
     await ws_manager.notify_config_updated()
     return row
+
+
+@app.post("/api/settings/telegram-test", response_model=TelegramTestResponse)
+async def send_test_telegram_alert(
+    payload: Optional[TelegramTestRequest] = None,
+    db: Session = Depends(get_db),
+):
+    """Verify Telegram bot credentials by sending an immediate attendance test alert."""
+    row = _get_or_create_settings(db)
+    _, saved_token, saved_chat, _ = resolve_telegram_config(row)
+    token = ((payload.bot_token if payload else None) or saved_token or "").strip()
+    chat_id = ((payload.chat_id if payload else None) or saved_chat or "").strip()
+    ok, detail = await asyncio.to_thread(
+        send_telegram_message_sync,
+        token,
+        chat_id,
+        "✅ VisionOps Office Attendance Bot Connected!\nSirf office attendance arrival alerts hi is Telegram chat par aayenge (restaurant alerts OFF hain).",
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=detail)
+    return TelegramTestResponse(ok=True, detail=detail)
 
 
 @app.get("/api/cameras", response_model=list[CameraOut])

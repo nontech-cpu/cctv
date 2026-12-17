@@ -67,6 +67,10 @@ class SystemSettingsBase(BaseModel):
     ear_phone_clearance_ratio: float = Field(default=0.72, ge=0.30, le=1.20)
     live_stream_low_latency: bool = True
     rtsp_low_latency_drain: bool = True
+    telegram_enabled: bool = False
+    telegram_bot_token: str = Field(default="", max_length=256)
+    telegram_chat_id: str = Field(default="", max_length=64)
+    telegram_attendance_only: bool = True
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -122,6 +126,10 @@ class SystemSettingsUpdate(BaseModel):
     ear_phone_clearance_ratio: Optional[float] = Field(default=None, ge=0.30, le=1.20)
     live_stream_low_latency: Optional[bool] = None
     rtsp_low_latency_drain: Optional[bool] = None
+    telegram_enabled: Optional[bool] = None
+    telegram_bot_token: Optional[str] = Field(default=None, max_length=256)
+    telegram_chat_id: Optional[str] = Field(default=None, max_length=64)
+    telegram_attendance_only: Optional[bool] = None
 
 
 class SystemSettingsOut(SystemSettingsBase):
@@ -448,6 +456,16 @@ class AttendanceSessionOut(BaseModel):
     camera_id: int
     camera_name: str = ""
     is_active: bool
+
+
+class TelegramTestRequest(BaseModel):
+    bot_token: Optional[str] = Field(default=None, max_length=256)
+    chat_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class TelegramTestResponse(BaseModel):
+    ok: bool
+    detail: str
 
 
 class AttendanceLogOut(BaseModel):

@@ -91,6 +91,10 @@ def _ensure_settings_columns() -> None:
         "ear_phone_clearance_ratio": "ALTER TABLE system_settings ADD COLUMN ear_phone_clearance_ratio FLOAT NOT NULL DEFAULT 0.72",
         "live_stream_low_latency": "ALTER TABLE system_settings ADD COLUMN live_stream_low_latency BOOLEAN NOT NULL DEFAULT 1",
         "rtsp_low_latency_drain": "ALTER TABLE system_settings ADD COLUMN rtsp_low_latency_drain BOOLEAN NOT NULL DEFAULT 1",
+        "telegram_enabled": "ALTER TABLE system_settings ADD COLUMN telegram_enabled BOOLEAN NOT NULL DEFAULT 0",
+        "telegram_bot_token": "ALTER TABLE system_settings ADD COLUMN telegram_bot_token VARCHAR(256) NOT NULL DEFAULT ''",
+        "telegram_chat_id": "ALTER TABLE system_settings ADD COLUMN telegram_chat_id VARCHAR(64) NOT NULL DEFAULT ''",
+        "telegram_attendance_only": "ALTER TABLE system_settings ADD COLUMN telegram_attendance_only BOOLEAN NOT NULL DEFAULT 1",
     }
     with engine.begin() as conn:
         for col_name, ddl in migrations.items():

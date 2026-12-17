@@ -59,6 +59,10 @@ export interface SystemSettings {
   ear_phone_clearance_ratio: number;
   live_stream_low_latency: boolean;
   rtsp_low_latency_drain: boolean;
+  telegram_enabled: boolean;
+  telegram_bot_token: string;
+  telegram_chat_id: string;
+  telegram_attendance_only: boolean;
   updated_at: string;
 }
 

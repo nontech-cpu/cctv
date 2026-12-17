@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     license_enforcement: str = "optional"
     license_key: str = "DINESTROOM-DEV-LOCAL-2026"
     cors_origins: str = "*"
+    telegram_enabled: bool = False
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    telegram_attendance_only: bool = True
 
 
 @lru_cache(maxsize=1)

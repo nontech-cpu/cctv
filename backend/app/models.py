@@ -71,6 +71,10 @@ class SystemSettings(Base):
     ear_phone_clearance_ratio: Mapped[float] = mapped_column(Float, default=0.72, nullable=False)
     live_stream_low_latency: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     rtsp_low_latency_drain: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    telegram_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    telegram_bot_token: Mapped[str] = mapped_column(String(256), default="", nullable=False)
+    telegram_chat_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    telegram_attendance_only: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
 
