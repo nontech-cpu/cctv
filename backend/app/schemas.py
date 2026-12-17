@@ -64,6 +64,9 @@ class SystemSettingsBase(BaseModel):
     face_temporal_window: int = Field(default=4, ge=1, le=8)
     track_stitch_window_seconds: float = Field(default=20.0, ge=2.0, le=60.0)
     stitch_reid_threshold: float = Field(default=0.58, ge=0.40, le=0.90)
+    ear_phone_clearance_ratio: float = Field(default=0.72, ge=0.30, le=1.20)
+    live_stream_low_latency: bool = True
+    rtsp_low_latency_drain: bool = True
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -116,6 +119,9 @@ class SystemSettingsUpdate(BaseModel):
     face_temporal_window: Optional[int] = Field(default=None, ge=1, le=8)
     track_stitch_window_seconds: Optional[float] = Field(default=None, ge=2.0, le=60.0)
     stitch_reid_threshold: Optional[float] = Field(default=None, ge=0.40, le=0.90)
+    ear_phone_clearance_ratio: Optional[float] = Field(default=None, ge=0.30, le=1.20)
+    live_stream_low_latency: Optional[bool] = None
+    rtsp_low_latency_drain: Optional[bool] = None
 
 
 class SystemSettingsOut(SystemSettingsBase):

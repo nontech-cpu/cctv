@@ -68,6 +68,9 @@ class SystemSettings(Base):
     face_temporal_window: Mapped[int] = mapped_column(Integer, default=4, nullable=False)
     track_stitch_window_seconds: Mapped[float] = mapped_column(Float, default=20.0, nullable=False)
     stitch_reid_threshold: Mapped[float] = mapped_column(Float, default=0.58, nullable=False)
+    ear_phone_clearance_ratio: Mapped[float] = mapped_column(Float, default=0.72, nullable=False)
+    live_stream_low_latency: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    rtsp_low_latency_drain: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
 

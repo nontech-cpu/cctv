@@ -352,16 +352,22 @@ def generate_synthetic_dataset(
                 w_idx = 9 if side == -1 else 10
                 e_idx = 7 if side == -1 else 8
                 ear_idx = 3 if side == -1 else 4
-                submode = rng.choice(["hair_jitter", "hair_crown_steady", "hair_side_flared", "phone_ear", "face_rub"])
+                submode = rng.choice(
+                    ["hair_jitter", "hair_crown_steady", "hair_side_flared", "phone_ear", "face_rub"],
+                    p=[0.18, 0.18, 0.16, 0.34, 0.14],
+                )
 
                 if submode == "phone_ear":
-                    target_x = base[ear_idx, 0] + side * sh_w * float(rng.uniform(-0.08, 0.08))
-                    target_y = base[ear_idx, 1] + torso_h * float(rng.uniform(-0.06, 0.12))
-                    seq[:, e_idx, 0] = base[5 if side == -1 else 6, 0] + side * sh_w * 0.45
-                    seq[:, e_idx, 1] = base[5, 1] + torso_h * float(rng.uniform(0.18, 0.42))
+                    # Cover frontal, 3/4, and side-profile ear/temple/cheek phone calls (elbow on desk or hanging)
+                    if rng.random() < 0.55:
+                        seq[:, 0, 1] += head_h * float(rng.uniform(0.04, 0.36))
+                    target_x = base[ear_idx, 0] + side * sh_w * float(rng.uniform(-0.16, 0.28))
+                    target_y = base[ear_idx, 1] + torso_h * float(rng.uniform(-0.08, 0.16))
+                    seq[:, e_idx, 0] = base[5 if side == -1 else 6, 0] + side * sh_w * float(rng.uniform(0.32, 0.92))
+                    seq[:, e_idx, 1] = base[5 if side == -1 else 6, 1] + torso_h * float(rng.uniform(-0.02, 0.42))
                     for t in range(FIXED_SEQ_LEN):
-                        seq[t, w_idx, 0] = target_x + float(rng.normal(0, 0.004))
-                        seq[t, w_idx, 1] = target_y + float(rng.normal(0, 0.004))
+                        seq[t, w_idx, 0] = target_x + float(rng.normal(0, 0.005))
+                        seq[t, w_idx, 1] = target_y + float(rng.normal(0, 0.005))
                 elif submode == "hair_crown_steady":
                     # Hand rests directly INSIDE top/back skull hair-crown fixing bun/hair
                     target_x = base[0, 0] + float(rng.uniform(-0.20, 0.20)) * sh_w

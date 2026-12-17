@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import signal
+import struct
 import sys
 import threading
 import time
@@ -17,7 +18,7 @@ from typing import Any, Optional
 # Apply low-latency FFmpeg RTSP options prior to importing cv2
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;200000",
+    "rtsp_transport;tcp|fflags;nobuffer+discardcorrupt|flags;low_delay|max_delay;0|reorder_queue_size;0|probesize;65536|analyzeduration;100000|flush_packets;1|rw_timeout;5000000",
 )
 
 import cv2
@@ -106,7 +107,7 @@ class VisionEngineService:
         self.zone_states: dict[int, str] = {}
         self._live_stream_prefs: dict[int, dict[str, Any]] = {}
         self._latest_live_lock = threading.Lock()
-        self._latest_live_frames: dict[int, str] = {}
+        self._latest_live_frames: dict[int, bytes | str] = {}
         self._config_lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -179,6 +180,9 @@ class VisionEngineService:
             face_temporal_window=int(s.get("face_temporal_window", 4)),
             track_stitch_window_seconds=float(s.get("track_stitch_window_seconds", 20.0)),
             stitch_reid_threshold=float(s.get("stitch_reid_threshold", 0.58)),
+            ear_phone_clearance_ratio=float(s.get("ear_phone_clearance_ratio", 0.72)),
+            live_stream_low_latency=bool(s.get("live_stream_low_latency", True)),
+            rtsp_low_latency_drain=bool(s.get("rtsp_low_latency_drain", True)),
         )
 
         # Ensure models are loaded/exported for current imgsz
@@ -222,7 +226,12 @@ class VisionEngineService:
                 source = str(c["source"])
                 name = str(c["name"])
                 if cid not in self.streams:
-                    stream = CameraStream(camera_id=cid, source=source, name=name)
+                    stream = CameraStream(
+                        camera_id=cid,
+                        source=source,
+                        name=name,
+                        low_latency_drain=new_thresholds.rtsp_low_latency_drain,
+                    )
                     stream.start()
                     self.streams[cid] = stream
                     self.analyzers[cid] = CameraZoneAnalyzer(camera_id=cid)
@@ -232,6 +241,7 @@ class VisionEngineService:
                     self.face_matchers[cid] = matcher
                 else:
                     self.streams[cid].update_source(source=source, name=name)
+                    self.streams[cid].set_low_latency_drain(new_thresholds.rtsp_low_latency_drain)
 
                 cam_zones = zones_by_cam.get(cid, [])
                 self.analyzers[cid].update_zones(cam_zones)
@@ -320,6 +330,16 @@ class VisionEngineService:
                 self._ws_send_queue.put_nowait(msg)
 
         self._loop.call_soon_threadsafe(_put)
+
+    def _enqueue_live_frame_bytes(
+        self, camera_id: int, jpeg_bytes: bytes, overlay: bool = False
+    ) -> None:
+        """Pack a compact 12-byte LVF1 binary frame and replace any older unsent frame for camera_id."""
+        header = b"LVF1" + struct.pack(">IB3x", int(camera_id), 1 if overlay else 0)
+        with self._latest_live_lock:
+            self._latest_live_frames[camera_id] = header + jpeg_bytes
+        if self._loop is not None and self._live_notify is not None:
+            self._loop.call_soon_threadsafe(self._live_notify.set)
 
     def _enqueue_live_frame_message(self, camera_id: int, payload: dict[str, Any]) -> None:
         """Keep only the single freshest serialized live JPEG per camera so WS telemetry/pings never stall."""
@@ -925,6 +945,7 @@ class VisionEngineService:
                 continue
 
             did_send = False
+            low_latency_mode = False
             for cid, pref in active:
                 if self._stop_event.is_set():
                     break
@@ -940,6 +961,7 @@ class VisionEngineService:
                     live_max_dim = max(480, min(2560, int(self.thresholds.live_stream_max_dim)))
                     live_jpeg_quality = max(50, min(98, int(self.thresholds.live_stream_jpeg_quality)))
                     live_sharpen = bool(self.thresholds.live_stream_sharpening)
+                    low_latency_mode = bool(self.thresholds.live_stream_low_latency)
                 if stream is None:
                     continue
 
@@ -958,7 +980,8 @@ class VisionEngineService:
                 last_sent[cid] = now
                 last_seq_sent[cid] = (seq, need_overlay)
                 preview_frame = _resize_for_inference(frame, live_max_dim)
-                if live_sharpen:
+                # Avoid heavyweight CPU Gaussian unsharp pass above 1280p when low-latency mode is enabled
+                if live_sharpen and not (low_latency_mode and preview_frame.shape[1] > 1280):
                     preview_frame = _sharpen_preview_frame(preview_frame)
                 out_frame = (
                     analyzer.render_overlay_on_frame(preview_frame)
@@ -970,19 +993,22 @@ class VisionEngineService:
                 )
                 if not ok_enc:
                     continue
-                b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-                self._enqueue_live_frame_message(
-                    cid,
-                    {
-                        "type": "live_frame",
-                        "camera_id": cid,
-                        "overlay": need_overlay,
-                        "jpeg_b64": b64,
-                    },
-                )
+                if low_latency_mode:
+                    self._enqueue_live_frame_bytes(cid, buf.tobytes(), overlay=need_overlay)
+                else:
+                    b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+                    self._enqueue_live_frame_message(
+                        cid,
+                        {
+                            "type": "live_frame",
+                            "camera_id": cid,
+                            "overlay": need_overlay,
+                            "jpeg_b64": b64,
+                        },
+                    )
 
             if not did_send:
-                time.sleep(0.02)
+                time.sleep(0.005 if low_latency_mode else 0.02)
 
     async def _ws_client_loop(self) -> None:
         """Maintain persistent /ws/vision link for live config sync & snapshot requests."""

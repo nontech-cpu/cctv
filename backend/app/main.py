@@ -1233,7 +1233,16 @@ async def vision_websocket(websocket: WebSocket):
     await ws_manager.connect_vision(websocket)
     try:
         while True:
-            raw_msg = await websocket.receive_text()
+            ws_msg = await websocket.receive()
+            if ws_msg.get("type") == "websocket.disconnect":
+                raise WebSocketDisconnect()
+            raw_bytes = ws_msg.get("bytes")
+            if raw_bytes is not None:
+                ws_manager.handle_live_binary_message(raw_bytes)
+                continue
+            raw_msg = ws_msg.get("text")
+            if raw_msg is None:
+                continue
             data = json.loads(raw_msg)
             msg_type = data.get("type")
 

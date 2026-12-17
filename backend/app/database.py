@@ -88,6 +88,9 @@ def _ensure_settings_columns() -> None:
         "face_temporal_window": "ALTER TABLE system_settings ADD COLUMN face_temporal_window INTEGER NOT NULL DEFAULT 4",
         "track_stitch_window_seconds": "ALTER TABLE system_settings ADD COLUMN track_stitch_window_seconds FLOAT NOT NULL DEFAULT 20.0",
         "stitch_reid_threshold": "ALTER TABLE system_settings ADD COLUMN stitch_reid_threshold FLOAT NOT NULL DEFAULT 0.58",
+        "ear_phone_clearance_ratio": "ALTER TABLE system_settings ADD COLUMN ear_phone_clearance_ratio FLOAT NOT NULL DEFAULT 0.72",
+        "live_stream_low_latency": "ALTER TABLE system_settings ADD COLUMN live_stream_low_latency BOOLEAN NOT NULL DEFAULT 1",
+        "rtsp_low_latency_drain": "ALTER TABLE system_settings ADD COLUMN rtsp_low_latency_drain BOOLEAN NOT NULL DEFAULT 1",
     }
     with engine.begin() as conn:
         for col_name, ddl in migrations.items():

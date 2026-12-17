@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import struct
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -291,11 +292,12 @@ class ConnectionManager:
         except RuntimeError:
             pass
 
-    def handle_live_frame_message(
-        self, camera_id: int, jpeg_b64: str, overlay: bool = False
+    def handle_live_frame_bytes(
+        self, camera_id: int, raw: bytes, overlay: bool = False
     ) -> None:
-        """Store incoming live JPEG frame in RAM and notify all active MJPEG viewers without race drops."""
-        raw = base64.b64decode(jpeg_b64)
+        """Store incoming raw live JPEG bytes in RAM and notify active MJPEG viewers immediately."""
+        if not raw:
+            return
         now_ts = time.monotonic()
         seq = self._live_frame_seqs.get(camera_id, 0) + 1
         self._live_frame_seqs[camera_id] = seq
@@ -307,6 +309,22 @@ class ConnectionManager:
         cond = self._live_frame_conds.get(camera_id)
         if cond is not None:
             self._schedule_cond_notify(cond)
+
+    def handle_live_binary_message(self, payload: bytes) -> bool:
+        """Parse compact `LVF1` binary live frame packets (12-byte header + JPEG bytes)."""
+        if len(payload) <= 12 or payload[:4] != b"LVF1":
+            return False
+        camera_id, overlay_flag = struct.unpack(">IB", payload[4:9])
+        self.handle_live_frame_bytes(
+            int(camera_id), payload[12:], overlay=bool(overlay_flag)
+        )
+        return True
+
+    def handle_live_frame_message(
+        self, camera_id: int, jpeg_b64: str, overlay: bool = False
+    ) -> None:
+        """Store incoming base64 live JPEG frame in RAM and notify all active MJPEG viewers."""
+        self.handle_live_frame_bytes(camera_id, base64.b64decode(jpeg_b64), overlay=overlay)
 
     def get_live_stream_health(self) -> dict[str, Any]:
         """Return viewer counts, latest frame sequences, and frame age for browser stall watchdogs."""

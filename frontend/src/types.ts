@@ -56,6 +56,9 @@ export interface SystemSettings {
   face_temporal_window: number;
   track_stitch_window_seconds: number;
   stitch_reid_threshold: number;
+  ear_phone_clearance_ratio: number;
+  live_stream_low_latency: boolean;
+  rtsp_low_latency_drain: boolean;
   updated_at: string;
 }
 

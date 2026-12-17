@@ -323,6 +323,29 @@ def test_kinematic_gaze_and_onnx_filtering(tmp_path):
     assert lb_res.is_waiter_call is True
     assert lb_res.predicted_class == "calling_waiter"
 
+    # 17. Side/3-4 profile ear-phone talking (narrow shoulders, elbow raised on desk, zero YOLO phone box) -> Phone, NEVER CALLING_WAITER!
+    parul_phone = _make_full_upper_seq("phone_ear")
+    # Simulate 3/4 rotated narrow shoulder width (~0.045) with wrist tucked inward at temple/ear and elbow high on desk
+    cx_p = 0.72
+    sh_y_p = 0.56
+    torso_p = 0.14
+    parul_phone[:, 0, :2] = [cx_p - 0.015, sh_y_p - 0.055]
+    parul_phone[:, 1, :2] = [cx_p - 0.020, sh_y_p - 0.068]
+    parul_phone[:, 2, :2] = [cx_p - 0.005, sh_y_p - 0.068]
+    parul_phone[:, 3, :2] = [cx_p + 0.006, sh_y_p - 0.064]  # left ear facing camera
+    parul_phone[:, 4, :2] = [cx_p - 0.010, sh_y_p - 0.062]
+    parul_phone[:, 5, :2] = [cx_p + 0.020, sh_y_p]
+    parul_phone[:, 6, :2] = [cx_p - 0.024, sh_y_p + 0.012]
+    parul_phone[:, 7, :2] = [cx_p - 0.032, sh_y_p - 0.006]  # desk-propped elbow slightly above shoulder
+    parul_phone[:, 9, :2] = [cx_p + 0.008, sh_y_p - 0.056]  # left wrist holding phone beside left ear/cheek
+    parul_phone[:, 8, :2] = [cx_p - 0.055, sh_y_p + 0.055]
+    parul_phone[:, 10, :2] = [cx_p - 0.075, sh_y_p + 0.075]
+    parul_res = clf.classify_sequence(parul_phone, ignore_standing_veto=True, phone_boxes_norm=[])
+    assert parul_res.is_waiter_call is False
+    assert parul_res.predicted_class == "grooming_or_phone"
+    assert parul_res.active_phone_use is True
+    assert parul_res.rejection_reason == "phone_call_ear_posture"
+
 
 def test_active_learning_false_alarm_retraining(tmp_path):
     onnx_file = tmp_path / "action_classifier_al.onnx"

@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 # Must be set before OpenCV/FFmpeg opens any RTSP stream for zero-buffer TCP playback with 5s I/O timeout
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;200000|rw_timeout;5000000",
+    "rtsp_transport;tcp|fflags;nobuffer+discardcorrupt|flags;low_delay|max_delay;0|reorder_queue_size;0|probesize;65536|analyzeduration;100000|flush_packets;1|rw_timeout;5000000",
 )
 
 import cv2
@@ -25,10 +25,17 @@ logger = logging.getLogger("vision.camera")
 class CameraStream:
     """Continuously reads the latest frame from a camera/RTSP/video source into RAM."""
 
-    def __init__(self, camera_id: int, source: str, name: str = "") -> None:
+    def __init__(
+        self,
+        camera_id: int,
+        source: str,
+        name: str = "",
+        low_latency_drain: bool = True,
+    ) -> None:
         self.camera_id = camera_id
         self.source = source.strip()
         self.name = name or f"Camera {camera_id}"
+        self.low_latency_drain = bool(low_latency_drain)
         self._lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_timestamp: float = 0.0
@@ -56,6 +63,9 @@ class CameraStream:
         self._running = False
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+
+    def set_low_latency_drain(self, enabled: bool) -> None:
+        self.low_latency_drain = bool(enabled)
 
     def update_source(self, source: str, name: str = "") -> None:
         if source.strip() != self.source:
@@ -146,7 +156,23 @@ class CameraStream:
             file_delay = (1.0 / file_fps) if (is_file and file_fps and file_fps > 1.0) else 0.0
 
             while self._running:
-                ok, frame = cap.read()
+                if not is_file and self.low_latency_drain:
+                    t_grab0 = time.perf_counter()
+                    ok_grab = cap.grab()
+                    grab_elapsed = time.perf_counter() - t_grab0
+                    # Drain up to 3 buffered frames if grab returned instantaneously (< 4ms)
+                    drained = 0
+                    while ok_grab and drained < 3 and grab_elapsed < 0.004:
+                        t_next0 = time.perf_counter()
+                        if not cap.grab():
+                            ok_grab = False
+                            break
+                        grab_elapsed = time.perf_counter() - t_next0
+                        drained += 1
+                    ok, frame = cap.retrieve() if ok_grab else (False, None)
+                else:
+                    ok, frame = cap.read()
+
                 if not ok or frame is None:
                     if is_file:
                         # Loop .mp4 test videos seamlessly
@@ -169,8 +195,6 @@ class CameraStream:
 
                 if file_delay > 0:
                     time.sleep(file_delay)
-                elif not isinstance(parsed_source, int):
-                    time.sleep(0.002)
 
             cap.release()
             if self._running:

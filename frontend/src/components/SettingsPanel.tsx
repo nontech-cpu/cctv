@@ -82,6 +82,9 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
         face_temporal_window: form.face_temporal_window,
         track_stitch_window_seconds: form.track_stitch_window_seconds,
         stitch_reid_threshold: form.stitch_reid_threshold,
+        ear_phone_clearance_ratio: form.ear_phone_clearance_ratio,
+        live_stream_low_latency: form.live_stream_low_latency,
+        rtsp_low_latency_drain: form.rtsp_low_latency_drain,
       });
       setForm(updated);
       setStatusMsg(
@@ -321,6 +324,12 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                     "Min wrist distance from head/hair crown (default 0.28)"
                   )}
                   {numField(
+                    "Ear-Phone Posture Guard Ratio",
+                    "ear_phone_clearance_ratio",
+                    "0.04",
+                    "Blocks false Waiter Calls when hand is held beside ear/cheek talking on phone (default 0.72)"
+                  )}
+                  {numField(
                     "Action Confidence Threshold",
                     "action_confidence_threshold",
                     "0.02",
@@ -546,6 +555,48 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                       </span>
                       <span className="block text-[11px] text-slate-500">
                         Sharpens preview clarity in Watch Live without modifying raw AI frames
+                      </span>
+                    </label>
+                  </div>
+                  <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+                    <input
+                      id="live-stream-low-latency-toggle"
+                      type="checkbox"
+                      checked={Boolean(form.live_stream_low_latency)}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, live_stream_low_latency: e.target.checked } : prev
+                        )
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <label htmlFor="live-stream-low-latency-toggle" className="cursor-pointer">
+                      <span className="block text-xs font-medium text-slate-200">
+                        Enable Binary Ultra-Low-Latency Watch Live Relay
+                      </span>
+                      <span className="block text-[11px] text-slate-500">
+                        Streams raw binary JPEG frames (zero Base64/JSON overhead) to cut Watch Live Floor Plan lag
+                      </span>
+                    </label>
+                  </div>
+                  <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+                    <input
+                      id="rtsp-low-latency-drain-toggle"
+                      type="checkbox"
+                      checked={Boolean(form.rtsp_low_latency_drain)}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, rtsp_low_latency_drain: e.target.checked } : prev
+                        )
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <label htmlFor="rtsp-low-latency-drain-toggle" className="cursor-pointer">
+                      <span className="block text-xs font-medium text-slate-200">
+                        Enable RTSP Zero-Backlog Buffer Drain
+                      </span>
+                      <span className="block text-[11px] text-slate-500">
+                        Continuously drains queued FFmpeg packets so live video stays locked to real-time motion
                       </span>
                     </label>
                   </div>

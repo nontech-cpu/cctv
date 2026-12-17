@@ -2538,6 +2538,74 @@ def test_temporal_pooling_dual_crop_reid_and_track_stitcher():
     assert any(a["employee_id"] == 3 for a in att_stitched)
 
 
+def test_parul_ear_phone_call_never_triggers_waiter_call():
+    """Sustained 3/4 ear-phone talking with zero YOLO phone detections must report Phone/Sitting, never Calling Waiter."""
+    analyzer = CameraZoneAnalyzer(camera_id=99)
+    analyzer.update_zones(
+        [
+            ZoneConfig(
+                id=501,
+                camera_id=99,
+                name="Desk Parul",
+                zone_type="desk",
+                points=[[0.60, 0.35], [0.90, 0.35], [0.90, 0.85], [0.60, 0.85]],
+                state="OCCUPIED",
+            )
+        ]
+    )
+    thresholds = DynamicThresholds(
+        target_fps=4.0,
+        hand_raise_hold_seconds=1.2,
+        ear_phone_clearance_ratio=0.72,
+    )
+    fw, fh = 1280, 720
+    # Build pixel keypoints matching 3/4 phone-to-ear talking with desk-supported elbow (COCO phone absent)
+    kps = np.zeros((17, 3), dtype=np.float32)
+    pts_norm = {
+        0: (0.71, 0.45),
+        1: (0.70, 0.435),
+        2: (0.715, 0.435),
+        3: (0.735, 0.442),
+        4: (0.705, 0.442),
+        5: (0.75, 0.52),
+        6: (0.70, 0.53),
+        7: (0.69, 0.515),  # elbow slightly propped
+        8: (0.66, 0.58),
+        9: (0.742, 0.455),  # wrist tucked beside ear/temple
+        10: (0.64, 0.62),
+        11: (0.74, 0.68),
+        12: (0.71, 0.685),
+        13: (0.68, 0.72),
+        14: (0.66, 0.725),
+        15: (0.68, 0.82),
+        16: (0.66, 0.82),
+    }
+    for idx, (xn, yn) in pts_norm.items():
+        kps[idx] = [xn * fw, yn * fh, 0.92]
+
+    bbox = [0.62 * fw, 0.40 * fh, 0.82 * fw, 0.84 * fh]
+    pose_parul = _make_pose_result([bbox], [kps], [0.92])
+    gray = np.full((fh, fw), 120, dtype=np.uint8)
+
+    for step in range(24):
+        obs, _ = analyzer.process_frame(
+            (fh, fw),
+            pose_parul,
+            None,
+            thresholds,
+            now=1000.0 + step * 0.25,
+            frame_gray=gray,
+        )
+        assert not analyzer.last_unassigned_calls, (
+            f"Unexpected unassigned call on step {step}: {analyzer.last_unassigned_calls}"
+        )
+        assert obs and obs[0]["hand_raise_confirmed"] is False, f"False hand raise at step {step}: {obs[0]}"
+        overlay = analyzer.last_overlay_persons
+        assert overlay and "Phone" in str(overlay[0].get("action_label", "")), (
+            f"Expected Phone label at step {step}, got {overlay}"
+        )
+
+
 
 
 

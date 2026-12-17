@@ -95,6 +95,9 @@ class DynamicThresholds:
     face_temporal_window: int = 4
     track_stitch_window_seconds: float = 20.0
     stitch_reid_threshold: float = 0.58
+    ear_phone_clearance_ratio: float = 0.72
+    live_stream_low_latency: bool = True
+    rtsp_low_latency_drain: bool = True
 
 
 @dataclass
@@ -316,12 +319,15 @@ class CameraZoneAnalyzer:
                 self.action_classifier.reset_track_hold(tid)
 
     def wants_immediate_dishware_check(self, now: float, grace_seconds: float = 12.0) -> bool:
-        """True if an occupied zone has lost occupants and needs immediate fallback scan."""
+        """True if an occupied zone lost occupants or a new call hold just started and needs an immediate object check."""
         for zid, latched in self._zone_occupied_latch.items():
             if not latched:
                 continue
             last_occ = self._zone_last_occupied_at.get(zid)
             if last_occ is not None and 0.25 < (now - last_occ) <= max(1.5, grace_seconds):
+                return True
+        for hold_started in self.action_classifier._hold_start.values():
+            if hold_started is not None and 0.0 <= (now - hold_started) <= 0.45:
                 return True
         return False
 
@@ -1214,6 +1220,7 @@ class CameraZoneAnalyzer:
                     pose_confidence=thresholds.pose_confidence,
                     hand_raise_hold_seconds=thresholds.hand_raise_hold_seconds,
                     hand_clearance_ratio=thresholds.hand_raise_head_clearance_ratio,
+                    ear_phone_clearance_ratio=thresholds.ear_phone_clearance_ratio,
                     max_wrist_jitter=thresholds.max_wrist_jitter,
                     action_confidence_threshold=thresholds.action_confidence_threshold,
                     sequence_window_frames=thresholds.sequence_window_frames,
@@ -1261,6 +1268,7 @@ class CameraZoneAnalyzer:
                     now=now,
                     pose_confidence=thresholds.pose_confidence,
                     hand_clearance_ratio=thresholds.hand_raise_head_clearance_ratio,
+                    ear_phone_clearance_ratio=thresholds.ear_phone_clearance_ratio,
                     max_wrist_jitter=thresholds.max_wrist_jitter,
                     action_confidence_threshold=thresholds.action_confidence_threshold,
                     sequence_window_frames=thresholds.sequence_window_frames,
@@ -1439,6 +1447,7 @@ class CameraZoneAnalyzer:
                             pose_confidence=thresholds.pose_confidence,
                             hand_raise_hold_seconds=thresholds.hand_raise_hold_seconds,
                             hand_clearance_ratio=thresholds.hand_raise_head_clearance_ratio,
+                            ear_phone_clearance_ratio=thresholds.ear_phone_clearance_ratio,
                             max_wrist_jitter=thresholds.max_wrist_jitter,
                             action_confidence_threshold=thresholds.action_confidence_threshold,
                             sequence_window_frames=thresholds.sequence_window_frames,

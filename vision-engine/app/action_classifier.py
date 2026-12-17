@@ -143,6 +143,7 @@ class ActionSequenceClassifier:
         pose_seq: np.ndarray | Sequence,
         pose_confidence: float = 0.25,
         head_clearance_ratio: float = 0.28,
+        ear_phone_clearance_ratio: float = 0.72,
         max_wrist_jitter: float = 0.035,
         action_confidence_threshold: float = 0.62,
         phone_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
@@ -297,6 +298,20 @@ class ActionSequenceClassifier:
             dists = [float(np.linalg.norm(curr[w_idx, :2] - hp)) for hp in head_pts]
             min_head_dist_ratio = float(min(dists) / eff_sh_w)
 
+        forearm_tucked_to_head = bool(
+            anchor_head_pts
+            and elbow_visible
+            and curr[w_idx, 2] >= conf_th
+            and min_head_dist_ratio is not None
+            and (
+                min_head_dist_ratio <= min(0.48, float(ear_phone_clearance_ratio))
+                or (
+                    min_head_dist_ratio <= float(ear_phone_clearance_ratio)
+                    and abs(float(curr[w_idx, 0]) - hx) < abs(float(curr[e_idx, 0]) - hx) * 0.94
+                )
+            )
+        )
+
         head_ys = [float(curr[i, 1]) for i in (0, 1, 2, 3, 4) if curr[i, 2] >= 0.25]
         head_ref_y = (
             float(curr[0, 1])
@@ -306,13 +321,30 @@ class ActionSequenceClassifier:
             else float(curr[sh_idx, 1])
         )
         min_head_y = float(min(head_ys)) if head_ys else head_ref_y
-        high_above_head = bool(curr[w_idx, 2] >= conf_th and curr[w_idx, 1] < head_ref_y - 0.05 * eff_torso_h)
+        crown_ref_y = min_head_y - 0.18 * head_h
+        high_above_head = bool(curr[w_idx, 2] >= conf_th and curr[w_idx, 1] < crown_ref_y)
         true_overhead_above_head = bool(
             curr[w_idx, 2] >= conf_th and curr[w_idx, 1] < min_head_y - 0.30 * eff_torso_h
         )
+        in_ear_phone_zone = bool(
+            not high_above_head
+            and not inside_hair_crown
+            and curr[w_idx, 2] >= conf_th
+            and curr[sh_idx, 2] >= conf_th
+            and curr[w_idx, 1] <= float(curr[sh_idx, 1]) + 0.06 * eff_torso_h
+            and min_head_dist_ratio is not None
+            and min_head_dist_ratio <= float(ear_phone_clearance_ratio)
+            and (
+                forearm_tucked_to_head
+                or not elbow_visible
+                or float(curr[e_idx, 1]) >= float(curr[sh_idx, 1]) - 0.04 * eff_torso_h
+            )
+        )
         outward_l_raise = bool(
-            min_head_dist_ratio is not None
-            and min_head_dist_ratio >= max(0.65, head_clearance_ratio)
+            not in_ear_phone_zone
+            and not forearm_tucked_to_head
+            and min_head_dist_ratio is not None
+            and min_head_dist_ratio >= max(0.75, float(ear_phone_clearance_ratio), float(head_clearance_ratio))
             and curr[w_idx, 2] >= conf_th
             and curr[sh_idx, 2] >= conf_th
             and curr[w_idx, 1] < float(curr[sh_idx, 1]) - 0.04 * eff_torso_h
@@ -465,10 +497,10 @@ class ActionSequenceClassifier:
             elif predicted_class == "stretching":
                 predicted_class = "normal_sitting"
                 top_conf = float(max(probs.get("normal_sitting", 0.0), 0.78))
-        elif holding_phone:
-            rejection_reason = "holding_phone"
+        elif holding_phone or in_ear_phone_zone:
+            rejection_reason = "holding_phone" if holding_phone else "phone_call_ear_posture"
             predicted_class = "grooming_or_phone"
-            top_conf = float(max(probs.get("grooming_or_phone", 0.0), 0.82))
+            top_conf = float(max(probs.get("grooming_or_phone", 0.0), 0.84))
         elif horizontal_desk_reach:
             rejection_reason = "horizontal_desk_reach"
             if predicted_class == "calling_waiter":
@@ -507,13 +539,14 @@ class ActionSequenceClassifier:
             and (
                 holding_phone
                 or two_hand_phone_posture
+                or in_ear_phone_zone
                 or (
                     predicted_class == "grooming_or_phone"
                     and (l_up_sh or r_up_sh)
                     and not inside_hair_crown
                     and not elbow_lifted
                     and min_head_dist_ratio is not None
-                    and min_head_dist_ratio < 0.55
+                    and min_head_dist_ratio < float(ear_phone_clearance_ratio)
                 )
             )
         )
@@ -554,6 +587,7 @@ class ActionSequenceClassifier:
         pose_confidence: float = 0.25,
         hand_raise_hold_seconds: float = 1.8,
         hand_clearance_ratio: float = 0.28,
+        ear_phone_clearance_ratio: float = 0.72,
         max_wrist_jitter: float = 0.035,
         action_confidence_threshold: float = 0.62,
         sequence_window_frames: int = 10,
@@ -591,6 +625,7 @@ class ActionSequenceClassifier:
             np.stack(recent, axis=0),
             pose_confidence=pose_confidence,
             head_clearance_ratio=hand_clearance_ratio,
+            ear_phone_clearance_ratio=ear_phone_clearance_ratio,
             max_wrist_jitter=max_wrist_jitter,
             action_confidence_threshold=action_confidence_threshold,
             phone_boxes_norm=phone_boxes_norm,
@@ -616,6 +651,7 @@ class ActionSequenceClassifier:
         now: float,
         pose_confidence: float = 0.25,
         hand_clearance_ratio: float = 0.28,
+        ear_phone_clearance_ratio: float = 0.72,
         max_wrist_jitter: float = 0.035,
         action_confidence_threshold: float = 0.62,
         sequence_window_frames: int = 10,
@@ -638,6 +674,7 @@ class ActionSequenceClassifier:
             np.stack(recent, axis=0),
             pose_confidence=pose_confidence,
             head_clearance_ratio=hand_clearance_ratio,
+            ear_phone_clearance_ratio=ear_phone_clearance_ratio,
             max_wrist_jitter=max_wrist_jitter,
             action_confidence_threshold=action_confidence_threshold,
             phone_boxes_norm=phone_boxes_norm,

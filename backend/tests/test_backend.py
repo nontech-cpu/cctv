@@ -472,3 +472,41 @@ def test_unassigned_floor_call_alert_creation_and_dedup():
         alerts_zoned = client.get(f"/api/alerts?camera_id={cam_id}&limit=10").json()
         assert [a for a in alerts_zoned if a["zone_id"] is None] == []
 
+
+def test_binary_lvf1_live_frame_relay_and_low_latency_settings():
+    """Verify binary LVF1 live frame decoding and new ear-phone + low-latency settings persistence."""
+    import struct
+    from app.ws_manager import ConnectionManager
+
+    mgr = ConnectionManager()
+    sample_jpg = b"\xff\xd8\xff\xe0BINARY_LIVE_JPEG\xff\xd9"
+    pkt = b"LVF1" + struct.pack(">IB3x", 42, 1) + sample_jpg
+    assert mgr.handle_live_binary_message(pkt) is True
+    assert mgr.handle_live_binary_message(b"BAD!" + sample_jpg) is False
+    stored = mgr._live_overlay_frames.get(42)
+    assert stored is not None and stored[0] == sample_jpg
+
+    with TestClient(app) as client:
+        res = client.put(
+            "/api/settings",
+            json={
+                "ear_phone_clearance_ratio": 0.78,
+                "live_stream_low_latency": False,
+                "rtsp_low_latency_drain": True,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["ear_phone_clearance_ratio"] == 0.78
+        assert body["live_stream_low_latency"] is False
+        assert body["rtsp_low_latency_drain"] is True
+
+        from app.config import get_settings
+        vcfg = client.get(
+            "/api/vision/config",
+            headers={"X-License-Key": get_settings().license_key},
+        ).json()
+        assert vcfg["settings"]["ear_phone_clearance_ratio"] == 0.78
+        assert vcfg["settings"]["live_stream_low_latency"] is False
+        assert vcfg["settings"]["rtsp_low_latency_drain"] is True
+
