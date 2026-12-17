@@ -460,6 +460,9 @@ def attendance_to_out(
             )
         )
 
+    completed_outs = [s.out_at for s in session_outs if s.out_at is not None]
+    last_completed_out_at = completed_outs[-1] if completed_outs else log.exit_at
+
     return AttendanceLogOut(
         id=log.id,
         employee_id=log.employee_id,
@@ -473,6 +476,7 @@ def attendance_to_out(
         first_seen_at=log.first_seen_at,
         last_seen_at=log.last_seen_at,
         exit_at=log.exit_at,
+        last_completed_out_at=last_completed_out_at,
         is_currently_present=log.is_currently_present,
         visit_count=log.visit_count,
         status=log.status,
@@ -602,6 +606,25 @@ def process_attendance_observations(
                     created_alerts.append(alert)
             else:
                 if not log.is_currently_present:
+                    existing_sess_count = (
+                        db.query(AttendanceSession.id)
+                        .filter(AttendanceSession.attendance_log_id == log.id)
+                        .count()
+                    )
+                    if existing_sess_count == 0:
+                        prior_out = log.exit_at or log.last_seen_at
+                        db.add(
+                            AttendanceSession(
+                                attendance_log_id=log.id,
+                                employee_id=emp.id,
+                                date_str=date_str,
+                                camera_id=log.camera_id,
+                                in_at=log.first_seen_at,
+                                out_at=prior_out,
+                                duration_seconds=max(0.0, float(log.accumulated_seconds)),
+                                status="COMPLETED",
+                            )
+                        )
                     # Close any orphaned unclosed session before opening the new re-entry session
                     open_sessions = (
                         db.query(AttendanceSession)

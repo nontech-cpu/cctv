@@ -119,6 +119,14 @@ export const api = {
   getLiveStreamUrl: (cameraId: number, overlay = false, streamKey: number = Date.now()) =>
     `${API_BASE_URL}/api/cameras/${cameraId}/live?overlay=${overlay ? "true" : "false"}&t=${streamKey}`,
 
+  getLiveStatus: () =>
+    request<{
+      active_live_viewers: Record<string, number>;
+      frame_seqs?: Record<string, number>;
+      frame_age_seconds?: Record<string, number>;
+      vision_connected?: boolean;
+    }>("/api/cameras/live-status"),
+
   autoDetectZones: (cameraId: number, mode: AutoDetectMode) =>
     request<AutoDetectResponse>(`/api/cameras/${cameraId}/auto-detect`, {
       method: "POST",

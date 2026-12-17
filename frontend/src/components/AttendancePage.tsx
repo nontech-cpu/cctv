@@ -112,6 +112,15 @@ export function AttendancePage({ attendanceVersion }: Props) {
     void loadData();
   }, [loadData, attendanceVersion]);
 
+  // Keep today's register live (Last Seen, Span, Inside) even between IN/OUT state transitions
+  useEffect(() => {
+    if (activeTab !== "register" || selectedDate !== getLocalTodayStr()) return;
+    const timer = window.setInterval(() => {
+      void loadData();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, selectedDate, loadData]);
+
   const handleRoleChange = (nextRole: EmployeeRole) => {
     setRole(nextRole);
     if (nextRole === "cleaning") {
@@ -390,8 +399,8 @@ export function AttendancePage({ attendanceVersion }: Props) {
                     <th className="py-2.5 pr-3 font-semibold">Person (IN/OUT Log)</th>
                     <th className="py-2.5 px-3 font-semibold">Role &amp; Shift</th>
                     <th className="py-2.5 px-3 font-semibold">First In</th>
+                    <th className="py-2.5 px-3 font-semibold">Presence / Last Out</th>
                     <th className="py-2.5 px-3 font-semibold">Last Seen</th>
-                    <th className="py-2.5 px-3 font-semibold">Presence</th>
                     <th className="py-2.5 px-3 font-semibold">Office Span &amp; Active</th>
                     <th className="py-2.5 px-3 font-semibold">Status</th>
                     <th className="py-2.5 pl-3 text-right font-semibold">Match</th>
@@ -440,7 +449,7 @@ export function AttendancePage({ attendanceVersion }: Props) {
                                 <div className="text-[11px] text-slate-400">
                                   {row.department} •{" "}
                                   <span className="text-indigo-300">
-                                    {row.visit_count} session(s)
+                                    {row.visit_count} IN/OUT
                                   </span>
                                   {row.total_break_minutes > 0
                                     ? ` • ${formatMinutes(row.total_break_minutes)} break`
@@ -466,20 +475,27 @@ export function AttendancePage({ attendanceVersion }: Props) {
                           <td className="py-3 px-3 font-medium text-emerald-300">
                             {formatUtcToLocalTime(row.first_seen_at)}
                           </td>
-                          <td className="py-3 px-3 font-medium text-sky-300">
-                            {formatUtcToLocalTime(row.last_seen_at)}
-                          </td>
                           <td className="py-3 px-3">
                             {row.is_currently_present ? (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
-                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                                Inside Now
-                              </span>
+                              <div>
+                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                  Inside Now
+                                </span>
+                                {row.last_completed_out_at && (
+                                  <div className="mt-0.5 text-[11px] text-amber-300/90">
+                                    Last Out {formatUtcToLocalTime(row.last_completed_out_at)}
+                                  </div>
+                                )}
+                              </div>
                             ) : (
-                              <span className="text-slate-300">
-                                Out {formatUtcToLocalTime(row.exit_at)}
+                              <span className="font-medium text-amber-300">
+                                Out {formatUtcToLocalTime(row.exit_at || row.last_completed_out_at || row.last_seen_at)}
                               </span>
                             )}
+                          </td>
+                          <td className="py-3 px-3 font-medium text-sky-300">
+                            {formatUtcToLocalTime(row.last_seen_at)}
                           </td>
                           <td className="py-3 px-3 text-slate-200">
                             <div className="font-semibold">

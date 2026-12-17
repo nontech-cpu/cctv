@@ -80,6 +80,8 @@ class DynamicThresholds:
     attendance_recheck_seconds: float = 3.0
     face_roi_recheck_seconds: float = 0.25
     face_min_pixel_size: float = 14.0
+    live_stream_max_seconds: float = 0.0
+    live_stream_stall_seconds: float = 8.0
     live_stream_max_dim: int = 1920
     live_stream_jpeg_quality: int = 88
     live_stream_sharpening: bool = True

@@ -10,10 +10,10 @@ import time
 from typing import Optional, Union
 from urllib.parse import urlparse
 
-# Must be set before OpenCV/FFmpeg opens any RTSP stream for zero-buffer TCP playback
+# Must be set before OpenCV/FFmpeg opens any RTSP stream for zero-buffer TCP playback with 5s I/O timeout
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;200000",
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;200000|rw_timeout;5000000",
 )
 
 import cv2
@@ -32,6 +32,7 @@ class CameraStream:
         self._lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_timestamp: float = 0.0
+        self._frame_seq: int = 0
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._connected = False
@@ -74,6 +75,13 @@ class CameraStream:
             if self._latest_frame is None:
                 return None, 0.0
             return self._latest_frame.copy(), self._latest_timestamp
+
+    def get_latest_frame_info(self) -> tuple[Optional[np.ndarray], int, float]:
+        """Return (frame_copy, monotonic_seq, timestamp) without re-encoding duplicate frames."""
+        with self._lock:
+            if self._latest_frame is None:
+                return None, self._frame_seq, 0.0
+            return self._latest_frame.copy(), self._frame_seq, self._latest_timestamp
 
     def get_snapshot_jpeg(self, quality: int = 88) -> Optional[bytes]:
         """Encode the latest crisp RAM frame to JPEG bytes in memory (never written to disk)."""
@@ -148,6 +156,7 @@ class CameraStream:
                             with self._lock:
                                 self._latest_frame = frame
                                 self._latest_timestamp = time.monotonic()
+                                self._frame_seq += 1
                             continue
                     self._connected = False
                     logger.warning("[%s] Stream dropped. Reconnecting...", self.name)
@@ -156,6 +165,7 @@ class CameraStream:
                 with self._lock:
                     self._latest_frame = frame
                     self._latest_timestamp = time.monotonic()
+                    self._frame_seq += 1
 
                 if file_delay > 0:
                     time.sleep(file_delay)

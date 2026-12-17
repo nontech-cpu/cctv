@@ -22,6 +22,7 @@ export interface SystemSettings {
   zone_padding_ratio: number;
   furniture_detect_confidence: number;
   live_stream_max_seconds: number;
+  live_stream_stall_seconds: number;
   hand_raise_head_clearance_ratio: number;
   action_confidence_threshold: number;
   max_wrist_jitter: number;
@@ -212,6 +213,7 @@ export interface AttendanceLog {
   first_seen_at: string;
   last_seen_at: string;
   exit_at: string | null;
+  last_completed_out_at: string | null;
   is_currently_present: boolean;
   visit_count: number;
   status: "ON_TIME" | "LATE" | "EARLY" | string;

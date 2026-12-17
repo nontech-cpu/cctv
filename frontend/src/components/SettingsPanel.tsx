@@ -48,6 +48,7 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
         zone_padding_ratio: form.zone_padding_ratio,
         furniture_detect_confidence: form.furniture_detect_confidence,
         live_stream_max_seconds: form.live_stream_max_seconds,
+        live_stream_stall_seconds: form.live_stream_stall_seconds,
         hand_raise_head_clearance_ratio: form.hand_raise_head_clearance_ratio,
         action_confidence_threshold: form.action_confidence_threshold,
         max_wrist_jitter: form.max_wrist_jitter,
@@ -305,7 +306,13 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                     "Live Stream Max Timeout (s)",
                     "live_stream_max_seconds",
                     "30",
-                    "Auto-stops forgotten Watch Live tabs (default 300s)"
+                    "0 = Continuous until manually closed (or set max seconds per viewer)"
+                  )}
+                  {numField(
+                    "Live Stream Stall Watchdog (s)",
+                    "live_stream_stall_seconds",
+                    "1",
+                    "Auto-reconnects Watch Live feed if frames stall longer than N sec (default 8s)"
                   )}
                   {numField(
                     "Head Clearance Ratio",

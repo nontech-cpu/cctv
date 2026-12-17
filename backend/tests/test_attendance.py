@@ -563,3 +563,70 @@ def test_short_phone_break_exit_and_reentry_at_default_grace():
         assert row["sessions"][1]["in_at"] == t_in2.isoformat()
         assert row["sessions"][1]["out_at"] is None
         assert row["sessions"][1]["is_active"] is True
+        assert row["last_completed_out_at"] == t_out1.isoformat()
+
+
+def test_legacy_attendance_log_backfills_prior_session_on_reentry():
+    """Pre-existing AttendanceLog rows with 0 child AttendanceSession rows reconstruct Session #1 cleanly."""
+    from app.models import AttendanceSession
+
+    db = SessionLocal()
+    try:
+        cam = Camera(name="cp plus", source="0", location="Main", enabled=True)
+        db.add(cam)
+        settings = SystemSettings(id=1)
+        db.add(settings)
+        emp = Employee(name="Parul", role="employee", shift_start_time="10:00", active=True)
+        db.add(emp)
+        db.commit()
+        db.refresh(cam)
+        db.refresh(settings)
+        db.refresh(emp)
+
+        local_tz = datetime.now().astimezone().tzinfo
+        lt1 = datetime(2026, 12, 16, 10, 5, 0, tzinfo=local_tz)
+        t1 = lt1.astimezone(timezone.utc).replace(tzinfo=None)
+        lt_out = datetime(2026, 12, 16, 13, 15, 0, tzinfo=local_tz)
+        t_out = lt_out.astimezone(timezone.utc).replace(tzinfo=None)
+        lt_back = datetime(2026, 12, 16, 13, 25, 0, tzinfo=local_tz)
+        t_back = lt_back.astimezone(timezone.utc).replace(tzinfo=None)
+
+        legacy_log = AttendanceLog(
+            employee_id=emp.id,
+            date_str=lt1.strftime("%Y-%m-%d"),
+            camera_id=cam.id,
+            first_seen_at=t1,
+            last_seen_at=t_out,
+            active_session_start=t1,
+            exit_at=t_out,
+            accumulated_seconds=(t_out - t1).total_seconds(),
+            is_currently_present=False,
+            visit_count=1,
+            status="ON_TIME",
+            late_minutes=5,
+            match_confidence=0.80,
+            owner_notified=True,
+        )
+        db.add(legacy_log)
+        db.commit()
+        db.refresh(legacy_log)
+
+        process_attendance_observations(
+            db,
+            cam.id,
+            [AttendanceObservation(employee_id=emp.id, track_id=8, confidence=0.85)],
+            settings,
+            now=t_back,
+            local_now_override=lt_back,
+        )
+        sess_rows = (
+            db.query(AttendanceSession)
+            .filter(AttendanceSession.attendance_log_id == legacy_log.id)
+            .order_by(AttendanceSession.in_at.asc())
+            .all()
+        )
+        assert len(sess_rows) == 2
+        assert sess_rows[0].in_at == t1 and sess_rows[0].out_at == t_out and sess_rows[0].status == "COMPLETED"
+        assert sess_rows[1].in_at == t_back and sess_rows[1].out_at is None and sess_rows[1].status == "ACTIVE"
+    finally:
+        db.close()

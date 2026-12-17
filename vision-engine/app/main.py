@@ -105,10 +105,13 @@ class VisionEngineService:
         self._enrolled_employees_cache: list[dict[str, Any]] = []
         self.zone_states: dict[int, str] = {}
         self._live_stream_prefs: dict[int, dict[str, Any]] = {}
+        self._latest_live_lock = threading.Lock()
+        self._latest_live_frames: dict[int, str] = {}
         self._config_lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._ws_send_queue: Optional[asyncio.Queue[str]] = None
+        self._live_notify: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     def fetch_and_apply_config(self) -> bool:
@@ -161,6 +164,8 @@ class VisionEngineService:
             attendance_recheck_seconds=float(s.get("attendance_recheck_seconds", 3.0)),
             face_roi_recheck_seconds=float(s.get("face_roi_recheck_seconds", 0.25)),
             face_min_pixel_size=float(s.get("face_min_pixel_size", 14.0)),
+            live_stream_max_seconds=float(s.get("live_stream_max_seconds", 0.0) if s.get("live_stream_max_seconds") is not None else 0.0),
+            live_stream_stall_seconds=float(s.get("live_stream_stall_seconds", 8.0)),
             live_stream_max_dim=int(s.get("live_stream_max_dim", 1920)),
             live_stream_jpeg_quality=int(s.get("live_stream_jpeg_quality", 88)),
             live_stream_sharpening=bool(s.get("live_stream_sharpening", True)),
@@ -280,6 +285,7 @@ class VisionEngineService:
                             "date_str": item["date_str"],
                             "daily_face_embeddings": item["daily_face_embeddings"],
                             "daily_torso_signatures": item["daily_torso_signatures"],
+                            "daily_body_embeddings": item.get("daily_body_embeddings", []),
                         },
                         headers=headers,
                         timeout=3.0,
@@ -314,6 +320,14 @@ class VisionEngineService:
                 self._ws_send_queue.put_nowait(msg)
 
         self._loop.call_soon_threadsafe(_put)
+
+    def _enqueue_live_frame_message(self, camera_id: int, payload: dict[str, Any]) -> None:
+        """Keep only the single freshest serialized live JPEG per camera so WS telemetry/pings never stall."""
+        msg = json.dumps(payload)
+        with self._latest_live_lock:
+            self._latest_live_frames[camera_id] = msg
+        if self._loop is not None and self._live_notify is not None:
+            self._loop.call_soon_threadsafe(self._live_notify.set)
 
     def _send_telemetry_http_fallback(self, batch: dict[str, Any]) -> None:
         url = f"{self.cfg.backend_url.rstrip('/')}/api/vision/telemetry"
@@ -895,6 +909,7 @@ class VisionEngineService:
     def _live_stream_worker(self) -> None:
         """On-demand RAM-only MJPEG frame sender (0% idle CPU/network when no viewers)."""
         last_sent: dict[int, float] = {}
+        last_seq_sent: dict[int, tuple[int, bool]] = {}
 
         while not self._stop_event.is_set():
             with self._config_lock:
@@ -905,6 +920,7 @@ class VisionEngineService:
                 ]
 
             if not active:
+                last_seq_sent.clear()
                 time.sleep(0.15)
                 continue
 
@@ -927,13 +943,20 @@ class VisionEngineService:
                 if stream is None:
                     continue
 
-                frame, _ = stream.get_latest_frame()
+                frame, seq, _ = stream.get_latest_frame_info()
                 if frame is None:
+                    continue
+                need_overlay = bool(pref.get("overlay", False))
+                # Skip duplicate encoding unless frame_seq changed or 2s keepalive heartbeat elapsed
+                if (
+                    last_seq_sent.get(cid) == (seq, need_overlay)
+                    and (now - last_sent.get(cid, 0.0)) < 2.0
+                ):
                     continue
 
                 did_send = True
                 last_sent[cid] = now
-                need_overlay = bool(pref.get("overlay", False))
+                last_seq_sent[cid] = (seq, need_overlay)
                 preview_frame = _resize_for_inference(frame, live_max_dim)
                 if live_sharpen:
                     preview_frame = _sharpen_preview_frame(preview_frame)
@@ -948,13 +971,14 @@ class VisionEngineService:
                 if not ok_enc:
                     continue
                 b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-                self._enqueue_ws_message(
+                self._enqueue_live_frame_message(
+                    cid,
                     {
                         "type": "live_frame",
                         "camera_id": cid,
                         "overlay": need_overlay,
                         "jpeg_b64": b64,
-                    }
+                    },
                 )
 
             if not did_send:
@@ -965,13 +989,20 @@ class VisionEngineService:
         ws_url = f"{self.cfg.backend_ws_url.rstrip('/')}/ws/vision"
         self._loop = asyncio.get_running_loop()
         self._ws_send_queue = asyncio.Queue(maxsize=32)
+        self._live_notify = asyncio.Event()
         backoff = 1.0
 
         while not self._stop_event.is_set():
             try:
-                async with websockets.connect(ws_url, max_size=8 * 1024 * 1024) as ws:
+                async with websockets.connect(
+                    ws_url,
+                    max_size=8 * 1024 * 1024,
+                    ping_interval=15,
+                    ping_timeout=20,
+                ) as ws:
                     logger.info("Connected to backend WebSocket: %s", ws_url)
                     backoff = 1.0
+                    ws_send_lock = asyncio.Lock()
                     # Sync config immediately upon reconnect
                     await asyncio.to_thread(self.fetch_and_apply_config)
 
@@ -979,7 +1010,22 @@ class VisionEngineService:
                         assert self._ws_send_queue is not None
                         while not self._stop_event.is_set():
                             msg = await self._ws_send_queue.get()
-                            await ws.send(msg)
+                            async with ws_send_lock:
+                                await ws.send(msg)
+
+                    async def _live_sender():
+                        assert self._live_notify is not None
+                        while not self._stop_event.is_set():
+                            await self._live_notify.wait()
+                            self._live_notify.clear()
+                            while not self._stop_event.is_set():
+                                with self._latest_live_lock:
+                                    if not self._latest_live_frames:
+                                        break
+                                    cid = next(iter(self._latest_live_frames))
+                                    live_msg = self._latest_live_frames.pop(cid)
+                                async with ws_send_lock:
+                                    await ws.send(live_msg)
 
                     async def _receiver():
                         async for raw in ws:
@@ -1082,9 +1128,10 @@ class VisionEngineService:
                                     analyzer.apply_attend_cooldown(zid, cooldown_seconds=cooldown)
 
                     sender_task = asyncio.create_task(_sender())
+                    live_sender_task = asyncio.create_task(_live_sender())
                     receiver_task = asyncio.create_task(_receiver())
                     done, pending = await asyncio.wait(
-                        {sender_task, receiver_task},
+                        {sender_task, live_sender_task, receiver_task},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     for task in pending:

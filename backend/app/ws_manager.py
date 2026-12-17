@@ -24,9 +24,11 @@ class ConnectionManager:
         # On-demand live MJPEG viewer refcounting (zero idle overhead when 0)
         self.active_live_viewers: dict[int, int] = {}
         self.active_overlay_viewers: dict[int, int] = {}
-        self._live_raw_frames: dict[int, tuple[bytes, float]] = {}
-        self._live_overlay_frames: dict[int, tuple[bytes, float]] = {}
-        self._live_frame_events: dict[int, asyncio.Event] = {}
+        self._live_raw_frames: dict[int, tuple[bytes, float, int]] = {}
+        self._live_overlay_frames: dict[int, tuple[bytes, float, int]] = {}
+        self._live_frame_conds: dict[int, asyncio.Condition] = {}
+        self._live_frame_seqs: dict[int, int] = {}
+        self._live_last_rx_at: dict[int, float] = {}
         self.latest_hardware: dict[str, Any] = {
             "device_label": "Waiting for Vision Engine...",
             "backend": "offline",
@@ -236,8 +238,8 @@ class ConnectionManager:
                     self.active_overlay_viewers.get(camera_id, 0) + 1
                 )
             need_overlay = self.active_overlay_viewers.get(camera_id, 0) > 0
-            if camera_id not in self._live_frame_events:
-                self._live_frame_events[camera_id] = asyncio.Event()
+            if camera_id not in self._live_frame_conds:
+                self._live_frame_conds[camera_id] = asyncio.Condition()
 
         await self.broadcast_vision(
             {
@@ -265,6 +267,7 @@ class ConnectionManager:
             if new_count == 0:
                 self._live_raw_frames.pop(camera_id, None)
                 self._live_overlay_frames.pop(camera_id, None)
+                self._live_last_rx_at.pop(camera_id, None)
 
         await self.broadcast_vision(
             {
@@ -277,19 +280,50 @@ class ConnectionManager:
         )
         return new_count
 
+    def _schedule_cond_notify(self, cond: asyncio.Condition) -> None:
+        async def _wake() -> None:
+            async with cond:
+                cond.notify_all()
+
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(_wake())
+        except RuntimeError:
+            pass
+
     def handle_live_frame_message(
         self, camera_id: int, jpeg_b64: str, overlay: bool = False
     ) -> None:
-        """Store incoming live JPEG frame in RAM and wake waiting MJPEG streams."""
+        """Store incoming live JPEG frame in RAM and notify all active MJPEG viewers without race drops."""
         raw = base64.b64decode(jpeg_b64)
         now_ts = time.monotonic()
+        seq = self._live_frame_seqs.get(camera_id, 0) + 1
+        self._live_frame_seqs[camera_id] = seq
+        self._live_last_rx_at[camera_id] = now_ts
         if overlay:
-            self._live_overlay_frames[camera_id] = (raw, now_ts)
+            self._live_overlay_frames[camera_id] = (raw, now_ts, seq)
         else:
-            self._live_raw_frames[camera_id] = (raw, now_ts)
-        ev = self._live_frame_events.get(camera_id)
-        if ev is not None:
-            ev.set()
+            self._live_raw_frames[camera_id] = (raw, now_ts, seq)
+        cond = self._live_frame_conds.get(camera_id)
+        if cond is not None:
+            self._schedule_cond_notify(cond)
+
+    def get_live_stream_health(self) -> dict[str, Any]:
+        """Return viewer counts, latest frame sequences, and frame age for browser stall watchdogs."""
+        now_ts = time.monotonic()
+        active = {str(cid): cnt for cid, cnt in self.active_live_viewers.items() if cnt > 0}
+        seqs = {str(cid): int(self._live_frame_seqs.get(cid, 0)) for cid in self.active_live_viewers if self.active_live_viewers[cid] > 0}
+        ages = {
+            str(cid): round(max(0.0, now_ts - self._live_last_rx_at[cid]), 2)
+            for cid in self.active_live_viewers
+            if self.active_live_viewers[cid] > 0 and cid in self._live_last_rx_at
+        }
+        return {
+            "active_live_viewers": active,
+            "frame_seqs": seqs,
+            "frame_age_seconds": ages,
+            "vision_connected": len(self.vision_clients) > 0,
+        }
 
     async def get_next_live_frame(
         self,
@@ -298,31 +332,34 @@ class ConnectionManager:
         last_ts: float,
         timeout: float = 0.5,
     ) -> tuple[Optional[bytes], float]:
-        """Wait for a newer RAM live frame for camera_id, returning (jpeg_bytes, ts)."""
+        """Wait atomically for a newer RAM live frame for camera_id, returning (jpeg_bytes, ts)."""
         store = self._live_overlay_frames if overlay else self._live_raw_frames
         entry = store.get(camera_id)
         if entry and entry[1] > last_ts:
-            return entry
+            return entry[0], entry[1]
 
-        ev = self._live_frame_events.get(camera_id)
-        if ev is None:
-            ev = asyncio.Event()
-            self._live_frame_events[camera_id] = ev
-        ev.clear()
+        cond = self._live_frame_conds.get(camera_id)
+        if cond is None:
+            cond = asyncio.Condition()
+            self._live_frame_conds[camera_id] = cond
 
-        try:
-            await asyncio.wait_for(ev.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            pass
+        async with cond:
+            # Re-check inside lock before waiting so a concurrent frame is never missed
+            entry = store.get(camera_id)
+            if entry and entry[1] > last_ts:
+                return entry[0], entry[1]
+            try:
+                await asyncio.wait_for(cond.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
 
         entry = store.get(camera_id)
         if entry and entry[1] > last_ts:
-            return entry
-        # Fallback: if overlay requested but only raw frame arrived so far, yield raw
+            return entry[0], entry[1]
         if overlay:
             raw_entry = self._live_raw_frames.get(camera_id)
             if raw_entry and raw_entry[1] > last_ts:
-                return raw_entry
+                return raw_entry[0], raw_entry[1]
         return None, last_ts
 
 

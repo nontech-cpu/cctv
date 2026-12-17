@@ -29,7 +29,8 @@ class SystemSettingsBase(BaseModel):
     staff_proximity_radius: float = Field(default=0.15, ge=0.02, le=0.6)
     zone_padding_ratio: float = Field(default=0.10, ge=0.0, le=0.6)
     furniture_detect_confidence: float = Field(default=0.20, ge=0.05, le=0.9)
-    live_stream_max_seconds: float = Field(default=300.0, ge=10.0, le=3600.0)
+    live_stream_max_seconds: float = Field(default=0.0, ge=0.0, le=86400.0)
+    live_stream_stall_seconds: float = Field(default=8.0, ge=3.0, le=60.0)
     hand_raise_head_clearance_ratio: float = Field(default=0.28, ge=0.05, le=2.0)
     action_confidence_threshold: float = Field(default=0.62, ge=0.3, le=0.99)
     max_wrist_jitter: float = Field(default=0.035, ge=0.005, le=0.3)
@@ -80,7 +81,8 @@ class SystemSettingsUpdate(BaseModel):
     staff_proximity_radius: Optional[float] = Field(default=None, ge=0.02, le=0.6)
     zone_padding_ratio: Optional[float] = Field(default=None, ge=0.0, le=0.6)
     furniture_detect_confidence: Optional[float] = Field(default=None, ge=0.05, le=0.9)
-    live_stream_max_seconds: Optional[float] = Field(default=None, ge=10.0, le=3600.0)
+    live_stream_max_seconds: Optional[float] = Field(default=None, ge=0.0, le=86400.0)
+    live_stream_stall_seconds: Optional[float] = Field(default=None, ge=3.0, le=60.0)
     hand_raise_head_clearance_ratio: Optional[float] = Field(default=None, ge=0.05, le=2.0)
     action_confidence_threshold: Optional[float] = Field(default=None, ge=0.3, le=0.99)
     max_wrist_jitter: Optional[float] = Field(default=None, ge=0.005, le=0.3)
@@ -455,6 +457,7 @@ class AttendanceLogOut(BaseModel):
     first_seen_at: datetime
     last_seen_at: datetime
     exit_at: Optional[datetime] = None
+    last_completed_out_at: Optional[datetime] = None
     is_currently_present: bool
     visit_count: int
     status: str

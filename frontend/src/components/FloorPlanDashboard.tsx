@@ -11,6 +11,7 @@ import {
   Hand,
   Maximize2,
   Minimize2,
+  RefreshCw,
   Sparkles,
   Users,
   Utensils,
@@ -125,8 +126,12 @@ export function FloorPlanDashboard({
   const [showOverlay, setShowOverlay] = useState(true);
   const [streamKey, setStreamKey] = useState(() => Date.now());
   const [streamError, setStreamError] = useState(false);
+  const [streamStalled, setStreamStalled] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const liveImgRef = useRef<HTMLImageElement | null>(null);
+  const lastFrameSeqRef = useRef<number>(-1);
+  const lastProgressAtRef = useRef<number>(Date.now());
+  const retryTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -134,11 +139,24 @@ export function FloorPlanDashboard({
   }, []);
 
   const closeLiveModal = () => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     if (liveImgRef.current) {
       liveImgRef.current.src = "";
     }
+    setStreamStalled(false);
     setIsFullscreen(false);
     setLiveModalOpen(false);
+  };
+
+  const reconnectLiveStream = () => {
+    lastFrameSeqRef.current = -1;
+    lastProgressAtRef.current = Date.now();
+    setStreamError(false);
+    setStreamStalled(false);
+    setStreamKey(Date.now());
   };
 
   const openLiveModal = () => {
@@ -148,10 +166,76 @@ export function FloorPlanDashboard({
         : cameras.find((c) => c.enabled)?.id ?? cameras[0]?.id ?? null;
     if (targetId === null) return;
     setLiveCamId(targetId);
+    lastFrameSeqRef.current = -1;
+    lastProgressAtRef.current = Date.now();
     setStreamError(false);
+    setStreamStalled(false);
     setStreamKey(Date.now());
     setLiveModalOpen(true);
   };
+
+  useEffect(() => {
+    if (!liveModalOpen || liveCamId === null) return;
+    let active = true;
+    let stallMs = 8000;
+    lastFrameSeqRef.current = -1;
+    lastProgressAtRef.current = Date.now();
+
+    void api
+      .getSettings()
+      .then((s) => {
+        if (active && typeof s.live_stream_stall_seconds === "number") {
+          stallMs = Math.max(3000, s.live_stream_stall_seconds * 1000);
+        }
+      })
+      .catch(() => {
+        // Keep 8s fallback if settings lookup fails briefly
+      });
+
+    const watchdog = window.setInterval(() => {
+      if (!active) return;
+      void api
+        .getLiveStatus()
+        .then((st) => {
+          if (!active) return;
+          const key = String(liveCamId);
+          const seq = st.frame_seqs?.[key];
+          const ageSec = st.frame_age_seconds?.[key];
+          const hasRecentFrame =
+            typeof ageSec === "number" && ageSec * 1000 < stallMs;
+          const seqAdvanced =
+            typeof seq === "number" && seq > lastFrameSeqRef.current;
+
+          if (seqAdvanced || hasRecentFrame) {
+            if (typeof seq === "number") {
+              lastFrameSeqRef.current = seq;
+            }
+            lastProgressAtRef.current = Date.now();
+            setStreamStalled(false);
+            return;
+          }
+
+          if (Date.now() - lastProgressAtRef.current >= stallMs) {
+            setStreamStalled(true);
+            lastProgressAtRef.current = Date.now();
+            setStreamError(false);
+            setStreamKey(Date.now());
+          }
+        })
+        .catch(() => {
+          // Ignore transient status poll error while backend/network settles
+        });
+    }, 2000);
+
+    return () => {
+      active = false;
+      window.clearInterval(watchdog);
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, [liveModalOpen, liveCamId]);
 
   useEffect(() => {
     if (!liveModalOpen) return;
@@ -620,8 +704,7 @@ export function FloorPlanDashboard({
                   type="button"
                   onClick={() => {
                     setShowOverlay((v) => !v);
-                    setStreamError(false);
-                    setStreamKey(Date.now());
+                    reconnectLiveStream();
                   }}
                   className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
                     showOverlay
@@ -631,6 +714,15 @@ export function FloorPlanDashboard({
                 >
                   <Eye className="h-3.5 w-3.5" />
                   Show AI Zones &amp; Pose Overlay
+                </button>
+                <button
+                  type="button"
+                  onClick={reconnectLiveStream}
+                  className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                  title="Reconnect Live Stream"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${streamStalled ? "animate-spin text-amber-400" : ""}`} />
+                  Reconnect
                 </button>
                 <button
                   type="button"
@@ -662,10 +754,22 @@ export function FloorPlanDashboard({
             </div>
 
             <div className="relative flex min-h-[420px] items-center justify-center bg-black">
+              {streamStalled && !streamError && (
+                <div className="pointer-events-none absolute top-3 left-3 z-10 flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-slate-950/85 px-3 py-1 text-[11px] font-medium text-amber-300">
+                  <RefreshCw className="h-3 w-3 animate-spin" />
+                  Reconnecting live feed...
+                </div>
+              )}
               {streamError ? (
-                <div className="p-8 text-center text-sm text-rose-300">
-                  Unable to load live stream for this camera. Verify the camera
-                  source is connected and click Close to retry.
+                <div className="p-8 text-center text-sm text-rose-300 space-y-2">
+                  <div>Live stream connection interrupted. Auto-retrying...</div>
+                  <button
+                    type="button"
+                    onClick={reconnectLiveStream}
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                  >
+                    Retry Now
+                  </button>
                 </div>
               ) : (
                 <img
@@ -673,7 +777,19 @@ export function FloorPlanDashboard({
                   key={`${liveCamId}-${showOverlay}-${streamKey}`}
                   src={api.getLiveStreamUrl(liveCamId, showOverlay, streamKey)}
                   alt="Live Camera Stream"
-                  onError={() => setStreamError(true)}
+                  onLoad={() => {
+                    setStreamStalled(false);
+                    lastProgressAtRef.current = Date.now();
+                  }}
+                  onError={() => {
+                    setStreamError(true);
+                    if (retryTimerRef.current !== null) {
+                      window.clearTimeout(retryTimerRef.current);
+                    }
+                    retryTimerRef.current = window.setTimeout(() => {
+                      reconnectLiveStream();
+                    }, 2000);
+                  }}
                   className={
                     isFullscreen
                       ? "h-[calc(96vh-62px)] w-full object-contain"

@@ -122,6 +122,9 @@ def _grab_fallback_snapshot_ram(source: str) -> Optional[bytes]:
         cap.release()
 
 
+_last_attendance_push: dict[int, float] = {}
+
+
 async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> None:
     """Apply vision-engine zone observations and broadcast updates to dashboards."""
     settings_row = _get_or_create_settings(db)
@@ -156,6 +159,13 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
     for alert in att_alerts:
         new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))
 
+    now_mono = time.monotonic()
+    periodic_attendance_sync = False
+    if batch.attendance_observations and (now_mono - _last_attendance_push.get(batch.camera_id, 0.0)) >= 12.0:
+        periodic_attendance_sync = True
+    if attendance_changed or periodic_attendance_sync:
+        _last_attendance_push[batch.camera_id] = now_mono
+
     if batch.unassigned_calls:
         cam = db.query(Camera).filter(Camera.id == batch.camera_id).first()
         cam_name = cam.name if cam else f"Camera {batch.camera_id}"
@@ -174,7 +184,7 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
         ws_manager.update_hardware_telemetry(hw_dict)
         await ws_manager.broadcast_dashboard({"type": "hardware_update", "hardware": hw_dict})
 
-    if changed_zones or new_alerts or attendance_changed:
+    if changed_zones or new_alerts or attendance_changed or periodic_attendance_sync:
         kpis = compute_daily_kpis(db).model_dump(mode="json")
         await ws_manager.broadcast_dashboard(
             {
@@ -182,7 +192,7 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
                 "zones": changed_zones,
                 "new_alerts": new_alerts,
                 "kpis": kpis,
-                "attendance_updated": attendance_changed,
+                "attendance_updated": bool(attendance_changed or periodic_attendance_sync),
             }
         )
         if changed_zones:
@@ -373,12 +383,8 @@ async def get_camera_snapshot(camera_id: int, db: Session = Depends(get_db)):
 
 @app.get("/api/cameras/live-status")
 def get_live_stream_status():
-    """Return active live viewer counts per camera_id."""
-    return {
-        "active_live_viewers": {
-            str(cid): cnt for cid, cnt in ws_manager.active_live_viewers.items() if cnt > 0
-        }
-    }
+    """Return active live viewer counts, monotonic frame sequences, and frame ages."""
+    return ws_manager.get_live_stream_health()
 
 
 def _open_fallback_capture(source: str) -> cv2.VideoCapture:
@@ -420,7 +426,8 @@ async def stream_camera_live(
         raise HTTPException(status_code=404, detail="Camera not found")
 
     settings_row = _get_or_create_settings(db)
-    max_seconds = float(getattr(settings_row, "live_stream_max_seconds", 300.0) or 300.0)
+    raw_max = getattr(settings_row, "live_stream_max_seconds", 0.0)
+    max_seconds = max(0.0, float(raw_max)) if raw_max is not None else 0.0
     jpeg_quality = int(getattr(settings_row, "live_stream_jpeg_quality", 88) or 88)
     cam_source = cam.source
     is_file = os.path.isfile(cam_source) and not cam_source.lower().startswith("rtsp://")
@@ -435,7 +442,7 @@ async def stream_camera_live(
             while True:
                 if await request.is_disconnected():
                     break
-                if (time.monotonic() - started_at) >= max_seconds:
+                if max_seconds > 0.0 and (time.monotonic() - started_at) >= max_seconds:
                     break
 
                 frame_bytes: Optional[bytes] = None

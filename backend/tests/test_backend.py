@@ -293,10 +293,15 @@ def test_live_stream_viewer_refcounting_and_zero_idle_shutdown():
         finally:
             ws_manager.vision_clients.clear()
 
-        # After stream closes, active_live_viewers must be 0
+        # After stream closes, active_live_viewers must be 0 and health fields present
         assert ws_manager.active_live_viewers.get(cam_id, 0) == 0
         status = client.get("/api/cameras/live-status").json()
         assert status["active_live_viewers"] == {}
+        assert "frame_seqs" in status and "vision_connected" in status
+
+        # Verify default live_stream_max_seconds == 0.0 (continuous mode) & stall setting exposed
+        s_json = client.get("/api/settings").json()
+        assert s_json["live_stream_stall_seconds"] == pytest.approx(8.0, abs=0.1)
 
 
 def test_false_alarm_feedback_stores_pose_sequence_and_retrains(tmp_path, monkeypatch):

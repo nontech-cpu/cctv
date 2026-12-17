@@ -53,7 +53,8 @@ def _ensure_settings_columns() -> None:
     migrations = {
         "zone_padding_ratio": "ALTER TABLE system_settings ADD COLUMN zone_padding_ratio FLOAT NOT NULL DEFAULT 0.15",
         "furniture_detect_confidence": "ALTER TABLE system_settings ADD COLUMN furniture_detect_confidence FLOAT NOT NULL DEFAULT 0.20",
-        "live_stream_max_seconds": "ALTER TABLE system_settings ADD COLUMN live_stream_max_seconds FLOAT NOT NULL DEFAULT 300.0",
+        "live_stream_max_seconds": "ALTER TABLE system_settings ADD COLUMN live_stream_max_seconds FLOAT NOT NULL DEFAULT 0.0",
+        "live_stream_stall_seconds": "ALTER TABLE system_settings ADD COLUMN live_stream_stall_seconds FLOAT NOT NULL DEFAULT 8.0",
         "hand_raise_head_clearance_ratio": "ALTER TABLE system_settings ADD COLUMN hand_raise_head_clearance_ratio FLOAT NOT NULL DEFAULT 0.28",
         "action_confidence_threshold": "ALTER TABLE system_settings ADD COLUMN action_confidence_threshold FLOAT NOT NULL DEFAULT 0.62",
         "max_wrist_jitter": "ALTER TABLE system_settings ADD COLUMN max_wrist_jitter FLOAT NOT NULL DEFAULT 0.035",
@@ -141,6 +142,12 @@ def _ensure_settings_columns() -> None:
         )
         conn.execute(
             text(
+                "UPDATE system_settings SET live_stream_max_seconds = 0.0 "
+                "WHERE ABS(live_stream_max_seconds - 300.0) < 0.001"
+            )
+        )
+        conn.execute(
+            text(
                 "UPDATE system_settings SET body_reid_margin = 0.08 "
                 "WHERE ABS(body_reid_margin - 0.10) < 0.001"
             )
@@ -203,6 +210,42 @@ def _ensure_settings_columns() -> None:
                 conn.execute(text("ALTER TABLE employees ADD COLUMN daily_reid_date VARCHAR(16)"))
             if "daily_reid_json" not in emp_cols:
                 conn.execute(text("ALTER TABLE employees ADD COLUMN daily_reid_json TEXT"))
+
+        if "attendance_logs" in inspector.get_table_names() and "attendance_sessions" in inspector.get_table_names():
+            # Backfill legacy AttendanceLog rows created before attendance_sessions existed
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO attendance_sessions (
+                        attendance_log_id, employee_id, date_str, camera_id, in_at, out_at, duration_seconds, status
+                    )
+                    SELECT
+                        l.id,
+                        l.employee_id,
+                        l.date_str,
+                        l.camera_id,
+                        l.first_seen_at,
+                        CASE
+                            WHEN l.is_currently_present = 1 THEN NULL
+                            ELSE COALESCE(l.exit_at, l.last_seen_at)
+                        END,
+                        CASE
+                            WHEN l.is_currently_present = 1 THEN 0.0
+                            WHEN COALESCE(l.exit_at, l.last_seen_at) > l.first_seen_at
+                                THEN l.accumulated_seconds
+                            ELSE 0.0
+                        END,
+                        CASE
+                            WHEN l.is_currently_present = 1 THEN 'ACTIVE'
+                            ELSE 'COMPLETED'
+                        END
+                    FROM attendance_logs l
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM attendance_sessions s WHERE s.attendance_log_id = l.id
+                    )
+                    """
+                )
+            )
 
 
 def init_db() -> None:
