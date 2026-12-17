@@ -22,6 +22,7 @@ import { api } from "../api";
 import type {
   AlertEvent,
   Camera,
+  CameraMonitorSummary,
   HardwareTelemetry,
   KPIStats,
   Zone,
@@ -34,6 +35,7 @@ interface Props {
   alerts: AlertEvent[];
   kpis: KPIStats;
   hardware: HardwareTelemetry;
+  cameraMonitors?: Record<number, CameraMonitorSummary>;
   onRefresh: () => Promise<void>;
 }
 
@@ -108,12 +110,23 @@ function formatSeconds(val: number | null): string {
   return `${m}m ${s}s`;
 }
 
+function formatCompactSec(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}m ${rem}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
 export function FloorPlanDashboard({
   zones,
   cameras,
   alerts,
   kpis,
   hardware,
+  cameraMonitors = {},
   onRefresh,
 }: Props) {
   const [selectedCamId, setSelectedCamId] = useState<number | "all">("all");
@@ -755,7 +768,7 @@ export function FloorPlanDashboard({
               </div>
             </div>
 
-            <div className="relative flex min-h-[420px] items-center justify-center bg-black">
+            <div className="relative flex min-h-[320px] items-center justify-center bg-black">
               {streamStalled && !streamError && (
                 <div className="pointer-events-none absolute top-3 left-3 z-10 flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-slate-950/85 px-3 py-1 text-[11px] font-medium text-amber-300">
                   <RefreshCw className="h-3 w-3 animate-spin" />
@@ -794,12 +807,166 @@ export function FloorPlanDashboard({
                   }}
                   className={
                     isFullscreen
-                      ? "h-[calc(96vh-62px)] w-full object-contain"
-                      : "max-h-[82vh] w-full object-contain"
+                      ? "h-[calc(96vh-230px)] w-full object-contain"
+                      : "max-h-[58vh] w-full object-contain"
                   }
                 />
               )}
             </div>
+
+            {/* Live AI Object Inventory Bar & Desk / Person On-Phone Monitoring Grid */}
+            {(() => {
+              const mon = cameraMonitors[liveCamId];
+              const inv = mon?.object_counts ?? {
+                laptops: 0,
+                monitors: 0,
+                phones: 0,
+                phones_in_hand: 0,
+                phones_on_desk: 0,
+                bottles: 0,
+                bags: 0,
+              };
+              const deskCards = mon?.desks ?? [];
+              const personCards = mon?.persons ?? [];
+              return (
+                <div className="border-t border-slate-800 bg-slate-950/95 px-4 py-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-purple-500/45 bg-purple-500/10 px-3 py-1 text-purple-200">
+                      <span className="h-2 w-2 rounded-full bg-purple-400" />
+                      Laptops {inv.laptops}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/45 bg-amber-500/10 px-3 py-1 text-amber-200">
+                      <span className="h-2 w-2 rounded-full bg-amber-400" />
+                      Monitors {inv.monitors}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 ${
+                        inv.phones_in_hand > 0
+                          ? "border-rose-500/70 bg-rose-500/20 text-rose-200"
+                          : "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                      }`}
+                      title={`In hand: ${inv.phones_in_hand} | On desk: ${inv.phones_on_desk}`}
+                    >
+                      <span className="h-2 w-2 rounded-full bg-rose-400" />
+                      Phones {inv.phones}
+                      {inv.phones_in_hand > 0 && (
+                        <span className="text-[10px] font-bold text-rose-300">
+                          ({inv.phones_in_hand} in hand)
+                        </span>
+                      )}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/45 bg-sky-500/10 px-3 py-1 text-sky-200">
+                      <span className="h-2 w-2 rounded-full bg-sky-400" />
+                      Bottles {inv.bottles}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-600/60 bg-slate-800/60 px-3 py-1 text-slate-200">
+                      <span className="h-2 w-2 rounded-full bg-slate-400" />
+                      Bags {inv.bags}
+                    </span>
+                  </div>
+
+                  {deskCards.length > 0 ? (
+                    <div className="grid max-h-40 grid-cols-2 gap-2 overflow-y-auto pr-1 sm:grid-cols-3 lg:grid-cols-4">
+                      {deskCards.map((d) => (
+                        <div
+                          key={d.zone_id}
+                          className={`rounded-lg border px-3 py-2 transition-colors ${
+                            d.occupied
+                              ? d.on_phone_now
+                                ? "border-rose-500/80 bg-rose-950/25"
+                                : "border-emerald-500/60 bg-emerald-950/15"
+                              : "border-rose-500/40 bg-slate-900/70"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={`h-2 w-2 shrink-0 rounded-full ${
+                                  d.occupied ? "bg-emerald-400" : "bg-rose-500"
+                                }`}
+                              />
+                              <span className="truncate text-xs font-semibold text-white">
+                                {d.name}
+                              </span>
+                            </div>
+                            <span className="shrink-0 text-xs font-bold text-slate-200">
+                              {formatCompactSec(d.occupied_seconds)}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between gap-1 text-[11px]">
+                            <span
+                              className={
+                                d.on_phone_now
+                                  ? "font-semibold text-rose-400"
+                                  : "text-slate-400"
+                              }
+                            >
+                              On phone: {formatCompactSec(d.phone_seconds)}
+                            </span>
+                            <span className="truncate text-[10px] text-slate-400">
+                              {d.occupant_names.length > 0
+                                ? `${d.occupant_names[0]} • ${d.activity}`
+                                : d.activity}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : personCards.length > 0 ? (
+                    <div className="grid max-h-40 grid-cols-2 gap-2 overflow-y-auto pr-1 sm:grid-cols-3 lg:grid-cols-4">
+                      {personCards.map((p) => (
+                        <div
+                          key={p.track_id}
+                          className={`rounded-lg border px-3 py-2 transition-colors ${
+                            p.on_phone
+                              ? "border-rose-500/80 bg-rose-950/30"
+                              : "border-emerald-500/55 bg-emerald-950/15"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={`h-2 w-2 shrink-0 rounded-full ${
+                                  p.on_phone ? "bg-rose-400 animate-pulse" : "bg-emerald-400"
+                                }`}
+                              />
+                              <span className="truncate text-xs font-semibold text-white">
+                                {p.name}
+                              </span>
+                            </div>
+                            <span className="shrink-0 text-xs font-bold text-slate-200">
+                              {formatCompactSec(p.dwell_seconds)}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between gap-1 text-[11px]">
+                            <span
+                              className={
+                                p.on_phone
+                                  ? "font-semibold text-rose-400"
+                                  : "text-slate-400"
+                              }
+                            >
+                              On phone: {formatCompactSec(p.phone_seconds)}
+                            </span>
+                            <span
+                              className={`truncate text-[10px] font-medium ${
+                                p.on_phone ? "text-rose-300" : "text-sky-300"
+                              }`}
+                            >
+                              {p.activity}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-slate-500">
+                      Waiting for live desk &amp; employee telemetry from Vision Engine...
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}

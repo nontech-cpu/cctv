@@ -30,6 +30,7 @@ class ConnectionManager:
         self._live_frame_conds: dict[int, asyncio.Condition] = {}
         self._live_frame_seqs: dict[int, int] = {}
         self._live_last_rx_at: dict[int, float] = {}
+        self.camera_monitors: dict[int, dict[str, Any]] = {}
         self.latest_hardware: dict[str, Any] = {
             "device_label": "Waiting for Vision Engine...",
             "backend": "offline",
@@ -379,6 +380,13 @@ class ConnectionManager:
             if raw_entry and raw_entry[1] > last_ts:
                 return raw_entry[0], raw_entry[1]
         return None, last_ts
+
+
+    def update_camera_monitor(self, camera_id: int, summary: dict[str, Any]) -> None:
+        self.camera_monitors[int(camera_id)] = summary
+
+    def get_camera_monitor(self, camera_id: int) -> Optional[dict[str, Any]]:
+        return self.camera_monitors.get(int(camera_id))
 
 
 ws_manager = ConnectionManager()

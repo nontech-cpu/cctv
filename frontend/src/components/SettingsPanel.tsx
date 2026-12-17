@@ -642,6 +642,97 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                     "1",
                     "How often YOLOE checks floors/desks for clothes clutter (default 12s)"
                   )}
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium text-slate-200">
+                      Object Detection Model
+                    </label>
+                    <select
+                      value={form.object_detect_model || "yolo11s"}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                object_detect_model: e.target.value as "yolo11s" | "yolo11n",
+                              }
+                            : prev
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                    >
+                      <option value="yolo11s">YOLO11s (High Phone/Monitor/Laptop Accuracy — Recommended)</option>
+                      <option value="yolo11n">YOLO11n (Ultra-Light Low-End CPU)</option>
+                    </select>
+                    <p className="text-[11px] text-slate-500">
+                      Auto-exports to OpenVINO IR on Intel/AMD CPUs and FP16 on NVIDIA GPUs
+                    </p>
+                  </div>
+                  {numField(
+                    "Object Detection Resolution (imgsz)",
+                    "object_detect_imgsz",
+                    "32",
+                    "Dedicated resolution for laptops, monitors & small phones (default 640; 800 for wide rooms)"
+                  )}
+                  {numField(
+                    "Object Scan Interval (s)",
+                    "object_detect_interval_seconds",
+                    "0.1",
+                    "How often workspace objects refresh & stay cached across pose frames (default 0.75s)"
+                  )}
+                  {numField(
+                    "Phone Detection Confidence",
+                    "phone_confidence",
+                    "0.02",
+                    "Sensitivity for small phones in hand or on desk (default 0.18)"
+                  )}
+                  {numField(
+                    "Phone Hold Grace (s)",
+                    "phone_hold_grace_seconds",
+                    "0.2",
+                    "Smooths brief finger occlusion so On Phone timer stays rock-solid (default 1.5s)"
+                  )}
+                  <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+                    <input
+                      id="hand-phone-roi-toggle"
+                      type="checkbox"
+                      checked={Boolean(form.enable_hand_phone_roi)}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, enable_hand_phone_roi: e.target.checked } : prev
+                        )
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <label htmlFor="hand-phone-roi-toggle" className="cursor-pointer">
+                      <span className="block text-xs font-medium text-slate-200">
+                        Enable Hand/Lap Native-Res ROI Phone Booster
+                      </span>
+                      <span className="block text-[11px] text-slate-500">
+                        Crops native CCTV pixels around hands &amp; laps to catch small phones on wide-angle cameras
+                      </span>
+                    </label>
+                  </div>
+                  <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
+                    <input
+                      id="show-object-boxes-toggle"
+                      type="checkbox"
+                      checked={Boolean(form.show_object_boxes)}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, show_object_boxes: e.target.checked } : prev
+                        )
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <label htmlFor="show-object-boxes-toggle" className="cursor-pointer">
+                      <span className="block text-xs font-medium text-slate-200">
+                        Draw Live Color-Coded Object Boxes on Watch Live Overlay
+                      </span>
+                      <span className="block text-[11px] text-slate-500">
+                        Displays laptop, monitor, phone (in hand / on desk), bottle &amp; bag boxes with confidence scores
+                      </span>
+                    </label>
+                  </div>
                   <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
                     <input
                       id="clutter-detection-toggle"

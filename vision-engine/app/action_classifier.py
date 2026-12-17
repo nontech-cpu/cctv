@@ -72,6 +72,9 @@ class ActionSequenceClassifier:
         self._buffers: dict[int, deque[tuple[float, np.ndarray]]] = {}
         self._hold_start: dict[int, Optional[float]] = {}
         self._last_seen: dict[int, float] = {}
+        self._activity_history: dict[int, deque[tuple[float, str]]] = {}
+        self._grooming_start: dict[int, Optional[float]] = {}
+        self._last_phone_active_at: dict[int, float] = {}
 
         if auto_bootstrap:
             self._ensure_model_loaded()
@@ -149,9 +152,11 @@ class ActionSequenceClassifier:
         action_confidence_threshold: float = 0.62,
         phone_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         laptop_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        monitor_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         book_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         keyboard_mouse_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         dishware_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        phone_in_hand_confirmed: bool = False,
         ignore_standing_veto: bool = False,
     ) -> ActionEvaluation:
         """
@@ -403,28 +408,62 @@ class ActionSequenceClassifier:
                 curr[w_idx, 1] < curr[sh_idx, 1] - min_lift_ratio * eff_torso_h and forearm_pointing_up
             )
 
+        # Compute wrist + projected palm/finger hand points (COCO pose stops at wrist)
+        hand_points: list[tuple[float, float]] = []
+        for w_i, e_i in ((9, 7), (10, 8)):
+            if curr[w_i, 2] >= conf_th:
+                wx_p, wy_p = float(curr[w_i, 0]), float(curr[w_i, 1])
+                hand_points.append((wx_p, wy_p))
+                if curr[e_i, 2] >= conf_th:
+                    ex_p, ey_p = float(curr[e_i, 0]), float(curr[e_i, 1])
+                    hx_p = float(np.clip(wx_p + 0.30 * (wx_p - ex_p), 0.0, 1.0))
+                    hy_p = float(np.clip(wy_p + 0.30 * (wy_p - ey_p), 0.0, 1.0))
+                    hand_points.append((hx_p, hy_p))
+
         def _wrists_near_boxes(
             boxes: Optional[Sequence[tuple[float, float, float, float]]],
             pad: float,
+            use_projected: bool = False,
         ) -> bool:
             if not boxes:
                 return False
-            for lw_i in (9, 10):
-                if curr[lw_i, 2] >= conf_th:
-                    lwx, lwy = float(curr[lw_i, 0]), float(curr[lw_i, 1])
-                    for bx1, by1, bx2, by2 in boxes:
-                        if (bx1 - pad) <= lwx <= (bx2 + pad) and (by1 - pad) <= lwy <= (by2 + pad):
-                            return True
+            pts_to_check = hand_points if use_projected else [
+                (float(curr[lw_i, 0]), float(curr[lw_i, 1]))
+                for lw_i in (9, 10)
+                if curr[lw_i, 2] >= conf_th
+            ]
+            for lwx, lwy in pts_to_check:
+                for bx1, by1, bx2, by2 in boxes:
+                    if (bx1 - pad) <= lwx <= (bx2 + pad) and (by1 - pad) <= lwy <= (by2 + pad):
+                        return True
             return False
 
-        workstation_boxes = list(laptop_boxes_norm or []) + list(keyboard_mouse_boxes_norm or [])
-        at_laptop_desk = _wrists_near_boxes(
-            workstation_boxes,
-            min(0.030, max(0.012, eff_sh_w * 0.25)),
-        )
+        laptop_pad = min(0.030, max(0.012, eff_sh_w * 0.25))
+        at_laptop = _wrists_near_boxes(laptop_boxes_norm, laptop_pad, use_projected=False)
+        at_kb_mouse = _wrists_near_boxes(keyboard_mouse_boxes_norm, laptop_pad, use_projected=False)
+        at_monitor_hands = _wrists_near_boxes(monitor_boxes_norm, min(0.065, max(0.025, eff_sh_w * 0.55)), use_projected=True)
+        # Detect sitting directly in front of a desktop monitor even when keyboard/mouse is occluded by desk edge
+        facing_monitor = False
+        if monitor_boxes_norm:
+            sh_cx = float((curr[5, 0] + curr[6, 0]) * 0.5)
+            max_mx = max(0.10, eff_sh_w * 1.90)
+            max_my = max(0.10, eff_torso_h * 1.45)
+            wrists_at_desk = any(
+                curr[wi, 2] >= conf_th and float(curr[wi, 1]) >= sh_mid_y + 0.05 * eff_torso_h
+                for wi in (9, 10)
+            )
+            if at_kb_mouse or wrists_at_desk:
+                for mx1, my1, mx2, my2 in monitor_boxes_norm:
+                    mcx, mcy = (mx1 + mx2) * 0.5, (my1 + my2) * 0.5
+                    if abs(mcx - sh_cx) <= max_mx and abs(mcy - sh_mid_y) <= max_my:
+                        facing_monitor = True
+                        break
+        at_monitor_desk = bool((at_monitor_hands or facing_monitor) and not at_laptop)
+        at_laptop_desk = bool(at_laptop or (at_kb_mouse and not at_monitor_desk))
+        at_any_workstation = bool(at_laptop_desk or at_monitor_desk)
         near_book_or_notes = _wrists_near_boxes(
             book_boxes_norm,
-            min(0.048, max(0.018, eff_sh_w * 0.36)),
+            min(0.052, max(0.018, eff_sh_w * 0.38)),
         )
         near_dishware = _wrists_near_boxes(
             dishware_boxes_norm,
@@ -449,10 +488,10 @@ class ActionSequenceClassifier:
             ):
                 both_wrists_close = True
 
-        holding_phone = False
-        if phone_boxes_norm:
-            pad_x = min(0.065, max(0.025, eff_sh_w * 0.42))
-            pad_y = min(0.095, max(0.06, eff_torso_h * 0.45)) if not at_laptop_desk else min(0.07, max(0.03, eff_torso_h * 0.35))
+        holding_phone = bool(phone_in_hand_confirmed)
+        if not holding_phone and phone_boxes_norm:
+            pad_x = min(0.065, max(0.018, eff_sh_w * 0.42))
+            pad_y = min(0.095, max(0.022, eff_torso_h * 0.45)) if not at_any_workstation else min(0.07, max(0.020, eff_torso_h * 0.35))
             for px1, py1, px2, py2 in phone_boxes_norm:
                 pcx, pcy = (px1 + px2) * 0.5, (py1 + py2) * 0.5
                 inside_laptop = bool(
@@ -461,7 +500,7 @@ class ActionSequenceClassifier:
                 )
                 if inside_laptop and at_laptop_desk:
                     continue
-                if at_laptop_desk and not both_wrists_close and pcy > (sh_mid_y + 0.55 * eff_torso_h) and curr[w_idx, 1] > (sh_mid_y + 0.15 * eff_torso_h):
+                if at_any_workstation and not both_wrists_close and pcy > (sh_mid_y + 0.55 * eff_torso_h) and curr[w_idx, 1] > (sh_mid_y + 0.15 * eff_torso_h):
                     continue
                 for chk_w in (w_idx, 9, 10):
                     if curr[chk_w, 2] >= conf_th:
@@ -472,7 +511,7 @@ class ActionSequenceClassifier:
                 if holding_phone:
                     break
 
-        two_hand_phone_posture = bool(both_wrists_close and looking_down and (holding_phone or not at_laptop_desk))
+        two_hand_phone_posture = bool(both_wrists_close and looking_down and (holding_phone or not at_any_workstation))
 
         # --- Layer 2: 5-Class ONNX Temporal Sequence Classifier ---
         raw_logits = self.predict_logits(arr)
@@ -583,12 +622,14 @@ class ActionSequenceClassifier:
 
         if is_waiter_call:
             activity_tag = "Calling Waiter"
+        elif active_phone_use:
+            activity_tag = "On Phone"
         elif predicted_class == "standing_or_walking" and not ignore_standing_veto:
             activity_tag = "Standing"
-        elif active_phone_use:
-            activity_tag = "Phone"
         elif at_laptop_desk:
             activity_tag = "Laptop Work"
+        elif at_monitor_desk:
+            activity_tag = "Monitor Work"
         elif near_book_or_notes:
             activity_tag = "Reading/Writing"
         elif near_dishware:
@@ -633,9 +674,12 @@ class ActionSequenceClassifier:
         sequence_window_seconds: float = 2.5,
         phone_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         laptop_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        monitor_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         book_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         keyboard_mouse_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         dishware_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        phone_in_hand_confirmed: bool = False,
+        phone_hold_grace_seconds: float = 1.5,
         ignore_standing_veto: bool = False,
         replace_last: bool = False,
     ) -> tuple[bool, ActionEvaluation]:
@@ -672,9 +716,18 @@ class ActionSequenceClassifier:
             action_confidence_threshold=action_confidence_threshold,
             phone_boxes_norm=phone_boxes_norm,
             laptop_boxes_norm=laptop_boxes_norm,
+            monitor_boxes_norm=monitor_boxes_norm,
             book_boxes_norm=book_boxes_norm,
             keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
             dishware_boxes_norm=dishware_boxes_norm,
+            phone_in_hand_confirmed=phone_in_hand_confirmed,
+            ignore_standing_veto=ignore_standing_veto,
+        )
+        eval_res = self._smooth_track_activity(
+            track_id=track_id,
+            now=now,
+            eval_res=eval_res,
+            phone_hold_grace_seconds=phone_hold_grace_seconds,
             ignore_standing_veto=ignore_standing_veto,
         )
 
@@ -703,9 +756,12 @@ class ActionSequenceClassifier:
         sequence_window_seconds: float = 2.5,
         phone_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         laptop_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        monitor_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         book_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         keyboard_mouse_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
         dishware_boxes_norm: Optional[Sequence[tuple[float, float, float, float]]] = None,
+        phone_in_hand_confirmed: bool = False,
+        phone_hold_grace_seconds: float = 1.5,
     ) -> Optional[ActionEvaluation]:
         """Re-evaluate buffered sequence without standing veto once seat posture is confirmed."""
         buf = self._buffers.get(track_id)
@@ -718,7 +774,7 @@ class ActionSequenceClassifier:
         max_cap = max(4, int(sequence_window_frames))
         if len(recent) > max_cap:
             recent = recent[-max_cap:]
-        return self.classify_sequence(
+        res = self.classify_sequence(
             np.stack(recent, axis=0),
             pose_confidence=pose_confidence,
             head_clearance_ratio=hand_clearance_ratio,
@@ -727,11 +783,78 @@ class ActionSequenceClassifier:
             action_confidence_threshold=action_confidence_threshold,
             phone_boxes_norm=phone_boxes_norm,
             laptop_boxes_norm=laptop_boxes_norm,
+            monitor_boxes_norm=monitor_boxes_norm,
             book_boxes_norm=book_boxes_norm,
             keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
             dishware_boxes_norm=dishware_boxes_norm,
+            phone_in_hand_confirmed=phone_in_hand_confirmed,
             ignore_standing_veto=True,
         )
+        return self._smooth_track_activity(
+            track_id=track_id,
+            now=now,
+            eval_res=res,
+            phone_hold_grace_seconds=phone_hold_grace_seconds,
+            ignore_standing_veto=True,
+        )
+
+    def _smooth_track_activity(
+        self,
+        track_id: int,
+        now: float,
+        eval_res: ActionEvaluation,
+        phone_hold_grace_seconds: float = 1.5,
+        ignore_standing_veto: bool = False,
+    ) -> ActionEvaluation:
+        """Eliminate 1-frame grooming flickers and smooth phone/workstation activity transitions."""
+        if eval_res.is_waiter_call:
+            return eval_res
+
+        tag = eval_res.activity_tag or "Sitting"
+        # Anti-flicker Grooming guard: require >= 0.9s continuous hair/face contact
+        if tag == "Grooming":
+            g_start = self._grooming_start.get(track_id)
+            if g_start is None:
+                self._grooming_start[track_id] = now
+                tag = "Sitting"
+                eval_res.active_grooming = False
+            elif (now - g_start) < 0.9:
+                tag = "Sitting"
+                eval_res.active_grooming = False
+        else:
+            self._grooming_start[track_id] = None
+
+        # Phone hold hysteresis across brief finger/arm occlusion
+        if eval_res.active_phone_use or tag == "On Phone":
+            self._last_phone_active_at[track_id] = now
+            tag = "On Phone"
+            eval_res.active_phone_use = True
+        else:
+            last_p = self._last_phone_active_at.get(track_id)
+            if last_p is not None and (now - last_p) <= max(0.3, float(phone_hold_grace_seconds)):
+                tag = "On Phone"
+                eval_res.active_phone_use = True
+
+        hist = self._activity_history.get(track_id)
+        if hist is None:
+            hist = deque(maxlen=24)
+            self._activity_history[track_id] = hist
+        hist.append((float(now), tag))
+        recent_tags = [
+            t
+            for ts, t in hist
+            if (now - ts) <= 1.25 and not (ignore_standing_veto and t == "Standing")
+        ]
+        if tag != "On Phone" and len(recent_tags) >= 3:
+            counts: dict[str, int] = {}
+            for rt in recent_tags:
+                counts[rt] = counts.get(rt, 0) + 1
+            best_tag = max(counts.items(), key=lambda kv: (kv[1], kv[0] == tag))[0]
+            if counts[best_tag] >= 2 and best_tag != "On Phone":
+                tag = best_tag
+
+        eval_res.activity_tag = tag
+        return eval_res
 
     def reset_track_hold(self, track_id: int) -> None:
         self._hold_start[track_id] = None
@@ -746,3 +869,6 @@ class ActionSequenceClassifier:
             self._buffers.pop(tid, None)
             self._hold_start.pop(tid, None)
             self._last_seen.pop(tid, None)
+            self._activity_history.pop(tid, None)
+            self._grooming_start.pop(tid, None)
+            self._last_phone_active_at.pop(tid, None)

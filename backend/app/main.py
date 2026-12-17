@@ -50,6 +50,7 @@ from app.schemas import (
     AutoDetectRequest,
     AutoDetectResponse,
     CameraCreate,
+    CameraMonitorSummary,
     CameraOut,
     CameraUpdate,
     DailyReidUpdateBody,
@@ -197,6 +198,14 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
             now=now,
         ):
             new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))
+
+    if batch.monitor_summary is not None:
+        mon_dict = batch.monitor_summary.model_dump(mode="json")
+        mon_dict["timestamp"] = now.isoformat()
+        ws_manager.update_camera_monitor(batch.camera_id, mon_dict)
+        await ws_manager.broadcast_dashboard(
+            {"type": "camera_monitor_update", "monitor": mon_dict}
+        )
 
     if batch.hardware is not None:
         hw_dict = batch.hardware.model_dump(mode="json")
@@ -1214,6 +1223,14 @@ def get_hardware_status():
     return HardwareTelemetryPayload(**ws_manager.latest_hardware)
 
 
+@app.get("/api/cameras/{camera_id}/monitor", response_model=CameraMonitorSummary)
+def get_camera_monitor(camera_id: int):
+    cached = ws_manager.get_camera_monitor(camera_id)
+    if cached is not None:
+        return CameraMonitorSummary.model_validate(cached)
+    return CameraMonitorSummary(camera_id=camera_id)
+
+
 @app.get("/api/vision/config", response_model=VisionConfigOut)
 def get_vision_config(db: Session = Depends(get_db)):
     settings_row = _get_or_create_settings(db)
@@ -1259,6 +1276,9 @@ async def dashboard_websocket(websocket: WebSocket):
                     "alerts": alerts,
                     "kpis": kpis,
                     "hardware": ws_manager.latest_hardware,
+                    "camera_monitors": {
+                        str(cid): mon for cid, mon in ws_manager.camera_monitors.items()
+                    },
                 },
                 default=str,
             )

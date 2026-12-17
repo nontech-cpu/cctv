@@ -81,6 +81,13 @@ class SystemSettings(Base):
     clutter_alert_seconds: Mapped[float] = mapped_column(Float, default=600.0, nullable=False)
     clutter_confidence: Mapped[float] = mapped_column(Float, default=0.28, nullable=False)
     clutter_scan_interval_seconds: Mapped[float] = mapped_column(Float, default=12.0, nullable=False)
+    object_detect_model: Mapped[str] = mapped_column(String(32), default="yolo11s", nullable=False)
+    object_detect_imgsz: Mapped[int] = mapped_column(Integer, default=640, nullable=False)
+    object_detect_interval_seconds: Mapped[float] = mapped_column(Float, default=0.75, nullable=False)
+    phone_confidence: Mapped[float] = mapped_column(Float, default=0.18, nullable=False)
+    enable_hand_phone_roi: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    show_object_boxes: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    phone_hold_grace_seconds: Mapped[float] = mapped_column(Float, default=1.5, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
 

@@ -193,10 +193,21 @@ class VisionEngineService:
             clutter_alert_seconds=float(s.get("clutter_alert_seconds", 600.0)),
             clutter_confidence=float(s.get("clutter_confidence", 0.28)),
             clutter_scan_interval_seconds=float(s.get("clutter_scan_interval_seconds", 12.0)),
+            object_detect_model=str(s.get("object_detect_model", "yolo11s") or "yolo11s"),
+            object_detect_imgsz=int(s.get("object_detect_imgsz", 640)),
+            object_detect_interval_seconds=float(s.get("object_detect_interval_seconds", 0.75)),
+            phone_confidence=float(s.get("phone_confidence", 0.18)),
+            enable_hand_phone_roi=bool(s.get("enable_hand_phone_roi", True)),
+            show_object_boxes=bool(s.get("show_object_boxes", True)),
+            phone_hold_grace_seconds=float(s.get("phone_hold_grace_seconds", 1.5)),
         )
 
-        # Ensure models are loaded/exported for current imgsz
-        self.model_manager.load_models(imgsz=new_thresholds.inference_imgsz)
+        # Ensure models are loaded/exported for current pose & object resolutions
+        self.model_manager.load_models(
+            imgsz=new_thresholds.inference_imgsz,
+            object_model_name=new_thresholds.object_detect_model,
+            object_imgsz=new_thresholds.object_detect_imgsz,
+        )
 
         cameras = data.get("cameras", [])
         zones_raw = data.get("zones", [])
@@ -525,6 +536,7 @@ class VisionEngineService:
         last_processed: dict[int, float] = {}
         last_det_run: dict[int, float] = {}
         last_clutter_run: dict[int, float] = {}
+        last_monitor_push: dict[int, float] = {}
         ema_fps = 0.0
         ema_latency_ms = 0.0
         last_hw_push = 0.0
@@ -578,9 +590,16 @@ class VisionEngineService:
 
                 with self._config_lock:
                     analyzer = self.analyzers.get(cid)
+                det_interval = max(
+                    0.2,
+                    min(
+                        float(thresholds.object_detect_interval_seconds),
+                        float(thresholds.dishware_interval_seconds),
+                    ),
+                )
                 need_det = (
                     (cid not in last_det_run)
-                    or ((now - last_det_run[cid]) >= max(0.5, thresholds.dishware_interval_seconds))
+                    or ((now - last_det_run[cid]) >= det_interval)
                     or (
                         analyzer is not None
                         and analyzer.wants_immediate_dishware_check(
@@ -589,6 +608,7 @@ class VisionEngineService:
                     )
                 )
 
+                det_frame_shape: Optional[tuple[int, int]] = None
                 t0 = time.perf_counter()
                 with self._infer_lock:
                     pose_results = self.model_manager.pose_model.predict(
@@ -601,10 +621,13 @@ class VisionEngineService:
                     )
                     det_results = None
                     if need_det:
+                        det_in = _resize_for_inference(frame, int(thresholds.object_detect_imgsz))
+                        det_in = _enhance_low_light_clahe(det_in, only_if_dark=True)
+                        det_frame_shape = (det_in.shape[0], det_in.shape[1])
                         det_results = self.model_manager.detect_model.predict(
-                            inf_frame,
-                            imgsz=thresholds.inference_imgsz,
-                            conf=min(0.18, thresholds.object_confidence),
+                            det_in,
+                            imgsz=int(thresholds.object_detect_imgsz),
+                            conf=min(float(thresholds.phone_confidence), float(thresholds.object_confidence), 0.18),
                             device=self.model_manager.profile.device,
                             half=self.model_manager.profile.use_fp16,
                             verbose=False,
@@ -823,6 +846,53 @@ class VisionEngineService:
                 ) -> Optional[tuple[np.ndarray, np.ndarray]]:
                     return _hires_crop_pose_with_flip(_extract_person_crop_bounds(bbox_norm))
 
+                def _hand_phone_roi_lookup(
+                    roi_norm: tuple[float, float, float, float],
+                ) -> list[tuple[float, float, float, float, float]]:
+                    """Crop crisp native CCTV pixels around a candidate person's hand/lap/ear for small phones."""
+                    if not thresholds.enable_hand_phone_roi:
+                        return []
+                    raw_h, raw_w = frame.shape[:2]
+                    rx0 = max(0, int(round(roi_norm[0] * raw_w)))
+                    ry0 = max(0, int(round(roi_norm[1] * raw_h)))
+                    rx1 = min(raw_w, int(round(roi_norm[2] * raw_w)))
+                    ry1 = min(raw_h, int(round(roi_norm[3] * raw_h)))
+                    if (rx1 - rx0) < 40 or (ry1 - ry0) < 40:
+                        return []
+                    crop = frame[ry0:ry1, rx0:rx1]
+                    roi_model = self.model_manager.get_phone_roi_model(
+                        model_name=thresholds.object_detect_model,
+                        imgsz=320,
+                    )
+                    try:
+                        with self._infer_lock:
+                            r_list = roi_model.predict(
+                                crop,
+                                imgsz=320,
+                                conf=max(0.12, float(thresholds.phone_confidence)),
+                                classes=[67],
+                                device=self.model_manager.profile.device,
+                                half=self.model_manager.profile.use_fp16,
+                                verbose=False,
+                            )
+                    except Exception:
+                        return []
+                    if not r_list or r_list[0].boxes is None or len(r_list[0].boxes) == 0:
+                        return []
+                    out_boxes: list[tuple[float, float, float, float, float]] = []
+                    boxes_xyxy = r_list[0].boxes.xyxy.cpu().numpy()
+                    confs = r_list[0].boxes.conf.cpu().numpy()
+                    clss = r_list[0].boxes.cls.cpu().numpy().astype(int)
+                    for b_px, cf_v, cl_v in zip(boxes_xyxy, confs, clss):
+                        if cl_v != 67:
+                            continue
+                        px1 = (rx0 + float(b_px[0])) / max(1, raw_w)
+                        py1 = (ry0 + float(b_px[1])) / max(1, raw_h)
+                        px2 = (rx0 + float(b_px[2])) / max(1, raw_w)
+                        py2 = (ry0 + float(b_px[3])) / max(1, raw_h)
+                        out_boxes.append((px1, py1, px2, py2, float(cf_v)))
+                    return out_boxes
+
                 with self._config_lock:
                     analyzer = self.analyzers.get(cid)
                     face_matcher = self.face_matchers.get(cid)
@@ -843,6 +913,8 @@ class VisionEngineService:
                     hires_person_pose_fn=_hires_person_pose_lookup if thresholds.enable_hires_call_fallback else None,
                     track_identities=prev_identities,
                     clutter_boxes=clutter_boxes,
+                    det_frame_shape=det_frame_shape,
+                    phone_roi_fn=_hand_phone_roi_lookup if (need_det and thresholds.enable_hand_phone_roi) else None,
                 )
 
                 attendance_observations: list[dict[str, Any]] = []
@@ -997,6 +1069,11 @@ class VisionEngineService:
                     imgsz=thresholds.inference_imgsz,
                 )
 
+                monitor_summary = None
+                if (now_proc - last_monitor_push.get(cid, 0.0)) >= 0.9:
+                    monitor_summary = analyzer.get_live_monitor_summary(now=now_proc)
+                    last_monitor_push[cid] = now_proc
+
                 batch_payload = {
                     "camera_id": cid,
                     "observations": observations,
@@ -1005,6 +1082,7 @@ class VisionEngineService:
                     "exit_gate_configured": exit_gate_cfg,
                     "departed_via_main_door_emp_ids": main_door_emps,
                     "inner_room_emp_ids": inner_room_emps,
+                    "monitor_summary": monitor_summary,
                     "hardware": hw,
                 }
                 if self._ws_send_queue is not None:
@@ -1054,6 +1132,7 @@ class VisionEngineService:
                     live_jpeg_quality = max(50, min(98, int(self.thresholds.live_stream_jpeg_quality)))
                     live_sharpen = bool(self.thresholds.live_stream_sharpening)
                     low_latency_mode = bool(self.thresholds.live_stream_low_latency)
+                    show_obj_boxes = bool(self.thresholds.show_object_boxes)
                 if stream is None:
                     continue
 
@@ -1076,7 +1155,7 @@ class VisionEngineService:
                 if live_sharpen and not (low_latency_mode and preview_frame.shape[1] > 1280):
                     preview_frame = _sharpen_preview_frame(preview_frame)
                 out_frame = (
-                    analyzer.render_overlay_on_frame(preview_frame)
+                    analyzer.render_overlay_on_frame(preview_frame, show_object_boxes=show_obj_boxes)
                     if (need_overlay and analyzer is not None)
                     else preview_frame
                 )

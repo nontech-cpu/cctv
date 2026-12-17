@@ -2642,8 +2642,10 @@ def test_rich_activity_door_departure_and_floor_clutter():
     assert any("Reading/Writing" in str(p.get("action_label", "")) for p in analyzer.last_overlay_persons)
 
     # Verify talking detection when 2 nearby upright persons sit without desk props
+    from types import SimpleNamespace
+    empty_det = SimpleNamespace(boxes=None)
     obs2, _ = analyzer.process_frame(
-        (fh, fw), pose_pair, None, th, now=2000.5,
+        (fh, fw), pose_pair, empty_det, th, now=2000.5,
         frame_gray=np.full((fh, fw), 100, dtype=np.uint8),
     )
     assert any(p.get("activity_tag") == "Talking" for p in analyzer.last_overlay_persons)
@@ -2729,6 +2731,140 @@ def test_rich_activity_door_departure_and_floor_clutter():
     )
     assert len(res_clutter) == 1
     assert res_clutter[0]["label"] == "folded clothes"
+
+
+def test_cached_objects_phone_in_hand_vs_desk_monitor_work_and_hud_overlay():
+    """Verify continuous cached objects, phone (in hand) vs phone (on desk), Monitor Work, timers & HUD."""
+    fw, fh = 640, 360
+    analyzer = CameraZoneAnalyzer(camera_id=99)
+    analyzer.update_zones(
+        [
+            ZoneConfig(id=1, camera_id=99, name="Desk 1", zone_type="desk", points=[[0.08, 0.25], [0.42, 0.25], [0.42, 0.85], [0.08, 0.85]]),
+            ZoneConfig(id=2, camera_id=99, name="Desk 2", zone_type="desk", points=[[0.56, 0.25], [0.92, 0.25], [0.92, 0.85], [0.56, 0.85]]),
+        ]
+    )
+    th = DynamicThresholds(
+        target_fps=4.0,
+        occupancy_dwell_seconds=0.5,
+        object_detect_interval_seconds=0.75,
+        phone_confidence=0.18,
+        phone_hold_grace_seconds=1.5,
+        show_object_boxes=True,
+    )
+
+    def _seated_kp(cx: float, cy: float, hands_close: bool = False) -> list[list[float]]:
+        kp = [[cx, cy - 60, 0.9] for _ in range(17)]
+        kp[0] = [cx, cy - 62, 0.92]
+        kp[3] = [cx - 10, cy - 66, 0.9]
+        kp[4] = [cx + 10, cy - 66, 0.9]
+        kp[5] = [cx - 26, cy - 32, 0.95]
+        kp[6] = [cx + 26, cy - 32, 0.95]
+        kp[7] = [cx - 34, cy + 2, 0.92]
+        kp[8] = [cx + 34, cy + 2, 0.92]
+        if hands_close:
+            kp[9] = [cx - 8, cy + 16, 0.92]
+            kp[10] = [cx + 8, cy + 16, 0.92]
+        else:
+            kp[9] = [cx - 24, cy + 12, 0.92]
+            kp[10] = [cx + 24, cy + 12, 0.92]
+        kp[11] = [cx - 20, cy + 36, 0.92]
+        kp[12] = [cx + 20, cy + 36, 0.92]
+        kp[13] = [cx - 22, cy + 52, 0.88]
+        kp[14] = [cx + 22, cy + 52, 0.88]
+        kp[15] = [cx - 22, cy + 70, 0.85]
+        kp[16] = [cx + 22, cy + 70, 0.85]
+        return kp
+
+    # Person 1 at Desk 1 (cx=160, cy=180) holding phone in hands at (160, 200)
+    # Person 2 at Desk 2 (cx=475, cy=180) facing external Monitor (COCO 62) with a phone resting far away on desk
+    pose_res = _make_pose_result(
+        [[100, 100, 220, 275], [415, 100, 535, 275]],
+        [np.array(_seated_kp(160, 180, hands_close=True), dtype=np.float32), np.array(_seated_kp(475, 180, hands_close=False), dtype=np.float32)],
+        [0.91, 0.89],
+    )
+    det_res = _make_det_result(
+        [
+            [148, 192, 174, 214],  # Phone (67) right in Person 1's projected hands!
+            [565, 240, 590, 258],  # Phone (67) lying on Desk 2 far from Person 2's hands -> phone (on desk)!
+            [435, 118, 515, 172],  # Monitor (62) directly in front of Person 2 -> Monitor Work!
+            [115, 210, 195, 260],  # Laptop (63)
+            [305, 160, 325, 200],  # Bottle (39)
+            [20, 220, 70, 310],    # Bag (24)
+        ],
+        [67, 67, 62, 63, 39, 24],
+        [0.62, 0.51, 0.74, 0.88, 0.65, 0.72],
+    )
+    det_res.names.update({24: "backpack", 39: "bottle", 62: "tv", 63: "laptop", 67: "cell phone"})
+
+    gray = np.full((fh, fw), 110, dtype=np.uint8)
+    # Run 1 frame WITH detect_result, then 3 pose-only frames (detect_result=None) verifying cache persists!
+    analyzer.process_frame((fh, fw), pose_res, det_res, th, now=3000.0, frame_gray=gray)
+    for dt in (0.4, 0.8, 1.2):
+        analyzer.process_frame((fh, fw), pose_res, None, th, now=3000.0 + dt, frame_gray=gray)
+
+    summary = analyzer.get_live_monitor_summary(now=3001.2)
+    inv = summary["object_counts"]
+    assert inv["laptops"] == 1
+    assert inv["monitors"] == 1
+    assert inv["phones"] == 2
+    assert inv["phones_in_hand"] == 1
+    assert inv["phones_on_desk"] == 1
+    assert inv["bottles"] == 1
+    assert inv["bags"] == 1
+
+    # Verify Person 1 -> On Phone with positive phone_seconds; Person 2 -> Monitor Work with 0 phone_seconds
+    p_by_zone = {p["zone_name"]: p for p in summary["persons"]}
+    assert p_by_zone["Desk 1"]["on_phone"] is True
+    assert p_by_zone["Desk 1"]["activity"] == "On Phone"
+    assert p_by_zone["Desk 1"]["phone_seconds"] > 0.5
+    assert p_by_zone["Desk 2"]["on_phone"] is False
+    assert p_by_zone["Desk 2"]["phone_seconds"] == 0.0
+    assert p_by_zone["Desk 2"]["activity"] == "Monitor Work"
+
+    d_by_name = {d["name"]: d for d in summary["desks"]}
+    assert d_by_name["Desk 1"]["occupied"] is True
+    assert d_by_name["Desk 1"]["on_phone_now"] is True
+    assert d_by_name["Desk 1"]["phone_seconds"] > 0.5
+    assert d_by_name["Desk 2"]["occupied"] is True
+    assert d_by_name["Desk 2"]["on_phone_now"] is False
+    assert d_by_name["Desk 2"]["phone_seconds"] == 0.0
+
+    # Verify HUD overlay renders all boxes cleanly without error
+    blank_bgr = np.zeros((fh, fw, 3), dtype=np.uint8)
+    rendered = analyzer.render_overlay_on_frame(blank_bgr, show_object_boxes=True)
+    assert rendered.shape == blank_bgr.shape
+    assert int(np.sum(rendered)) > 0
+
+    # Optional real-image E2E validation on user's actual office CCTV photo if available on host
+    office_photo = Path(
+        r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\.user_uploaded\media_1797501919275_887fe900.jpg"
+    )
+    yolo11s_pt = Path("vision-engine/models/yolo11s.pt")
+    pose_pt = Path("vision-engine/models/yolo11n-pose.pt")
+    if office_photo.exists() and yolo11s_pt.exists() and pose_pt.exists():
+        import cv2
+        from ultralytics import YOLO
+
+        img = cv2.imread(str(office_photo))
+        m_det = YOLO(str(yolo11s_pt))
+        m_pose = YOLO(str(pose_pt))
+        r_pose = m_pose.predict(img, imgsz=480, conf=0.25, verbose=False)[0]
+        r_det = m_det.predict(img, imgsz=640, conf=0.18, verbose=False)[0]
+        real_an = CameraZoneAnalyzer(camera_id=100)
+        real_an.process_frame(
+            (img.shape[0], img.shape[1]),
+            r_pose,
+            r_det,
+            th,
+            now=4000.0,
+            det_frame_shape=(img.shape[0], img.shape[1]),
+        )
+        real_sum = real_an.get_live_monitor_summary(now=4000.0)
+        assert real_sum["object_counts"]["laptops"] >= 3
+        assert real_sum["object_counts"]["phones"] >= 1
+        out_img = real_an.render_overlay_on_frame(img, show_object_boxes=True)
+        assert out_img.shape == img.shape
+
 
 
 

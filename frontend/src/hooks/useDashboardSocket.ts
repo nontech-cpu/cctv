@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, WS_BASE_URL } from "../api";
-import type { AlertEvent, Camera, HardwareTelemetry, KPIStats, Zone } from "../types";
+import type { AlertEvent, Camera, CameraMonitorSummary, HardwareTelemetry, KPIStats, Zone } from "../types";
 import { playAlertChime } from "../utils/sound";
 
 const DEFAULT_KPIS: KPIStats = {
@@ -45,6 +45,7 @@ export function useDashboardSocket(soundEnabled: boolean) {
   const [connected, setConnected] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [attendanceVersion, setAttendanceVersion] = useState(0);
+  const [cameraMonitors, setCameraMonitors] = useState<Record<number, CameraMonitorSummary>>({});
   const soundRef = useRef(soundEnabled);
   soundRef.current = soundEnabled;
 
@@ -93,6 +94,18 @@ export function useDashboardSocket(soundEnabled: boolean) {
             setAlerts(msg.alerts || []);
             if (msg.kpis) setKpis(msg.kpis);
             if (msg.hardware) setHardware(msg.hardware);
+            if (msg.camera_monitors && typeof msg.camera_monitors === "object") {
+              const parsed: Record<number, CameraMonitorSummary> = {};
+              for (const [k, v] of Object.entries(msg.camera_monitors)) {
+                parsed[Number(k)] = v as CameraMonitorSummary;
+              }
+              setCameraMonitors(parsed);
+            }
+          } else if (msg.type === "camera_monitor_update") {
+            if (msg.monitor && typeof msg.monitor.camera_id === "number") {
+              const mon = msg.monitor as CameraMonitorSummary;
+              setCameraMonitors((prev) => ({ ...prev, [mon.camera_id]: mon }));
+            }
           } else if (msg.type === "hardware_update") {
             if (msg.hardware) setHardware(msg.hardware);
           } else if (msg.type === "config_updated") {
@@ -184,6 +197,7 @@ export function useDashboardSocket(soundEnabled: boolean) {
     connected,
     toasts,
     attendanceVersion,
+    cameraMonitors,
     dismissToast,
     refreshStatic,
   };

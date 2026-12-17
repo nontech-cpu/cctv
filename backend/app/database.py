@@ -101,6 +101,13 @@ def _ensure_settings_columns() -> None:
         "clutter_alert_seconds": "ALTER TABLE system_settings ADD COLUMN clutter_alert_seconds FLOAT NOT NULL DEFAULT 600.0",
         "clutter_confidence": "ALTER TABLE system_settings ADD COLUMN clutter_confidence FLOAT NOT NULL DEFAULT 0.28",
         "clutter_scan_interval_seconds": "ALTER TABLE system_settings ADD COLUMN clutter_scan_interval_seconds FLOAT NOT NULL DEFAULT 12.0",
+        "object_detect_model": "ALTER TABLE system_settings ADD COLUMN object_detect_model VARCHAR(32) NOT NULL DEFAULT 'yolo11s'",
+        "object_detect_imgsz": "ALTER TABLE system_settings ADD COLUMN object_detect_imgsz INTEGER NOT NULL DEFAULT 640",
+        "object_detect_interval_seconds": "ALTER TABLE system_settings ADD COLUMN object_detect_interval_seconds FLOAT NOT NULL DEFAULT 0.75",
+        "phone_confidence": "ALTER TABLE system_settings ADD COLUMN phone_confidence FLOAT NOT NULL DEFAULT 0.18",
+        "enable_hand_phone_roi": "ALTER TABLE system_settings ADD COLUMN enable_hand_phone_roi BOOLEAN NOT NULL DEFAULT 1",
+        "show_object_boxes": "ALTER TABLE system_settings ADD COLUMN show_object_boxes BOOLEAN NOT NULL DEFAULT 1",
+        "phone_hold_grace_seconds": "ALTER TABLE system_settings ADD COLUMN phone_hold_grace_seconds FLOAT NOT NULL DEFAULT 1.5",
     }
     with engine.begin() as conn:
         for col_name, ddl in migrations.items():

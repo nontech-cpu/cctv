@@ -80,6 +80,13 @@ class SystemSettingsBase(BaseModel):
     clutter_alert_seconds: float = Field(default=600.0, ge=15.0, le=3600.0)
     clutter_confidence: float = Field(default=0.28, ge=0.10, le=0.85)
     clutter_scan_interval_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
+    object_detect_model: str = Field(default="yolo11s", pattern="^(yolo11s|yolo11n)$")
+    object_detect_imgsz: int = Field(default=640, ge=320, le=1280)
+    object_detect_interval_seconds: float = Field(default=0.75, ge=0.2, le=5.0)
+    phone_confidence: float = Field(default=0.18, ge=0.10, le=0.65)
+    enable_hand_phone_roi: bool = True
+    show_object_boxes: bool = True
+    phone_hold_grace_seconds: float = Field(default=1.5, ge=0.3, le=5.0)
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -145,6 +152,13 @@ class SystemSettingsUpdate(BaseModel):
     clutter_alert_seconds: Optional[float] = Field(default=None, ge=15.0, le=3600.0)
     clutter_confidence: Optional[float] = Field(default=None, ge=0.10, le=0.85)
     clutter_scan_interval_seconds: Optional[float] = Field(default=None, ge=2.0, le=60.0)
+    object_detect_model: Optional[str] = Field(default=None, pattern="^(yolo11s|yolo11n)$")
+    object_detect_imgsz: Optional[int] = Field(default=None, ge=320, le=1280)
+    object_detect_interval_seconds: Optional[float] = Field(default=None, ge=0.2, le=5.0)
+    phone_confidence: Optional[float] = Field(default=None, ge=0.10, le=0.65)
+    enable_hand_phone_roi: Optional[bool] = None
+    show_object_boxes: Optional[bool] = None
+    phone_hold_grace_seconds: Optional[float] = Field(default=None, ge=0.3, le=5.0)
 
 
 class SystemSettingsOut(SystemSettingsBase):
@@ -304,6 +318,49 @@ class UnassignedCallObservation(BaseModel):
     pose_sequence: Optional[list[list[list[float]]]] = None
 
 
+class ObjectInventoryCounts(BaseModel):
+    laptops: int = 0
+    monitors: int = 0
+    phones: int = 0
+    phones_in_hand: int = 0
+    phones_on_desk: int = 0
+    bottles: int = 0
+    bags: int = 0
+
+
+class DeskMonitorStatus(BaseModel):
+    zone_id: int
+    index: int = 1
+    name: str
+    zone_type: str = "desk"
+    occupied: bool = False
+    occupied_seconds: float = 0.0
+    on_phone_now: bool = False
+    phone_seconds: float = 0.0
+    occupant_names: list[str] = Field(default_factory=list)
+    activity: str = "Empty"
+
+
+class PersonMonitorStatus(BaseModel):
+    track_id: int
+    name: str
+    role: Optional[str] = None
+    confidence: float = 0.0
+    on_phone: bool = False
+    phone_seconds: float = 0.0
+    dwell_seconds: float = 0.0
+    activity: str = "Sitting"
+    zone_name: Optional[str] = None
+
+
+class CameraMonitorSummary(BaseModel):
+    camera_id: int
+    object_counts: ObjectInventoryCounts = Field(default_factory=ObjectInventoryCounts)
+    desks: list[DeskMonitorStatus] = Field(default_factory=list)
+    persons: list[PersonMonitorStatus] = Field(default_factory=list)
+    timestamp: Optional[datetime] = None
+
+
 class VisionTelemetryBatch(BaseModel):
     camera_id: int
     observations: list[ZoneObservation] = Field(default_factory=list)
@@ -312,6 +369,7 @@ class VisionTelemetryBatch(BaseModel):
     exit_gate_configured: bool = False
     departed_via_main_door_emp_ids: list[int] = Field(default_factory=list)
     inner_room_emp_ids: list[int] = Field(default_factory=list)
+    monitor_summary: Optional[CameraMonitorSummary] = None
     hardware: Optional[HardwareTelemetryPayload] = None
 
 

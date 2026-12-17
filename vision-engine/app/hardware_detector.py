@@ -39,6 +39,8 @@ class AdaptiveModelManager:
         self.model_cache_dir.mkdir(parents=True, exist_ok=True)
         self.profile = self._configure_and_profile_hardware()
         self.loaded_imgsz: Optional[int] = None
+        self.loaded_object_model_name: Optional[str] = None
+        self.loaded_object_imgsz: Optional[int] = None
         self.pose_model: Any = None
         self.detect_model: Any = None
         self.hires_autodetect_model: Any = None
@@ -47,6 +49,7 @@ class AdaptiveModelManager:
         self.clutter_yoloe_model: Any = None
         self.fastsam_model: Any = None
         self._crop_pose_models: dict[int, Any] = {}
+        self._phone_roi_models: dict[tuple[str, int], Any] = {}
 
     def _configure_and_profile_hardware(self) -> HardwareProfile:
         """Apply safe resource throttling and detect optimal compute hardware."""
@@ -199,35 +202,82 @@ class AdaptiveModelManager:
 
         return cached_ov_dir
 
-    def load_models(self, imgsz: int = 640) -> None:
-        """Load pose and object detection models for the target inference resolution."""
+    def load_models(
+        self,
+        imgsz: int = 640,
+        object_model_name: str = "yolo11s",
+        object_imgsz: Optional[int] = None,
+    ) -> None:
+        """Load pose and object detection models for the target inference resolutions."""
+        obj_name = "yolo11n" if str(object_model_name or "").strip().lower() == "yolo11n" else "yolo11s"
+        obj_sz = int(object_imgsz) if object_imgsz is not None else max(640, int(imgsz))
         if (
             self.pose_model is not None
             and self.detect_model is not None
             and self.loaded_imgsz == imgsz
+            and self.loaded_object_model_name == obj_name
+            and self.loaded_object_imgsz == obj_sz
         ):
             return
 
         from ultralytics import YOLO
 
+        det_pt_name = f"{obj_name}.pt"
         if self.profile.backend == "openvino":
-            pose_ov_dir = self._ensure_openvino_export("yolo11n-pose.pt", task="pose", imgsz=imgsz)
-            det_ov_dir = self._ensure_openvino_export("yolo11n.pt", task="detect", imgsz=imgsz)
-            self.pose_model = YOLO(str(pose_ov_dir), task="pose")
-            self.detect_model = YOLO(str(det_ov_dir), task="detect")
+            if self.pose_model is None or self.loaded_imgsz != imgsz:
+                pose_ov_dir = self._ensure_openvino_export("yolo11n-pose.pt", task="pose", imgsz=imgsz)
+                self.pose_model = YOLO(str(pose_ov_dir), task="pose")
+            if (
+                self.detect_model is None
+                or self.loaded_object_model_name != obj_name
+                or self.loaded_object_imgsz != obj_sz
+            ):
+                det_ov_dir = self._ensure_openvino_export(det_pt_name, task="detect", imgsz=obj_sz)
+                self.detect_model = YOLO(str(det_ov_dir), task="detect")
         else:
-            pose_pt = self._ensure_pt_model("yolo11n-pose.pt")
-            det_pt = self._ensure_pt_model("yolo11n.pt")
-            self.pose_model = YOLO(str(pose_pt), task="pose")
-            self.detect_model = YOLO(str(det_pt), task="detect")
+            if self.pose_model is None or self.loaded_imgsz != imgsz:
+                pose_pt = self._ensure_pt_model("yolo11n-pose.pt")
+                self.pose_model = YOLO(str(pose_pt), task="pose")
+            if (
+                self.detect_model is None
+                or self.loaded_object_model_name != obj_name
+                or self.loaded_object_imgsz != obj_sz
+            ):
+                det_pt = self._ensure_pt_model(det_pt_name)
+                self.detect_model = YOLO(str(det_pt), task="detect")
 
         self.loaded_imgsz = imgsz
+        self.loaded_object_model_name = obj_name
+        self.loaded_object_imgsz = obj_sz
         logger.info(
-            "Models ready on %s (imgsz=%d, fp16=%s)",
+            "Models ready on %s (pose=yolo11n-pose@%d, detect=%s@%d, fp16=%s)",
             self.profile.device_label,
             imgsz,
+            obj_name,
+            obj_sz,
             self.profile.use_fp16,
         )
+
+    def get_phone_roi_model(self, model_name: str = "yolo11s", imgsz: int = 320) -> Any:
+        """Lazy-load cached small-crop object detector for high-recall hand/lap phone verification."""
+        obj_name = "yolo11n" if str(model_name or "").strip().lower() == "yolo11n" else "yolo11s"
+        key = (obj_name, int(imgsz))
+        cached = self._phone_roi_models.get(key)
+        if cached is not None:
+            return cached
+
+        from ultralytics import YOLO
+
+        pt_name = f"{obj_name}.pt"
+        if self.profile.backend == "openvino":
+            ov_dir = self._ensure_openvino_export(pt_name, task="detect", imgsz=int(imgsz))
+            model = YOLO(str(ov_dir), task="detect")
+        else:
+            pt_path = self._ensure_pt_model(pt_name)
+            model = YOLO(str(pt_path), task="detect")
+        self._phone_roi_models[key] = model
+        logger.info("Hand/Lap phone ROI model (%s @ %d) ready on %s", obj_name, imgsz, self.profile.device_label)
+        return model
 
     def get_hires_autodetect_model(self, imgsz: int = 1280) -> Any:
         """Lazy-load PyTorch yolo11s.pt (supports rect=True without OpenVINO square letterbox drop)."""

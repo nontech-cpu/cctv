@@ -4,6 +4,7 @@ import type {
   AutoDetectMode,
   AutoDetectResponse,
   Camera,
+  CameraMonitorSummary,
   Employee,
   EmployeePhotoUploadOut,
   EmployeeRole,
@@ -101,6 +102,8 @@ export const api = {
     }),
 
   listCameras: () => request<Camera[]>("/api/cameras"),
+  getCameraMonitor: (cameraId: number) =>
+    request<CameraMonitorSummary>(`/api/cameras/${cameraId}/monitor`),
   createCamera: (data: {
     name: string;
     source: string;

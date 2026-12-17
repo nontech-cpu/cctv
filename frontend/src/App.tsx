@@ -20,6 +20,7 @@ function AppShell() {
     connected,
     toasts,
     attendanceVersion,
+    cameraMonitors,
     dismissToast,
     refreshStatic,
   } = useDashboardSocket(soundEnabled);
@@ -45,6 +46,7 @@ function AppShell() {
                 alerts={alerts}
                 kpis={kpis}
                 hardware={hardware}
+                cameraMonitors={cameraMonitors}
                 onRefresh={refreshStatic}
               />
             }

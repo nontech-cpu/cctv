@@ -69,6 +69,13 @@ export interface SystemSettings {
   clutter_alert_seconds: number;
   clutter_confidence: number;
   clutter_scan_interval_seconds: number;
+  object_detect_model: "yolo11s" | "yolo11n";
+  object_detect_imgsz: number;
+  object_detect_interval_seconds: number;
+  phone_confidence: number;
+  enable_hand_phone_roi: boolean;
+  show_object_boxes: boolean;
+  phone_hold_grace_seconds: number;
   updated_at: string;
 }
 
@@ -134,6 +141,49 @@ export interface KPIStats {
   occupied_zones_count: number;
   total_zones_count: number;
   needs_cleaning_count: number;
+}
+
+export interface ObjectInventoryCounts {
+  laptops: number;
+  monitors: number;
+  phones: number;
+  phones_in_hand: number;
+  phones_on_desk: number;
+  bottles: number;
+  bags: number;
+}
+
+export interface DeskMonitorStatus {
+  zone_id: number;
+  index: number;
+  name: string;
+  zone_type: string;
+  occupied: boolean;
+  occupied_seconds: number;
+  on_phone_now: boolean;
+  phone_seconds: number;
+  occupant_names: string[];
+  activity: string;
+}
+
+export interface PersonMonitorStatus {
+  track_id: number;
+  name: string;
+  role: string | null;
+  confidence: number;
+  on_phone: boolean;
+  phone_seconds: number;
+  dwell_seconds: number;
+  activity: string;
+  zone_name: string | null;
+}
+
+export interface CameraMonitorSummary {
+  camera_id: number;
+  object_counts: ObjectInventoryCounts;
+  desks: DeskMonitorStatus[];
+  persons: PersonMonitorStatus[];
+  timestamp?: string | null;
 }
 
 export interface HardwareTelemetry {
