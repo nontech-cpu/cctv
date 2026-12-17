@@ -200,6 +200,7 @@ class VisionEngineService:
             enable_hand_phone_roi=bool(s.get("enable_hand_phone_roi", True)),
             show_object_boxes=bool(s.get("show_object_boxes", True)),
             phone_hold_grace_seconds=float(s.get("phone_hold_grace_seconds", 1.5)),
+            overlay_font_scale=float(s.get("overlay_font_scale", 1.0)),
         )
 
         # Ensure models are loaded/exported for current pose & object resolutions
@@ -1133,6 +1134,7 @@ class VisionEngineService:
                     live_sharpen = bool(self.thresholds.live_stream_sharpening)
                     low_latency_mode = bool(self.thresholds.live_stream_low_latency)
                     show_obj_boxes = bool(self.thresholds.show_object_boxes)
+                    overlay_font_scale = float(self.thresholds.overlay_font_scale)
                 if stream is None:
                     continue
 
@@ -1155,13 +1157,24 @@ class VisionEngineService:
                 if live_sharpen and not (low_latency_mode and preview_frame.shape[1] > 1280):
                     preview_frame = _sharpen_preview_frame(preview_frame)
                 out_frame = (
-                    analyzer.render_overlay_on_frame(preview_frame, show_object_boxes=show_obj_boxes)
+                    analyzer.render_overlay_on_frame(
+                        preview_frame,
+                        show_object_boxes=show_obj_boxes,
+                        font_scale_mult=overlay_font_scale,
+                    )
                     if (need_overlay and analyzer is not None)
                     else preview_frame
                 )
-                ok_enc, buf = cv2.imencode(
-                    ".jpg", out_frame, [int(cv2.IMWRITE_JPEG_QUALITY), live_jpeg_quality]
-                )
+                enc_params = [
+                    int(cv2.IMWRITE_JPEG_QUALITY),
+                    max(90, live_jpeg_quality) if need_overlay else live_jpeg_quality,
+                ]
+                if need_overlay and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR") and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444"):
+                    enc_params.extend([
+                        int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR),
+                        int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444),
+                    ])
+                ok_enc, buf = cv2.imencode(".jpg", out_frame, enc_params)
                 if not ok_enc:
                     continue
                 if low_latency_mode:

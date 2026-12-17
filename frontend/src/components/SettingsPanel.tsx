@@ -691,6 +691,12 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                     "0.2",
                     "Smooths brief finger occlusion so On Phone timer stays rock-solid (default 1.5s)"
                   )}
+                  {numField(
+                    "Overlay Label Size Scale (0.7–1.8)",
+                    "overlay_font_scale",
+                    "0.1",
+                    "Scales bold TrueType employee names & object labels on Watch Live (default 1.0; use 1.2–1.5 for wall TVs)"
+                  )}
                   <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
                     <input
                       id="hand-phone-roi-toggle"

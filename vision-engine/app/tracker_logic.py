@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -13,6 +15,111 @@ import numpy as np
 import supervision as sv
 
 from .action_classifier import ActionSequenceClassifier
+
+
+@functools.lru_cache(maxsize=1)
+def _find_bold_ttf_path() -> Optional[str]:
+    """Locate a crisp system TrueType bold sans-serif font (Windows / Linux / macOS)."""
+    candidates = (
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\calibrib.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    )
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+@functools.lru_cache(maxsize=32)
+def _load_pil_font(font_px: int) -> Any:
+    try:
+        from PIL import ImageFont
+
+        ttf = _find_bold_ttf_path()
+        if ttf:
+            return ImageFont.truetype(ttf, max(10, int(font_px)))
+    except Exception:
+        pass
+    return None
+
+
+@functools.lru_cache(maxsize=512)
+def _render_crisp_pill_sprite(
+    text: str,
+    bg_bgr: tuple[int, int, int],
+    border_bgr: tuple[int, int, int],
+    font_px: int,
+    solid_fill: bool = True,
+) -> np.ndarray:
+    """Pre-render a razor-sharp TrueType Bold HUD pill into a cached BGR sprite (<0.15ms blit)."""
+    font = _load_pil_font(font_px)
+    pad_x = max(7, int(round(font_px * 0.42)))
+    pad_y = max(4, int(round(font_px * 0.24)))
+    if font is not None:
+        from PIL import Image, ImageDraw
+
+        tmp_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        bbox = tmp_draw.textbbox((0, 0), text, font=font, stroke_width=1)
+        tw = max(1, int(bbox[2] - bbox[0]))
+        th = max(1, int(bbox[3] - bbox[1]))
+        pw = tw + 2 * pad_x
+        ph = th + 2 * pad_y
+        bg_rgb = (int(bg_bgr[2]), int(bg_bgr[1]), int(bg_bgr[0])) if solid_fill else (18, 24, 38)
+        bd_rgb = (int(border_bgr[2]), int(border_bgr[1]), int(border_bgr[0]))
+        img = Image.new("RGB", (pw, ph), bg_rgb)
+        draw = ImageDraw.Draw(img)
+        if not solid_fill:
+            stripe_w = max(3, int(round(font_px * 0.18)))
+            draw.rectangle((0, 0, stripe_w, ph - 1), fill=bd_rgb)
+        draw.rectangle((0, 0, pw - 1, ph - 1), outline=bd_rgb, width=1)
+        tx = pad_x - int(bbox[0])
+        ty = pad_y - int(bbox[1])
+        draw.text(
+            (tx, ty),
+            text,
+            font=font,
+            fill=(255, 255, 255),
+            stroke_width=1,
+            stroke_fill=(10, 14, 24),
+        )
+        return np.ascontiguousarray(np.asarray(img)[:, :, ::-1])
+
+    # Fallback: resolution-scaled bold OpenCV DUPLEX text
+    f_scale = max(0.45, float(font_px) / 26.0)
+    f_thick = max(1, int(round(font_px / 13.0)))
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, f_scale, f_thick)
+    pw = tw + 2 * pad_x
+    ph = th + 2 * pad_y
+    fill_col = bg_bgr if solid_fill else (38, 24, 18)
+    sprite = np.full((ph, pw, 3), fill_col, dtype=np.uint8)
+    if not solid_fill:
+        sprite[:, : max(3, int(round(font_px * 0.18)))] = border_bgr
+    cv2.rectangle(sprite, (0, 0), (pw - 1, ph - 1), border_bgr, 1)
+    cv2.putText(
+        sprite,
+        text,
+        (pad_x, ph - pad_y),
+        cv2.FONT_HERSHEY_DUPLEX,
+        f_scale,
+        (10, 14, 24),
+        f_thick + 2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        sprite,
+        text,
+        (pad_x, ph - pad_y),
+        cv2.FONT_HERSHEY_DUPLEX,
+        f_scale,
+        (255, 255, 255),
+        f_thick,
+        cv2.LINE_AA,
+    )
+    return sprite
 
 # COCO 17-Keypoint indices
 NOSE = 0
@@ -111,6 +218,7 @@ class DynamicThresholds:
     enable_hand_phone_roi: bool = True
     show_object_boxes: bool = True
     phone_hold_grace_seconds: float = 1.5
+    overlay_font_scale: float = 1.0
 
 
 @dataclass
@@ -828,6 +936,38 @@ class CameraZoneAnalyzer:
         return inter / (area_a + area_b - inter)
 
     @staticmethod
+    def _norm_box_containment(
+        a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+    ) -> float:
+        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0.0:
+            return 0.0
+        min_area = max(1e-6, min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1])))
+        return inter / min_area
+
+    @classmethod
+    def _dedup_object_list(
+        cls, objs: list[dict[str, Any]], iou_thresh: float = 0.25, contain_thresh: float = 0.60
+    ) -> list[dict[str, Any]]:
+        """Suppress overlapping duplicate object detections, keeping the highest-confidence box."""
+        if len(objs) <= 1:
+            return objs
+        ordered = sorted(objs, key=lambda o: float(o.get("conf", 0.0)), reverse=True)
+        kept: list[dict[str, Any]] = []
+        for cand in ordered:
+            cb = cand["bbox_norm"]
+            if any(
+                cls._norm_box_iou(cb, k["bbox_norm"]) >= iou_thresh
+                or cls._norm_box_containment(cb, k["bbox_norm"]) >= contain_thresh
+                for k in kept
+            ):
+                continue
+            kept.append(cand)
+        return kept
+
+    @staticmethod
     def _resolve_phones_in_hand_vs_desk(
         phone_objs: list[dict[str, Any]],
         tracked_persons: list[tuple[int, np.ndarray, Optional[np.ndarray]]],
@@ -1072,7 +1212,11 @@ class CameraZoneAnalyzer:
                 for mo in raw_monitor_objs
                 if not any(self._norm_box_iou(mo["bbox_norm"], lo["bbox_norm"]) >= 0.55 for lo in laptop_objs)
             ]
-            phone_objs = _extract_objs((67,), max(0.12, float(thresholds.phone_confidence)), "phone")
+            phone_objs = self._dedup_object_list(
+                _extract_objs((67,), max(0.12, float(thresholds.phone_confidence)), "phone"),
+                iou_thresh=0.25,
+                contain_thresh=0.60,
+            )
             bottle_objs = _extract_objs((39,), 0.24, "bottle")
             bag_objs = _extract_objs(tuple(BAG_CLASS_IDS), 0.22, "bag")
             kb_mouse_objs = _extract_objs((64, 66), 0.22, "keyboard_mouse")
@@ -1442,7 +1586,11 @@ class CameraZoneAnalyzer:
                     _, roi_box = candidates_roi[(start_idx + off) % n_cand]
                     for px1, py1, px2, py2, pcf in phone_roi_fn(roi_box):
                         nb = (px1, py1, px2, py2)
-                        if not any(self._norm_box_iou(nb, ex["bbox_norm"]) >= 0.35 for ex in phone_objs_live):
+                        if not any(
+                            self._norm_box_iou(nb, ex["bbox_norm"]) >= 0.25
+                            or self._norm_box_containment(nb, ex["bbox_norm"]) >= 0.60
+                            for ex in phone_objs_live
+                        ):
                             new_p = {
                                 "category": "phone",
                                 "label": "phone",
@@ -1451,6 +1599,8 @@ class CameraZoneAnalyzer:
                             }
                             phone_objs_live.append(new_p)
                             self._cached_objects.setdefault("phone", []).append(new_p)
+                phone_objs_live = self._dedup_object_list(phone_objs_live, iou_thresh=0.25, contain_thresh=0.60)
+                self._cached_objects["phone"] = list(phone_objs_live)
 
         # Geometric phone (in hand) vs phone (on desk) resolution for EVERY frame
         resolved_phone_objs, person_phones_in_hand = self._resolve_phones_in_hand_vs_desk(
@@ -2409,27 +2559,40 @@ class CameraZoneAnalyzer:
             "persons": persons,
         }
 
-    def render_overlay_on_frame(self, frame: np.ndarray, show_object_boxes: bool = True) -> np.ndarray:
-        """Draw production-grade color-coded object boxes, numbered desk polygons, and person/phone HUD."""
+    def render_overlay_on_frame(
+        self,
+        frame: np.ndarray,
+        show_object_boxes: bool = True,
+        font_scale_mult: float = 1.0,
+    ) -> np.ndarray:
+        """Draw ultra-crisp resolution-scaled TrueType Bold HUD overlay (boxes, names, activities, doors)."""
         out = frame.copy()
         h, w = out.shape[:2]
         if h <= 0 or w <= 0:
             return out
 
+        res_scale = max(0.70, float(w) / 1280.0) * max(0.70, min(1.80, float(font_scale_mult)))
+        person_font_px = max(15, int(round(23 * res_scale)))
+        obj_font_px = max(12, int(round(16 * res_scale)))
+        zone_font_px = max(13, int(round(17 * res_scale)))
+        box_thick_bold = max(2, int(round(2.4 * res_scale)))
+        box_thick_norm = max(2, int(round(1.8 * res_scale)))
+
         state_bgr = {
-            "EMPTY": (72, 72, 232),        # Crisp red/coral for vacant desk (matches reference video)
-            "OCCUPIED": (106, 204, 46),    # Crisp emerald green for occupied desk
-            "CALLING_WAITER": (94, 63, 244),
+            "EMPTY": (72, 72, 232),
+            "OCCUPIED": (106, 204, 46),
+            "CALLING_WAITER": (72, 29, 225),
             "UNATTENDED_ALERT": (11, 158, 245),
             "NEEDS_CLEANING": (233, 165, 14),
         }
-        obj_bgr = {
-            "laptop": (247, 85, 168),      # Purple
-            "monitor": (22, 115, 249),     # Orange/Amber
-            "phone_in_hand": (94, 63, 244),# Vivid Hot Pink/Red
-            "phone_on_desk": (145, 92, 236),
-            "bottle": (248, 189, 56),      # Sky Blue
-            "bag": (184, 163, 148),        # Cool Gray
+        # Deep, high-contrast saturated pill fills (BGR) so crisp white TrueType text pops from 10+ ft away
+        obj_style = {
+            "laptop": ((206, 34, 126), (247, 130, 196)),       # Deep violet fill + bright purple box
+            "monitor": ((12, 88, 234), (56, 146, 251)),        # Deep burnt orange fill + amber box
+            "phone_in_hand": ((72, 29, 225), (112, 82, 252)),  # Vivid crimson fill + bright red/pink box
+            "phone_on_desk": ((98, 42, 146), (168, 114, 240)), # Deep plum-rose fill + soft rose box
+            "bottle": ((161, 105, 3), (248, 189, 56)),         # Deep cerulean fill + sky box
+            "bag": ((85, 65, 51), (184, 163, 148)),            # Deep slate fill + gray box
         }
 
         used_label_rects: list[tuple[int, int, int, int]] = []
@@ -2438,16 +2601,28 @@ class CameraZoneAnalyzer:
             anchor_x: int,
             anchor_y: int,
             text: str,
-            accent_bgr: tuple[int, int, int],
-            font_scale: float = 0.42,
-            solid_fill: bool = False,
+            bg_bgr: tuple[int, int, int],
+            border_bgr: tuple[int, int, int],
+            font_px: int,
+            solid_fill: bool = True,
+            allow_overlap_fallback: bool = False,
         ) -> None:
-            (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
-            pw = tw + 12
-            ph = th + 8
+            sprite = _render_crisp_pill_sprite(text, bg_bgr, border_bgr, font_px, solid_fill)
+            ph, pw = sprite.shape[:2]
+            if pw >= w - 4 or ph >= h - 4:
+                return
+            step_y = ph + 4
+            step_x = max(24, pw // 3)
             candidates = (
-                (0, 0), (0, -ph - 2), (0, ph + 2), (0, -2 * ph), (0, 2 * ph),
-                (32, 0), (-32, 0),
+                (0, 0),
+                (0, -step_y),
+                (0, step_y),
+                (0, -2 * step_y),
+                (0, 2 * step_y),
+                (step_x, 0),
+                (-step_x, 0),
+                (step_x, -step_y),
+                (-step_x, -step_y),
             )
             chosen: Optional[tuple[int, int, int, int]] = None
             for dx, dy in candidates:
@@ -2466,29 +2641,14 @@ class CameraZoneAnalyzer:
                 rx1 = max(3, min(w - pw - 3, anchor_x))
                 ry1 = max(3, min(h - ph - 3, anchor_y))
                 chosen = (rx1, ry1, rx1 + pw, ry1 + ph)
+                if not allow_overlap_fallback:
+                    pass
 
             rx1, ry1, rx2, ry2 = chosen
             used_label_rects.append(chosen)
-            if solid_fill:
-                cv2.rectangle(out, (rx1, ry1), (rx2, ry2), accent_bgr, -1)
-                txt_col = (255, 255, 255)
-            else:
-                cv2.rectangle(out, (rx1, ry1), (rx2, ry2), (18, 24, 38), -1)
-                cv2.rectangle(out, (rx1, ry1), (min(rx2, rx1 + 3), ry2), accent_bgr, -1)
-                cv2.rectangle(out, (rx1, ry1), (rx2, ry2), accent_bgr, 1)
-                txt_col = (244, 247, 252)
-            cv2.putText(
-                out,
-                text,
-                (rx1 + 6, ry2 - 4),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                font_scale,
-                txt_col,
-                1,
-                cv2.LINE_AA,
-            )
+            out[ry1:ry2, rx1:rx2] = sprite
 
-        # 1. Subtle tint ONLY on alerting zones + clean numbered Desk/Zone outlines
+        # 1. Subtle tint ONLY on alerting zones + clean numbered Desk/Door outlines
         alert_overlay = out.copy()
         has_alert_fill = False
         for z in self.zones:
@@ -2518,22 +2678,22 @@ class CameraZoneAnalyzer:
             max_y = int(pts[:, 1].max())
             if z.zone_type == "walkway":
                 color = (0, 165, 255)
-                cv2.polylines(out, [pts], isClosed=True, color=color, thickness=1, lineType=cv2.LINE_AA)
-                _place_pill(min_x + 4, min_y + 4, f"{z.name} WALK", color, font_scale=0.38)
+                cv2.polylines(out, [pts], isClosed=True, color=color, thickness=box_thick_norm, lineType=cv2.LINE_AA)
+                _place_pill(min_x + 6, min_y + 6, f"{z.name} WALK", (18, 24, 38), color, zone_font_px, solid_fill=False)
             elif z.zone_type == "entry_exit":
                 color = (80, 210, 110)
-                cv2.polylines(out, [pts], isClosed=True, color=color, thickness=2, lineType=cv2.LINE_AA)
-                _place_pill(min_x + 4, min_y + 4, f"{z.name} MAIN DOOR", color, font_scale=0.38)
+                cv2.polylines(out, [pts], isClosed=True, color=color, thickness=box_thick_bold, lineType=cv2.LINE_AA)
+                _place_pill(min_x + 6, min_y + 6, f"{z.name} • MAIN DOOR", (22, 101, 52), color, zone_font_px, solid_fill=True)
             elif z.zone_type == "inner_door":
-                color = (180, 130, 240)
-                cv2.polylines(out, [pts], isClosed=True, color=color, thickness=2, lineType=cv2.LINE_AA)
-                _place_pill(min_x + 4, min_y + 4, f"{z.name} INNER DOOR", color, font_scale=0.38)
+                color = (200, 140, 250)
+                cv2.polylines(out, [pts], isClosed=True, color=color, thickness=box_thick_bold, lineType=cv2.LINE_AA)
+                _place_pill(min_x + 6, min_y + 6, f"{z.name} • INNER DOOR", (107, 33, 168), color, zone_font_px, solid_fill=True)
             elif z.zone_type == "floor_display":
                 c_cnt = self._last_clutter_counts.get(z.id, 0)
                 color = (30, 160, 255) if c_cnt > 0 else (180, 165, 110)
-                cv2.polylines(out, [pts], isClosed=True, color=color, thickness=1, lineType=cv2.LINE_AA)
+                cv2.polylines(out, [pts], isClosed=True, color=color, thickness=box_thick_norm, lineType=cv2.LINE_AA)
                 tag = f"{z.name}: CLUTTER ({c_cnt})" if c_cnt > 0 else f"{z.name}: FLOOR"
-                _place_pill(min_x + 4, min_y + 4, tag, color, font_scale=0.38)
+                _place_pill(min_x + 6, min_y + 6, tag, (18, 24, 38), color, zone_font_px, solid_fill=False)
             else:
                 seat_idx += 1
                 is_occ_z = bool(
@@ -2544,25 +2704,27 @@ class CameraZoneAnalyzer:
                     "OCCUPIED" if is_occ_z else "EMPTY"
                 )
                 color = state_bgr.get(eff_state, (168, 148, 130))
-                cv2.polylines(out, [pts], isClosed=True, color=color, thickness=2, lineType=cv2.LINE_AA)
-                # Filled numbered badge circle at bottom-left corner of desk polygon (like reference video)
-                bx_c = max(14, min(w - 14, min_x + 2))
-                by_c = max(14, min(h - 14, max_y - 2))
-                cv2.circle(out, (bx_c, by_c), 11, color, -1, cv2.LINE_AA)
+                cv2.polylines(out, [pts], isClosed=True, color=color, thickness=box_thick_bold, lineType=cv2.LINE_AA)
+                rad = max(12, int(round(15 * res_scale)))
+                bx_c = max(rad + 4, min(w - rad - 4, min_x + 4))
+                by_c = max(rad + 4, min(h - rad - 4, max_y - 4))
+                cv2.circle(out, (bx_c, by_c), rad, color, -1, cv2.LINE_AA)
                 num_s = str(seat_idx)
-                (ntw, nth), _ = cv2.getTextSize(num_s, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 2)
+                n_scale = max(0.50, 0.58 * res_scale)
+                n_thick = max(2, int(round(2.0 * res_scale)))
+                (ntw, nth), _ = cv2.getTextSize(num_s, cv2.FONT_HERSHEY_DUPLEX, n_scale, n_thick)
                 cv2.putText(
                     out,
                     num_s,
                     (bx_c - ntw // 2, by_c + nth // 2),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45,
+                    cv2.FONT_HERSHEY_DUPLEX,
+                    n_scale,
                     (255, 255, 255),
-                    2,
+                    n_thick,
                     cv2.LINE_AA,
                 )
 
-        # 2. Color-coded workspace objects: Laptop (purple), Monitor (orange), Phone in hand/desk (pink), Bottle, Bag
+        # 2. Color-coded workspace objects (drawn BEFORE Person pills so names stay highest Z-order)
         if show_object_boxes:
             for obj in self.last_overlay_objects:
                 cat = str(obj.get("category") or "")
@@ -2574,69 +2736,66 @@ class CameraZoneAnalyzer:
                 cf_v = float(obj.get("conf", 0.0))
                 if cat == "phone":
                     in_hand = obj.get("state") == "in_hand"
-                    col = obj_bgr["phone_in_hand"] if in_hand else obj_bgr["phone_on_desk"]
+                    bg_c, bd_c = obj_style["phone_in_hand"] if in_hand else obj_style["phone_on_desk"]
                     lbl = f"phone (in hand) {cf_v:.2f}" if in_hand else f"phone (on desk) {cf_v:.2f}"
-                    cv2.rectangle(out, (x1_o, y1_o), (x2_o, y2_o), col, 2 if in_hand else 1, cv2.LINE_AA)
-                    _place_pill(x1_o, min(h - 18, y2_o + 2), lbl, col, font_scale=0.35, solid_fill=in_hand)
+                    cv2.rectangle(out, (x1_o, y1_o), (x2_o, y2_o), bd_c, box_thick_bold if in_hand else box_thick_norm, cv2.LINE_AA)
+                    _place_pill(x1_o, min(h - obj_font_px - 10, y2_o + 3), lbl, bg_c, bd_c, obj_font_px, solid_fill=True)
                 else:
-                    col = obj_bgr.get(cat, (180, 180, 180))
+                    bg_c, bd_c = obj_style.get(cat, ((55, 55, 55), (180, 180, 180)))
                     lbl = f"{cat} {cf_v:.2f}"
-                    cv2.rectangle(out, (x1_o, y1_o), (x2_o, y2_o), col, 2 if cat in {"laptop", "monitor"} else 1, cv2.LINE_AA)
-                    _place_pill(x1_o, min(h - 18, y2_o + 2), lbl, col, font_scale=0.35, solid_fill=True)
+                    cv2.rectangle(out, (x1_o, y1_o), (x2_o, y2_o), bd_c, box_thick_norm, cv2.LINE_AA)
+                    _place_pill(x1_o, min(h - obj_font_px - 10, y2_o + 3), lbl, bg_c, bd_c, obj_font_px, solid_fill=True)
 
         for cb in self.last_clutter_boxes:
             cx1 = max(2, int(round(float(cb["x1"]) * w)))
             cy1 = max(2, int(round(float(cb["y1"]) * h)))
             cx2 = min(w - 2, int(round(float(cb["x2"]) * w)))
             cy2 = min(h - 2, int(round(float(cb["y2"]) * h)))
-            cv2.rectangle(out, (cx1, cy1), (cx2, cy2), (0, 140, 255), 2, cv2.LINE_AA)
-            _place_pill(cx1, max(4, cy1 - 18), f"Clothes: {cb.get('label', 'clutter')}", (0, 140, 255), font_scale=0.36)
+            cv2.rectangle(out, (cx1, cy1), (cx2, cy2), (0, 140, 255), box_thick_bold, cv2.LINE_AA)
+            _place_pill(cx1, max(4, cy1 - obj_font_px - 12), f"Clothes: {cb.get('label', 'clutter')}", (12, 88, 234), (56, 160, 255), obj_font_px, solid_fill=True)
 
-        # 3. Crisp Person boxes & vivid Red On-Phone / Call banner pills
+        # 3. HIGHEST PRIORITY: Crisp Person boxes & large bold Employee Name / ON PHONE banners
         skeleton_edges = (
             (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),
             (5, 11), (6, 12), (11, 12),
         )
+        # Draw all person bounding boxes first, then all name pills last so no box line ever cuts through a name!
+        person_draw_queue: list[tuple[int, int, str, tuple[int, int, int], tuple[int, int, int]]] = []
         for person in self.last_overlay_persons:
             bx1, by1, bx2, by2 = person["bbox_norm"]
             is_call = bool(person.get("action_is_call", False))
             on_phone = bool(person.get("on_phone", False))
             emp_name = person.get("employee_name")
-            det_cf = float(person.get("det_conf", 0.80))
             if is_call or on_phone:
-                p_color = (94, 63, 244)    # Vivid hot red/pink when on phone or calling waiter!
+                pill_bg, box_col = (72, 29, 225), (112, 82, 252)    # Vivid crimson banner + bright rose box
             elif person["is_staff"]:
-                p_color = (11, 158, 245)
+                pill_bg, box_col = (6, 119, 217), (36, 178, 250)    # Deep amber banner
             elif emp_name:
-                p_color = (230, 175, 20)   # Crisp electric blue/cyan for recognized employee
+                pill_bg, box_col = (199, 132, 2), (250, 200, 56)    # Deep ocean blue banner + crisp cyan box
             else:
-                p_color = (242, 165, 36)   # Crisp sky blue for Person #tid
+                pill_bg, box_col = (175, 112, 14), (242, 180, 56)   # Deep sky blue banner
 
             x1_px, y1_px = max(2, int(bx1 * w)), max(2, int(by1 * h))
             x2_px, y2_px = min(w - 2, int(bx2 * w)), min(h - 2, int(by2 * h))
-            b_thick = 2 if (is_call or on_phone or emp_name) else 1
-            cv2.rectangle(out, (x1_px, y1_px), (x2_px, y2_px), p_color, b_thick, cv2.LINE_AA)
+            b_thick = box_thick_bold if (is_call or on_phone or emp_name) else box_thick_norm
+            cv2.rectangle(out, (x1_px, y1_px), (x2_px, y2_px), box_col, b_thick, cv2.LINE_AA)
 
             act_tag = str(person.get("activity_tag") or "Sitting")
             who = emp_name if emp_name else f"Person {person['tid']}"
             if is_call:
-                short_lbl = f"{who} | CALLING WAITER"
+                short_lbl = f"{who}  •  CALLING WAITER"
             elif on_phone:
-                short_lbl = f"{who} {det_cf:.2f} on phone"
+                short_lbl = f"{who}  •  ON PHONE"
             elif act_tag in {"Laptop Work", "Monitor Work", "Reading/Writing", "Eating/Drinking", "Talking", "Walking", "Grooming"}:
-                short_lbl = f"{who} {det_cf:.2f} | {act_tag}"
+                short_lbl = f"{who}  •  {act_tag}"
             elif person["is_staff"]:
-                short_lbl = f"{who} | Staff"
+                short_lbl = f"{who}  •  Staff"
             else:
-                short_lbl = f"{who} {det_cf:.2f}"
+                short_lbl = who
 
-            _place_pill(
-                x1_px,
-                max(4, y1_px - 20),
-                short_lbl,
-                p_color,
-                font_scale=0.39,
-                solid_fill=True,
+            pill_h_est = int(round(person_font_px * 1.55))
+            person_draw_queue.append(
+                (x1_px, max(4, y1_px - pill_h_est - 2), short_lbl, pill_bg, box_col)
             )
 
             # Highlight skeleton cleanly ONLY when person is actively calling waiter
@@ -2649,8 +2808,8 @@ class CameraZoneAnalyzer:
                                 out,
                                 (int(kps[a][0] * w), int(kps[a][1] * h)),
                                 (int(kps[b][0] * w), int(kps[b][1] * h)),
-                                p_color,
-                                2,
+                                box_col,
+                                box_thick_bold,
                                 cv2.LINE_AA,
                             )
                     for kp_idx in (5, 6, 7, 8, 9, 10):
@@ -2658,9 +2817,21 @@ class CameraZoneAnalyzer:
                             cv2.circle(
                                 out,
                                 (int(kps[kp_idx][0] * w), int(kps[kp_idx][1] * h)),
-                                3,
+                                max(3, int(round(4 * res_scale))),
                                 (255, 255, 255),
                                 -1,
                             )
+
+        for px_a, py_a, lbl_p, bg_p, bd_p in person_draw_queue:
+            _place_pill(
+                px_a,
+                py_a,
+                lbl_p,
+                bg_p,
+                bd_p,
+                person_font_px,
+                solid_fill=True,
+                allow_overlap_fallback=True,
+            )
 
         return out

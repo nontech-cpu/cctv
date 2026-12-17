@@ -2829,11 +2829,26 @@ def test_cached_objects_phone_in_hand_vs_desk_monitor_work_and_hud_overlay():
     assert d_by_name["Desk 2"]["on_phone_now"] is False
     assert d_by_name["Desk 2"]["phone_seconds"] == 0.0
 
-    # Verify HUD overlay renders all boxes cleanly without error
+    # Verify HUD overlay renders all boxes cleanly at both 360p & 1080p with TrueType scaling
     blank_bgr = np.zeros((fh, fw, 3), dtype=np.uint8)
-    rendered = analyzer.render_overlay_on_frame(blank_bgr, show_object_boxes=True)
+    rendered = analyzer.render_overlay_on_frame(blank_bgr, show_object_boxes=True, font_scale_mult=1.0)
     assert rendered.shape == blank_bgr.shape
     assert int(np.sum(rendered)) > 0
+
+    hd_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    rendered_hd = analyzer.render_overlay_on_frame(hd_bgr, show_object_boxes=True, font_scale_mult=1.2)
+    assert rendered_hd.shape == hd_bgr.shape
+    assert int(np.sum(rendered_hd)) > int(np.sum(rendered))
+
+    # Verify duplicate phone box NMS suppresses overlapping phone detections cleanly
+    deduped = CameraZoneAnalyzer._dedup_object_list(
+        [
+            {"category": "phone", "conf": 0.71, "bbox_norm": (0.60, 0.80, 0.66, 0.88)},
+            {"category": "phone", "conf": 0.44, "bbox_norm": (0.61, 0.81, 0.65, 0.87)},
+        ]
+    )
+    assert len(deduped) == 1
+    assert abs(deduped[0]["conf"] - 0.71) < 1e-6
 
     # Optional real-image E2E validation on user's actual office CCTV photo if available on host
     office_photo = Path(

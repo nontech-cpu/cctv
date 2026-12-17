@@ -807,8 +807,8 @@ export function FloorPlanDashboard({
                   }}
                   className={
                     isFullscreen
-                      ? "h-[calc(96vh-230px)] w-full object-contain"
-                      : "max-h-[58vh] w-full object-contain"
+                      ? "h-[calc(96vh-185px)] w-full object-contain"
+                      : "max-h-[68vh] w-full object-contain"
                   }
                 />
               )}
@@ -829,7 +829,7 @@ export function FloorPlanDashboard({
               const deskCards = mon?.desks ?? [];
               const personCards = mon?.persons ?? [];
               return (
-                <div className="border-t border-slate-800 bg-slate-950/95 px-4 py-3 space-y-2.5">
+                <div className="border-t border-slate-800 bg-slate-950/95 px-4 py-2 space-y-2">
                   <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
                     <span className="inline-flex items-center gap-1.5 rounded-full border border-purple-500/45 bg-purple-500/10 px-3 py-1 text-purple-200">
                       <span className="h-2 w-2 rounded-full bg-purple-400" />

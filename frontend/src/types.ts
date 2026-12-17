@@ -76,6 +76,7 @@ export interface SystemSettings {
   enable_hand_phone_roi: boolean;
   show_object_boxes: boolean;
   phone_hold_grace_seconds: number;
+  overlay_font_scale: number;
   updated_at: string;
 }
 

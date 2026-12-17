@@ -87,6 +87,7 @@ class SystemSettingsBase(BaseModel):
     enable_hand_phone_roi: bool = True
     show_object_boxes: bool = True
     phone_hold_grace_seconds: float = Field(default=1.5, ge=0.3, le=5.0)
+    overlay_font_scale: float = Field(default=1.0, ge=0.7, le=1.8)
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -159,6 +160,7 @@ class SystemSettingsUpdate(BaseModel):
     enable_hand_phone_roi: Optional[bool] = None
     show_object_boxes: Optional[bool] = None
     phone_hold_grace_seconds: Optional[float] = Field(default=None, ge=0.3, le=5.0)
+    overlay_font_scale: Optional[float] = Field(default=None, ge=0.7, le=1.8)
 
 
 class SystemSettingsOut(SystemSettingsBase):

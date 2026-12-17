@@ -574,6 +574,7 @@ def test_object_monitoring_settings_and_camera_monitor_summary_relay():
         assert abs(s0["object_detect_interval_seconds"] - 0.75) < 1e-6
         assert s0["enable_hand_phone_roi"] is True
         assert s0["show_object_boxes"] is True
+        assert abs(s0["overlay_font_scale"] - 1.0) < 1e-6
 
         upd = client.put(
             "/api/settings",
@@ -583,6 +584,7 @@ def test_object_monitoring_settings_and_camera_monitor_summary_relay():
                 "object_detect_interval_seconds": 0.5,
                 "phone_confidence": 0.20,
                 "phone_hold_grace_seconds": 2.0,
+                "overlay_font_scale": 1.3,
             },
         )
         assert upd.status_code == 200
@@ -590,6 +592,7 @@ def test_object_monitoring_settings_and_camera_monitor_summary_relay():
         assert body["object_detect_model"] == "yolo11n"
         assert body["object_detect_imgsz"] == 800
         assert abs(body["phone_hold_grace_seconds"] - 2.0) < 1e-6
+        assert abs(body["overlay_font_scale"] - 1.3) < 1e-6
 
         cam = client.post(
             "/api/cameras",

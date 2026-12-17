@@ -88,6 +88,7 @@ class SystemSettings(Base):
     enable_hand_phone_roi: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     show_object_boxes: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     phone_hold_grace_seconds: Mapped[float] = mapped_column(Float, default=1.5, nullable=False)
+    overlay_font_scale: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
 
