@@ -96,7 +96,7 @@ def _ensure_settings_columns() -> None:
         "telegram_chat_id": "ALTER TABLE system_settings ADD COLUMN telegram_chat_id VARCHAR(64) NOT NULL DEFAULT ''",
         "telegram_attendance_only": "ALTER TABLE system_settings ADD COLUMN telegram_attendance_only BOOLEAN NOT NULL DEFAULT 1",
         "door_proximity_margin": "ALTER TABLE system_settings ADD COLUMN door_proximity_margin FLOAT NOT NULL DEFAULT 0.08",
-        "inner_room_grace_seconds": "ALTER TABLE system_settings ADD COLUMN inner_room_grace_seconds FLOAT NOT NULL DEFAULT 3600.0",
+        "inner_room_grace_seconds": "ALTER TABLE system_settings ADD COLUMN inner_room_grace_seconds FLOAT NOT NULL DEFAULT 0.0",
         "enable_clutter_detection": "ALTER TABLE system_settings ADD COLUMN enable_clutter_detection BOOLEAN NOT NULL DEFAULT 1",
         "clutter_alert_seconds": "ALTER TABLE system_settings ADD COLUMN clutter_alert_seconds FLOAT NOT NULL DEFAULT 600.0",
         "clutter_confidence": "ALTER TABLE system_settings ADD COLUMN clutter_confidence FLOAT NOT NULL DEFAULT 0.28",
@@ -163,6 +163,12 @@ def _ensure_settings_columns() -> None:
             text(
                 "UPDATE system_settings SET body_reid_margin = 0.08 "
                 "WHERE ABS(body_reid_margin - 0.10) < 0.001"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE system_settings SET inner_room_grace_seconds = 0.0 "
+                "WHERE ABS(inner_room_grace_seconds - 3600.0) < 0.001"
             )
         )
 

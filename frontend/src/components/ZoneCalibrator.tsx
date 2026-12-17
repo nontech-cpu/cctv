@@ -901,9 +901,9 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
     }
   };
 
-  const handleSaveExistingEdits = async (zone: Zone) => {
+  const handleSaveExistingEdits = async (zone: Zone, overrideType?: ZoneType) => {
     const newName = (savedNameEdits[zone.id] ?? zone.name).trim();
-    const newType = savedTypeEdits[zone.id] ?? zone.zone_type;
+    const newType = overrideType ?? savedTypeEdits[zone.id] ?? zone.zone_type;
     const newPts = savedPointsEdits[zone.id];
     const nameChanged = Boolean(newName && newName !== zone.name);
     const typeChanged = newType !== zone.zone_type;
@@ -1382,12 +1382,22 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
             <h3 className="text-sm font-semibold text-white">
               Saved Zones ({cameraZones.length})
             </h3>
+            {cameraZones.some(
+              (z) =>
+                (savedTypeEdits[z.id] ?? z.zone_type) === "walkway" &&
+                /\b(door|exit|inner|room|gate|entrance)\b/i.test(z.name)
+            ) && (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200">
+                Door-named zones set to <strong>Walkway</strong> do not gate attendance exits. Switch them to{" "}
+                <strong>Main Exit Door</strong> or <strong>Inner Room Door</strong> below (auto-saves immediately).
+              </div>
+            )}
             {cameraZones.length === 0 ? (
               <p className="text-xs text-slate-400">
                 No zones saved for this camera yet.
               </p>
             ) : (
-              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
                 {cameraZones.map((z) => {
                   const edited = savedNameEdits[z.id] ?? z.name;
                   const editedType = savedTypeEdits[z.id] ?? z.zone_type;
@@ -1404,71 +1414,73 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
                       onClick={() =>
                         setSelectedTarget({ kind: "saved", id: z.id })
                       }
-                      className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 cursor-pointer ${
+                      className={`flex flex-col gap-1.5 rounded-lg border px-2.5 py-2 cursor-pointer ${
                         isSel
                           ? "border-emerald-500 bg-slate-950"
                           : "border-slate-800 bg-slate-950"
                       }`}
                     >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            value={edited}
-                            onChange={(e) =>
-                              setSavedNameEdits((prev) => ({
-                                ...prev,
-                                [z.id]: e.target.value,
-                              }))
-                            }
-                            className="min-w-0 flex-1 rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs font-medium text-white focus:border-indigo-500 focus:outline-none"
-                          />
-                          <select
-                            value={editedType}
-                            onChange={(e) =>
-                              setSavedTypeEdits((prev) => ({
-                                ...prev,
-                                [z.id]: e.target.value as ZoneType,
-                              }))
-                            }
-                            className="rounded border border-slate-800 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-300 focus:outline-none"
+                      <input
+                        type="text"
+                        value={edited}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) =>
+                          setSavedNameEdits((prev) => ({
+                            ...prev,
+                            [z.id]: e.target.value,
+                          }))
+                        }
+                        className="w-full min-w-0 rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs font-medium text-white focus:border-indigo-500 focus:outline-none"
+                      />
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={editedType}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => {
+                            const nextType = e.target.value as ZoneType;
+                            setSavedTypeEdits((prev) => ({
+                              ...prev,
+                              [z.id]: nextType,
+                            }));
+                            void handleSaveExistingEdits(z, nextType);
+                          }}
+                          className="min-w-0 flex-1 rounded border border-slate-800 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none"
+                        >
+                          <option value="table">Table</option>
+                          <option value="desk">Desk</option>
+                          <option value="walkway">Walkway</option>
+                          <option value="entry_exit">Main Exit Door</option>
+                          <option value="inner_door">Inner Room Door</option>
+                          <option value="floor_display">Floor / Clothes</option>
+                        </select>
+                        {isDirty && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleSaveExistingEdits(z);
+                            }}
+                            className="shrink-0 rounded bg-indigo-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-500"
                           >
-                            <option value="table">Table</option>
-                            <option value="desk">Desk</option>
-                            <option value="walkway">Walkway</option>
-                            <option value="entry_exit">Main Exit Door</option>
-                            <option value="inner_door">Inner Room Door</option>
-                            <option value="floor_display">Floor / Clothes</option>
-                          </select>
-                        </div>
-                        <div className="text-[10px] text-slate-500">
-                          {editedType} • {z.points.length} pts • {z.state}
-                          {savedPointsEdits[z.id] ? " • Geometry edited" : ""}
-                        </div>
-                      </div>
-                      {isDirty && (
+                            Save Edits
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            void handleSaveExistingEdits(z);
+                            void handleDeleteZone(z.id);
                           }}
-                          className="rounded bg-indigo-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-500"
+                          className="shrink-0 rounded p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-400"
+                          title="Delete saved zone"
                         >
-                          Save Edits
+                          <Trash2 className="h-4 w-4" />
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleDeleteZone(z.id);
-                        }}
-                        className="rounded p-1.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-400"
-                        title="Delete saved zone"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        {editedType} • {z.points.length} pts • {z.state}
+                        {savedPointsEdits[z.id] ? " • Geometry edited" : ""}
+                      </div>
                     </div>
                   );
                 })}

@@ -76,7 +76,7 @@ class SystemSettings(Base):
     telegram_chat_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     telegram_attendance_only: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     door_proximity_margin: Mapped[float] = mapped_column(Float, default=0.08, nullable=False)
-    inner_room_grace_seconds: Mapped[float] = mapped_column(Float, default=3600.0, nullable=False)
+    inner_room_grace_seconds: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     enable_clutter_detection: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     clutter_alert_seconds: Mapped[float] = mapped_column(Float, default=600.0, nullable=False)
     clutter_confidence: Mapped[float] = mapped_column(Float, default=0.28, nullable=False)

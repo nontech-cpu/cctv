@@ -188,7 +188,7 @@ class VisionEngineService:
             live_stream_low_latency=bool(s.get("live_stream_low_latency", True)),
             rtsp_low_latency_drain=bool(s.get("rtsp_low_latency_drain", True)),
             door_proximity_margin=float(s.get("door_proximity_margin", 0.08)),
-            inner_room_grace_seconds=float(s.get("inner_room_grace_seconds", 3600.0)),
+            inner_room_grace_seconds=float(s.get("inner_room_grace_seconds", 0.0)),
             enable_clutter_detection=bool(s.get("enable_clutter_detection", True)),
             clutter_alert_seconds=float(s.get("clutter_alert_seconds", 600.0)),
             clutter_confidence=float(s.get("clutter_confidence", 0.28)),
@@ -964,6 +964,24 @@ class VisionEngineService:
                         return ids_out, att_out, fm.pop_dirty_daily_caches()
 
                     self._face_futures[cid] = self._face_executor.submit(_run_face_job)
+                elif (
+                    cid not in self._face_futures
+                    and thresholds.attendance_enabled
+                    and face_matcher is not None
+                    and face_matcher.has_enrolled_profiles()
+                    and not analyzer.last_overlay_persons
+                ):
+                    # Room is currently empty: still update door departure classification immediately
+                    door_zones_snapshot = [
+                        {"zone_type": z.zone_type, "points": z.points}
+                        for z in analyzer.zones
+                        if z.zone_type in {"entry_exit", "inner_door"}
+                    ]
+                    face_matcher.update_departures_when_empty(
+                        now=now_proc,
+                        door_zones=door_zones_snapshot,
+                        door_proximity_margin=float(thresholds.door_proximity_margin),
+                    )
 
                 exit_gate_cfg = False
                 main_door_emps: list[int] = []

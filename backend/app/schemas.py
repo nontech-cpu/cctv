@@ -75,7 +75,7 @@ class SystemSettingsBase(BaseModel):
     telegram_chat_id: str = Field(default="", max_length=64)
     telegram_attendance_only: bool = True
     door_proximity_margin: float = Field(default=0.08, ge=0.02, le=0.25)
-    inner_room_grace_seconds: float = Field(default=3600.0, ge=60.0, le=28800.0)
+    inner_room_grace_seconds: float = Field(default=0.0, ge=0.0, le=28800.0)
     enable_clutter_detection: bool = True
     clutter_alert_seconds: float = Field(default=600.0, ge=15.0, le=3600.0)
     clutter_confidence: float = Field(default=0.28, ge=0.10, le=0.85)
@@ -140,7 +140,7 @@ class SystemSettingsUpdate(BaseModel):
     telegram_chat_id: Optional[str] = Field(default=None, max_length=64)
     telegram_attendance_only: Optional[bool] = None
     door_proximity_margin: Optional[float] = Field(default=None, ge=0.02, le=0.25)
-    inner_room_grace_seconds: Optional[float] = Field(default=None, ge=60.0, le=28800.0)
+    inner_room_grace_seconds: Optional[float] = Field(default=None, ge=0.0, le=28800.0)
     enable_clutter_detection: Optional[bool] = None
     clutter_alert_seconds: Optional[float] = Field(default=None, ge=15.0, le=3600.0)
     clutter_confidence: Optional[float] = Field(default=None, ge=0.10, le=0.85)

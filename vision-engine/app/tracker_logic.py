@@ -99,7 +99,7 @@ class DynamicThresholds:
     live_stream_low_latency: bool = True
     rtsp_low_latency_drain: bool = True
     door_proximity_margin: float = 0.08
-    inner_room_grace_seconds: float = 3600.0
+    inner_room_grace_seconds: float = 0.0
     enable_clutter_detection: bool = True
     clutter_alert_seconds: float = 600.0
     clutter_confidence: float = 0.28

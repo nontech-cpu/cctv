@@ -738,9 +738,16 @@ def process_attendance_observations(
                     log.match_confidence = float(obs.confidence)
                 log.updated_at = now
 
-    # Check active present records for automatic exit (door-aware when entry_exit gate is calibrated)
+    # Check active present records for automatic exit (DB-verified door-aware when entry_exit gate exists)
+    db_has_entry_exit = (
+        db.query(Zone.id)
+        .filter(Zone.camera_id == camera_id, Zone.zone_type == "entry_exit")
+        .first()
+        is not None
+    )
+    effective_exit_gate = bool(exit_gate_configured or db_has_entry_exit)
     exit_grace = max(5.0, float(settings.attendance_exit_grace_seconds))
-    inner_grace = max(exit_grace, float(getattr(settings, "inner_room_grace_seconds", 3600.0)))
+    raw_inner_grace = float(getattr(settings, "inner_room_grace_seconds", 0.0) or 0.0)
     main_door_set = set(departed_via_main_door_emp_ids or [])
     inner_door_set = set(inner_room_emp_ids or [])
     present_rows = (
@@ -754,18 +761,22 @@ def process_attendance_observations(
     for row in present_rows:
         if row.employee_id in seen_emp_ids:
             continue
-        if exit_gate_configured:
+        if effective_exit_gate:
             if row.employee_id in main_door_set:
                 row.last_departure_route = "MAIN_EXIT"
             elif row.employee_id in inner_door_set:
                 row.last_departure_route = "INNER_DOOR"
-            effective_grace = (
-                exit_grace
-                if row.last_departure_route == "MAIN_EXIT"
-                else inner_grace
-            )
+            if row.last_departure_route == "MAIN_EXIT":
+                effective_grace: Optional[float] = exit_grace
+            elif raw_inner_grace > 0.0:
+                effective_grace = max(exit_grace, raw_inner_grace)
+            else:
+                # inner_room_grace_seconds == 0.0 holds IN indefinitely until Main Exit Door crossing
+                effective_grace = None
         else:
             effective_grace = exit_grace
+        if effective_grace is None:
+            continue
         absent_sec = (now - row.last_seen_at).total_seconds()
         if absent_sec >= effective_grace:
             row.accumulated_seconds += max(0.0, (row.last_seen_at - row.active_session_start).total_seconds())

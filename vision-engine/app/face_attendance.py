@@ -768,10 +768,10 @@ def _point_segment_dist(px: float, py: float, ax: float, ay: float, bx: float, b
     return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
-def _point_near_polygon(pt: tuple[float, float], poly: list[list[float]], margin: float = 0.08) -> bool:
-    """True if normalized pt lies inside polygon or within normalized edge margin."""
+def _polygon_edge_distance(pt: tuple[float, float], poly: list[list[float]]) -> float:
+    """Return 0.0 if normalized pt is inside polygon, else minimum edge distance."""
     if len(poly) < 3:
-        return False
+        return float("inf")
     px, py = float(pt[0]), float(pt[1])
     inside = False
     min_d = float("inf")
@@ -785,7 +785,12 @@ def _point_near_polygon(pt: tuple[float, float], poly: list[list[float]], margin
         d = _point_segment_dist(px, py, xi, yi, xj, yj)
         if d < min_d:
             min_d = d
-    return inside or min_d <= margin
+    return 0.0 if inside else min_d
+
+
+def _point_near_polygon(pt: tuple[float, float], poly: list[list[float]], margin: float = 0.08) -> bool:
+    """True if normalized pt lies inside polygon or within normalized edge margin."""
+    return _polygon_edge_distance(pt, poly) <= margin
 
 
 class FaceAttendanceMatcher:
@@ -1224,11 +1229,14 @@ class FaceAttendanceMatcher:
             st.last_seen_at = now
             st.last_bbox = bbox_norm
             self._lost_verified_tracks.pop(tid, None)
-            # Auto-expire unverified locks (anchor/torso/low-conf) after 45s; body Re-ID after 90s unrefreshed
+            # Auto-expire unverified locks (anchor/torso/low-conf) after 45s; keep continuous
+            # same-day OSNet body Re-ID locks alive while ByteTrack holds the track uninterrupted
+            # (only mismatch strikes or leaving the frame end the lock — eliminates mid-desk OUT splits).
             if (
                 st.locked_emp_id is not None
                 and not st.strong_face_verified
-                and (now - st.last_verified_at) > (90.0 if st.locked_by_body_reid else 45.0)
+                and not st.locked_by_body_reid
+                and (now - st.last_verified_at) > 45.0
             ):
                 logger.info(
                     "Expiring unverified identity lock on track #%d (%s) without confirmation",
@@ -2098,19 +2106,6 @@ class FaceAttendanceMatcher:
             self._track_states.pop(tid, None)
 
         # Update per-employee trajectory & classify Main Exit vs Inner Door departures (zero hardcoding)
-        entry_polys = [
-            dz.get("points", [])
-            for dz in (door_zones or [])
-            if dz.get("zone_type") == "entry_exit" and len(dz.get("points") or []) >= 3
-        ]
-        inner_polys = [
-            dz.get("points", [])
-            for dz in (door_zones or [])
-            if dz.get("zone_type") == "inner_door" and len(dz.get("points") or []) >= 3
-        ]
-        self._exit_gate_configured = len(entry_polys) > 0
-        present_emp_ids = set(present_employees.keys())
-
         for eid, info in present_employees.items():
             b = bbox_map.get(int(info["track_id"]))
             if b is not None:
@@ -2124,22 +2119,95 @@ class FaceAttendanceMatcher:
             self._departed_main_door_emps.discard(eid)
             self._inner_room_emps.discard(eid)
 
-        if self._exit_gate_configured:
-            margin = max(0.02, float(door_proximity_margin))
-            for eid, traj in list(self._emp_trajectories.items()):
-                if eid in present_emp_ids or not traj:
-                    continue
-                recent_pts = [(px, py) for px, py, ts in traj if ts >= now - 15.0] or [(traj[-1][0], traj[-1][1])]
-                if any(_point_near_polygon(pt, poly, margin=margin) for pt in recent_pts for poly in entry_polys):
-                    self._departed_main_door_emps.add(eid)
-                    self._inner_room_emps.discard(eid)
-                elif any(_point_near_polygon(pt, poly, margin=margin) for pt in recent_pts for poly in inner_polys):
-                    self._inner_room_emps.add(eid)
-                    self._departed_main_door_emps.discard(eid)
-                else:
-                    self._inner_room_emps.add(eid)
+        self._classify_departures(
+            now=now,
+            door_zones=door_zones,
+            door_proximity_margin=door_proximity_margin,
+            present_emp_ids=set(present_employees.keys()),
+        )
 
         return track_identities, list(present_employees.values())
+
+    def _classify_departures(
+        self,
+        now: float,
+        door_zones: list[dict[str, Any]] | None,
+        door_proximity_margin: float,
+        present_emp_ids: set[int],
+    ) -> None:
+        """Classify departed tracks using tail-end trajectory (last 4s) and velocity extrapolation."""
+        entry_polys = [
+            dz.get("points", [])
+            for dz in (door_zones or [])
+            if dz.get("zone_type") == "entry_exit" and len(dz.get("points") or []) >= 3
+        ]
+        inner_polys = [
+            dz.get("points", [])
+            for dz in (door_zones or [])
+            if dz.get("zone_type") == "inner_door" and len(dz.get("points") or []) >= 3
+        ]
+        self._exit_gate_configured = len(entry_polys) > 0
+        if not self._exit_gate_configured:
+            return
+
+        margin = max(0.02, float(door_proximity_margin))
+        for eid, traj in list(self._emp_trajectories.items()):
+            if eid in present_emp_ids or not traj:
+                continue
+            # Use only the strict tail-end (<= 4s / last 4 samples) so earlier walks past
+            # another door cannot poison where the person actually disappeared.
+            tail = [p for p in traj if p[2] >= now - 4.0][-4:] or traj[-2:]
+            candidate_pts: list[tuple[float, float]] = [(px, py) for px, py, _ in tail]
+
+            # Add 0.5s velocity-extrapolated endpoint in case ByteTrack dropped just shy of door
+            t0, t1 = traj[0][2], traj[-1][2]
+            dt = t1 - t0
+            if dt >= 0.25:
+                early_pts = [p for p in traj if abs(p[2] - t0) < 0.05]
+                late_pts = [p for p in traj if abs(p[2] - t1) < 0.05]
+                fx = sum(p[0] for p in early_pts) / len(early_pts)
+                fy = sum(p[1] for p in early_pts) / len(early_pts)
+                lx = sum(p[0] for p in late_pts) / len(late_pts)
+                ly = sum(p[1] for p in late_pts) / len(late_pts)
+                vx = max(-0.5, min(0.5, (lx - fx) / dt))
+                vy = max(-0.5, min(0.5, (ly - fy) / dt))
+                candidate_pts.append(
+                    (max(0.0, min(1.0, lx + vx * 0.5)), max(0.0, min(1.0, ly + vy * 0.5)))
+                )
+
+            d_entry = min(
+                (_polygon_edge_distance(pt, poly) for pt in candidate_pts for poly in entry_polys),
+                default=float("inf"),
+            )
+            d_inner = min(
+                (_polygon_edge_distance(pt, poly) for pt in candidate_pts for poly in inner_polys),
+                default=float("inf"),
+            )
+
+            if d_inner <= margin and d_inner <= d_entry + 0.02:
+                self._inner_room_emps.add(eid)
+                self._departed_main_door_emps.discard(eid)
+            elif d_entry <= margin:
+                self._departed_main_door_emps.add(eid)
+                self._inner_room_emps.discard(eid)
+            else:
+                self._inner_room_emps.add(eid)
+                self._departed_main_door_emps.discard(eid)
+
+    def update_departures_when_empty(
+        self,
+        now: float,
+        door_zones: list[dict[str, Any]] | None,
+        door_proximity_margin: float = 0.08,
+    ) -> None:
+        """Keep departure classification fresh even when 0 persons remain in the frame."""
+        with self._lock:
+            self._classify_departures(
+                now=now,
+                door_zones=door_zones,
+                door_proximity_margin=door_proximity_margin,
+                present_emp_ids=set(),
+            )
 
     def get_departure_summary(self) -> tuple[bool, list[int], list[int]]:
         """Return (exit_gate_configured, departed_via_main_door_emp_ids, inner_room_emp_ids)."""

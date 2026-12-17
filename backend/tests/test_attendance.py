@@ -645,7 +645,7 @@ def test_door_aware_main_exit_vs_inner_door_and_clothes_clutter_alert():
         settings = SystemSettings(
             id=1,
             attendance_exit_grace_seconds=45.0,
-            inner_room_grace_seconds=3600.0,
+            inner_room_grace_seconds=0.0,
             clutter_alert_seconds=600.0,
         )
         db.add(settings)
@@ -653,13 +653,19 @@ def test_door_aware_main_exit_vs_inner_door_and_clothes_clutter_alert():
         e2 = Employee(name="Sunil", role="employee", shift_start_time="10:00", active=True)
         db.add_all([e1, e2])
         db.flush()
+        main_door_z = Zone(
+            camera_id=cam.id,
+            name="Brown Main Door",
+            zone_type="entry_exit",
+            points_json='[[0.40, 0.05], [0.55, 0.05], [0.55, 0.42], [0.40, 0.42]]',
+        )
         floor_z = Zone(
             camera_id=cam.id,
             name="Clothing Table",
             zone_type="floor_display",
             points_json='[[0.5, 0.5], [0.9, 0.5], [0.9, 0.9], [0.5, 0.9]]',
         )
-        db.add(floor_z)
+        db.add_all([main_door_z, floor_z])
         db.commit()
         db.refresh(cam)
         db.refresh(e1)
@@ -700,6 +706,37 @@ def test_door_aware_main_exit_vs_inner_door_and_clothes_clutter_alert():
         assert log1.is_currently_present is False  # Exited Brown Main Gate -> OUT!
         assert log2.is_currently_present is True   # Entered Left Inner Office -> stays IN!
         assert log1.current_activity == "Laptop Work"
+
+        # 3.5 hours later with exit_gate_configured=False in payload (DB entry_exit fallback active)
+        # and inner_room_grace_seconds=0.0 (indefinite hold): Sunil must STILL be IN!
+        t_3h = t0 + timedelta(hours=3, minutes=30)
+        lt_3h = lt0 + timedelta(hours=3, minutes=30)
+        process_attendance_observations(
+            db,
+            cam.id,
+            [],
+            settings,
+            now=t_3h,
+            local_now_override=lt_3h,
+            exit_gate_configured=False,
+        )
+        db.refresh(log2)
+        assert log2.is_currently_present is True
+
+        # Once Sunil actually leaves via Main Exit Door, clocks OUT after grace
+        t_exit = t_3h + timedelta(minutes=2)
+        process_attendance_observations(
+            db,
+            cam.id,
+            [],
+            settings,
+            now=t_exit,
+            local_now_override=lt_3h + timedelta(minutes=2),
+            exit_gate_configured=True,
+            departed_via_main_door_emp_ids=[e2.id],
+        )
+        db.refresh(log2)
+        assert log2.is_currently_present is False
 
         # Test unattended folded/scattered clothes alert (> 600s) & auto-clear
         obs_c1 = ZoneObservation(zone_id=floor_z.id, clutter_count=2)

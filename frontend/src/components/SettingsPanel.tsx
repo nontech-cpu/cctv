@@ -622,7 +622,7 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                     "Inner-Room Absence Grace (s)",
                     "inner_room_grace_seconds",
                     "60",
-                    "Keeps employee marked IN when stepping into inner door or mid-room blindspot (default 3600s)"
+                    "Keeps employee marked IN when stepping into inner door or blindspot (0 = hold IN indefinitely until Main Exit Door)"
                   )}
                   {numField(
                     "Clothes Clutter Alert Delay (s)",

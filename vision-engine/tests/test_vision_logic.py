@@ -2665,28 +2665,44 @@ def test_rich_activity_door_departure_and_floor_clutter():
         {"zone_type": "entry_exit", "points": [[0.40, 0.05], [0.55, 0.05], [0.55, 0.42], [0.40, 0.42]]},
         {"zone_type": "inner_door", "points": [[0.01, 0.10], [0.12, 0.10], [0.12, 0.70], [0.01, 0.70]]},
     ]
+    matcher._face_verified_today = {1, 2}
     matcher._track_states[11] = _TrackIdentityState(
         locked_emp_id=1, locked_name="Sunil", locked_role="employee", locked_conf=0.80,
         strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
     )
     matcher._track_states[12] = _TrackIdentityState(
-        locked_emp_id=2, locked_name="Parul", locked_role="employee", locked_conf=0.80,
-        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+        locked_emp_id=2, locked_name="Parul", locked_role="employee", locked_conf=0.72,
+        strong_face_verified=False, locked_by_body_reid=True,
+        last_verified_at=100.0, last_seen_at=100.0,
     )
-    # Seed active tracks right in front of Main Door (emp 1) and Left Inner Door (emp 2)
     blank = np.zeros((360, 640, 3), dtype=np.uint8)
+    # Walk Parul past Main Door first (t=92s) then toward Left Inner Door (t=217s -> 220s)
     matcher.identify_tracks(
         blank,
-        tracked_norms=[(11, (0.44, 0.18, 0.52, 0.40)), (12, (0.04, 0.28, 0.11, 0.62))],
-        now=100.0,
+        tracked_norms=[(11, (0.44, 0.18, 0.52, 0.40)), (12, (0.43, 0.18, 0.51, 0.40))],
+        now=92.0,
         door_zones=door_zones,
     )
-    # Both step out of camera view at t=105.0
-    matcher.identify_tracks(blank, tracked_norms=[], now=105.0, door_zones=door_zones)
+    matcher.identify_tracks(
+        blank,
+        tracked_norms=[(11, (0.44, 0.18, 0.52, 0.40)), (12, (0.14, 0.28, 0.21, 0.62))],
+        now=217.0,
+        door_zones=door_zones,
+    )
+    # Simulate >120s continuous OSNet body-ReID presence without face re-hit: lock must survive!
+    ids_survive, _ = matcher.identify_tracks(
+        blank,
+        tracked_norms=[(11, (0.44, 0.18, 0.52, 0.40)), (12, (0.04, 0.28, 0.11, 0.62))],
+        now=220.0,
+        door_zones=door_zones,
+    )
+    assert 12 in ids_survive and ids_survive[12]["name"] == "Parul"
+    # Step both out of camera view (empty room frame handled via update_departures_when_empty)
+    matcher.update_departures_when_empty(now=223.0, door_zones=door_zones)
     exit_cfg, main_ids, inner_ids = matcher.get_departure_summary()
     assert exit_cfg is True
     assert 1 in main_ids
-    assert 2 in inner_ids
+    assert 2 in inner_ids and 2 not in main_ids
 
     # Verify worn-clothing exclusion filter in detect_unworn_clothes_clutter
     class _FakeBoxes:
