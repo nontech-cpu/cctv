@@ -2643,13 +2643,14 @@ def test_rich_activity_door_departure_and_floor_clutter():
     assert obs_by_id[3]["occupied_confirmed"] is False and obs_by_id[3]["clutter_count"] == 1
     assert any("Reading/Writing" in str(p.get("action_label", "")) for p in analyzer.last_overlay_persons)
 
-    # Verify talking detection when 2 nearby upright persons sit without desk props
+    # Verify sustained talking detection (>= 1.5s anti-flicker dwell) when 2 nearby upright persons sit without desk props
     from types import SimpleNamespace
     empty_det = SimpleNamespace(boxes=None)
-    obs2, _ = analyzer.process_frame(
-        (fh, fw), pose_pair, empty_det, th, now=2000.5,
-        frame_gray=np.full((fh, fw), 100, dtype=np.uint8),
-    )
+    for t_talk in (2000.5, 2001.3, 2002.2):
+        obs2, _ = analyzer.process_frame(
+            (fh, fw), pose_pair, empty_det, th, now=t_talk,
+            frame_gray=np.full((fh, fw), 100, dtype=np.uint8),
+        )
     assert any(p.get("activity_tag") == "Talking" for p in analyzer.last_overlay_persons)
 
     # Verify Door Trajectory Departure classification in FaceAttendanceMatcher
@@ -2912,6 +2913,153 @@ def test_cached_objects_phone_in_hand_vs_desk_monitor_work_and_hud_overlay():
         assert real_sum["object_counts"]["phones"] >= 1
         out_img = real_an.render_overlay_on_frame(img, show_object_boxes=True)
         assert out_img.shape == img.shape
+
+
+def test_production_chair_veto_stationary_desk_phone_giant_tv_and_pose_gated_reid():
+    """Verify 4-pillar production precision: empty-chair ghost veto, stationary desk phone vs Laptop Work, giant TV & mouse-as-phone suppression, and pose-gated Re-ID."""
+    fw, fh = 640, 360
+    th = DynamicThresholds()
+    gray = np.full((fh, fw), 115, dtype=np.uint8)
+
+    def _kp(cx: float, cy: float, l_wrist: tuple[float, float], r_wrist: tuple[float, float], knees: bool = True) -> np.ndarray:
+        kp = np.zeros((17, 3), dtype=np.float32)
+        kp[0] = [cx, cy - 66, 0.92]
+        kp[1] = [cx - 6, cy - 72, 0.90]
+        kp[2] = [cx + 6, cy - 72, 0.90]
+        kp[3] = [cx - 10, cy - 66, 0.90]
+        kp[4] = [cx + 10, cy - 66, 0.90]
+        kp[5] = [cx - 26, cy - 32, 0.95]
+        kp[6] = [cx + 26, cy - 32, 0.95]
+        kp[7] = [cx - 34, cy + 2, 0.92]
+        kp[8] = [cx + 34, cy + 2, 0.92]
+        kp[9] = [l_wrist[0], l_wrist[1], 0.92]
+        kp[10] = [r_wrist[0], r_wrist[1], 0.92]
+        kp[11] = [cx - 20, cy + 36, 0.92]
+        kp[12] = [cx + 20, cy + 36, 0.92]
+        if knees:
+            kp[13] = [cx - 22, cy + 52, 0.88]
+            kp[14] = [cx + 22, cy + 52, 0.88]
+        return kp
+
+    # 1. Empty office chair hallucinated by yolo11n-pose (conf=0.27, high fake keypoints!) while yolo11m sees chair(56) & NO person(0)
+    an = CameraZoneAnalyzer(camera_id=201)
+    chair_box = [420, 120, 520, 310]
+    worker_box = [100, 100, 220, 275]
+    # Narrow waist-up occluded seated laptop worker (aspect h/w = 2.0, no visible knees) -> must stay Laptop Work (Sitting), NOT Standing!
+    cropped_worker_box = [270, 100, 345, 250]
+    pose_res = _make_pose_result(
+        [worker_box, chair_box, cropped_worker_box],
+        [
+            _kp(160, 180, (138, 198), (182, 198), knees=True),
+            _kp(470, 210, (445, 220), (495, 220), knees=True),  # Fake skeleton on empty chair!
+            _kp(308, 175, (295, 196), (322, 196), knees=False),
+        ],
+        [0.86, 0.27, 0.72],
+    )
+    det_res = _make_det_result(
+        [
+            worker_box,            # Real person #1 confirmed by yolo11m
+            cropped_worker_box,    # Real person #2 confirmed by yolo11m
+            [416, 118, 524, 312],  # Empty chair (56) overlapping fake pose box (IoU > 0.88) -> VETOES chair ghost!
+            [120, 192, 200, 248],  # Laptop in front of Worker 1
+            [282, 188, 342, 236],  # Laptop in front of Cropped Worker 2
+            [196, 198, 214, 214],  # Stationary phone lying on desk beside Worker 1's laptop/keyboard!
+            [175, 194, 192, 210],  # Wireless mouse (64)
+            [176, 195, 191, 209],  # Weak false phone (conf=0.35) directly on top of wireless mouse -> SUPPRESSED!
+            [0, 120, 640, 360],    # Giant 100%-width wall TV hallucination (62) -> SUPPRESSED!
+        ],
+        [0, 0, 56, 63, 63, 67, 64, 67, 62],
+        [0.88, 0.76, 0.89, 0.90, 0.84, 0.68, 0.52, 0.35, 0.49],
+    )
+    det_res.names.update({0: "person", 56: "chair", 62: "tv", 63: "laptop", 64: "mouse", 67: "cell phone"})
+
+    # Run 3 scans 1.0s apart so desk phone registers stationary_on_desk=True
+    for t_s in (5000.0, 5001.0, 5002.0):
+        an.process_frame((fh, fw), pose_res, det_res, th, now=t_s, frame_gray=gray)
+
+    summ = an.get_live_monitor_summary(now=5002.0)
+    # Empty chair ghost MUST be 100% vetoed -> only 2 real workers!
+    assert len(summ["persons"]) == 2, f"Empty chair leaked as person: {summ['persons']}"
+    # Giant 100%-width TV and mouse-as-phone MUST be suppressed!
+    assert summ["object_counts"]["monitors"] == 0, f"Giant TV leaked: {an.last_overlay_objects}"
+    assert summ["object_counts"]["phones"] == 1
+    assert summ["object_counts"]["phones_on_desk"] == 1
+    assert summ["object_counts"]["phones_in_hand"] == 0
+    # BOTH workers (including narrow cropped worker with hidden knees) MUST stay Laptop Work (never On Phone, never Standing)!
+    for p_item in summ["persons"]:
+        assert p_item["on_phone"] is False, f"Laptop worker falsely marked On Phone: {p_item}"
+        assert p_item["activity"] == "Laptop Work", f"Expected Laptop Work, got: {p_item}"
+
+    # 2. Verify Pose-Human Gate in FaceAttendanceMatcher prevents a keyless phantom box from stealing a departed employee's ID
+    from app.face_attendance import FaceAttendanceMatcher, _EnrolledProfile, _TrackIdentityState
+
+    fm = FaceAttendanceMatcher(model_cache_dir="vision-engine/models")
+    dummy_emb = np.ones(512, dtype=np.float32) / np.sqrt(512.0)
+    dummy_body = np.ones(256, dtype=np.float32) / np.sqrt(256.0)
+    fm._profiles[1] = _EnrolledProfile(
+        employee_id=1,
+        name="Meethanshu",
+        role="employee",
+        base_embeddings=dummy_emb[None, :],
+        embeddings=dummy_emb[None, :],
+        centroid=dummy_emb,
+        body_embeddings=[dummy_body],
+    )
+    fm._face_verified_today.add(1)
+    fm._lost_verified_tracks[10] = {
+        "emp_id": 1,
+        "name": "Meethanshu",
+        "role": "employee",
+        "conf": 0.72,
+        "last_bbox": (0.50, 0.35, 0.68, 0.75),
+        "body_vecs": [dummy_body],
+        "lost_at": 100.0,
+    }
+    blank_bgr = np.full((360, 640, 3), 60, dtype=np.uint8)
+    # Track #99 has NO pose keypoints (empty dict kps_norms={}) at Meethanshu's old chair -> MUST NOT steal Meethanshu's ID!
+    ids_out, att_out = fm.identify_tracks(
+        blank_bgr,
+        tracked_norms=[(99, (0.50, 0.35, 0.68, 0.75))],
+        now=102.0,
+        kps_norms={},
+        enable_body_reid=True,
+    )
+    assert 99 not in ids_out, f"Keyless phantom stole departed employee ID: {ids_out}"
+    assert len(att_out) == 0
+
+    # 3. Real Office Video Regression: media_1797404684182_7f48713e.mp4 frame 270 empty chair ghost -> 0 chair ghosts!
+    office_vid = Path(
+        r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\.user_uploaded\media_1797404684182_7f48713e.mp4"
+    )
+    yolo11m_pt = Path("vision-engine/models/yolo11m.pt")
+    pose_pt = Path("vision-engine/models/yolo11n-pose.pt")
+    if office_vid.exists() and yolo11m_pt.exists() and pose_pt.exists():
+        import cv2
+        from ultralytics import YOLO
+
+        cap = cv2.VideoCapture(str(office_vid))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 270)
+        ok, fr = cap.read()
+        cap.release()
+        if ok and fr is not None:
+            from app.tracker_logic import _bbox_iou
+
+            m_det = YOLO(str(yolo11m_pt))
+            m_pose = YOLO(str(pose_pt))
+            r_pose = m_pose.predict(fr, imgsz=480, conf=0.25, verbose=False)[0]
+            r_det = m_det.predict(fr, imgsz=640, conf=0.22, verbose=False)[0]
+            an_v = CameraZoneAnalyzer(camera_id=202)
+            an_v.process_frame(fr.shape[:2], r_pose, r_det, th, now=6000.0, det_frame_shape=fr.shape[:2])
+            # Verify NO surviving person track overlaps an empty chair without a corroborating yolo11m person!
+            d_boxes = r_det.boxes.xyxy.cpu().numpy() if r_det.boxes is not None else np.empty((0, 4))
+            d_cls = r_det.boxes.cls.cpu().numpy().astype(int) if r_det.boxes is not None else np.empty((0,), dtype=int)
+            d_conf = r_det.boxes.conf.cpu().numpy() if r_det.boxes is not None else np.empty((0,))
+            vh, vw = fr.shape[:2]
+            for p_out in an_v.last_overlay_persons:
+                pb = np.array([p_out["bbox_norm"][0]*vw, p_out["bbox_norm"][1]*vh, p_out["bbox_norm"][2]*vw, p_out["bbox_norm"][3]*vh])
+                chair_iou = max((_bbox_iou(pb, db) for db, dc in zip(d_boxes, d_cls) if dc in (56, 57)), default=0.0)
+                op_iou = max((_bbox_iou(pb, db) for db, dc, df in zip(d_boxes, d_cls, d_conf) if dc == 0 and df >= 0.30), default=0.0)
+                assert not (chair_iou >= 0.50 and op_iou < 0.25 and p_out["det_conf"] < 0.60), f"Chair ghost survived: {p_out}"
 
 
 

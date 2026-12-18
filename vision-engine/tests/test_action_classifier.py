@@ -370,6 +370,52 @@ def test_kinematic_gaze_and_onnx_filtering(tmp_path):
     )
     assert cup_res.activity_tag == "Eating/Drinking"
 
+    # 19. Production Workstation Protection: chin/cheek rest while other hand is at laptop stays Laptop Work (never On Phone!)
+    ws_chin_seq = _make_full_upper_seq("normal_sitting")
+    # Left wrist resting near left ear/cheek while right wrist stays on laptop keyboard
+    ws_chin_seq[:, 7, :2] = [0.50 - 0.12 * 0.72, float(ws_chin_seq[0, 5, 1]) + 0.18 * 0.25]
+    ws_chin_seq[:, 9, :2] = [float(ws_chin_seq[0, 3, 0]) - 0.005, float(ws_chin_seq[0, 3, 1]) + 0.004]
+    rwx, rwy = float(ws_chin_seq[0, 10, 0]), float(ws_chin_seq[0, 10, 1])
+    ws_laptop = [(rwx - 0.05, rwy - 0.04, rwx + 0.05, rwy + 0.04)]
+    ws_res = clf.classify_sequence(ws_chin_seq, ignore_standing_veto=True, laptop_boxes_norm=ws_laptop)
+    assert ws_res.active_phone_use is False
+    assert ws_res.activity_tag == "Laptop Work"
+
+    # 20. Unified State Machine Onset Debounce: 1-frame phone flicker from Laptop Work does NOT flip to On Phone;
+    # sustained >= 0.85s real phone pickup cleanly confirms On Phone!
+    clf_sm = ActionSequenceClassifier(onnx_path=onnx_file)
+    base_kp = typing_seq[0].copy()
+    for t_ws in (10.0, 10.4):
+        _, ev_ws = clf_sm.evaluate_track(55, base_kp, now=t_ws, laptop_boxes_norm=[(wx_t - 0.04, wy_t - 0.04, wx_t + 0.05, wy_t + 0.04)], ignore_standing_veto=True)
+    assert ev_ws.activity_tag == "Laptop Work"
+    # Single 1-frame phone glitch (conf=0.38) while at workstation -> must stay Laptop Work!
+    _, ev_glitch = clf_sm.evaluate_track(
+        55,
+        base_kp,
+        now=10.8,
+        laptop_boxes_norm=[(wx_t - 0.04, wy_t - 0.04, wx_t + 0.05, wy_t + 0.04)],
+        phone_boxes_norm=[(wx_t - 0.02, wy_t - 0.02, wx_t + 0.02, wy_t + 0.02)],
+        phone_in_hand_confirmed=True,
+        phone_in_hand_conf=0.38,
+        ignore_standing_veto=True,
+    )
+    assert ev_glitch.activity_tag == "Laptop Work"
+    assert ev_glitch.active_phone_use is False
+    # Sustained real phone pickup (>= 0.85s) -> cleanly transitions to On Phone!
+    for t_ph in (11.2, 11.7):
+        _, ev_ph = clf_sm.evaluate_track(
+            55,
+            base_kp,
+            now=t_ph,
+            laptop_boxes_norm=[(wx_t - 0.04, wy_t - 0.04, wx_t + 0.05, wy_t + 0.04)],
+            phone_boxes_norm=[(wx_t - 0.02, wy_t - 0.02, wx_t + 0.02, wy_t + 0.02)],
+            phone_in_hand_confirmed=True,
+            phone_in_hand_conf=0.48,
+            ignore_standing_veto=True,
+        )
+    assert ev_ph.activity_tag == "On Phone"
+    assert ev_ph.active_phone_use is True
+
 
 def test_active_learning_false_alarm_retraining(tmp_path):
     onnx_file = tmp_path / "action_classifier_al.onnx"

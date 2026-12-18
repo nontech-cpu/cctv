@@ -380,8 +380,9 @@ class _DeepBodyReID:
         self,
         raw_frame_bgr: np.ndarray,
         bbox_norm: tuple[float, float, float, float],
+        kps_norm: Any = None,
     ) -> list[np.ndarray]:
-        """Extract both full-body and desk-occluded upper-torso+head 256-D OSNet embeddings."""
+        """Extract full-body and pose-tight upper-torso 256-D OSNet embeddings (excluding chair headrest/background)."""
         if raw_frame_bgr is None or raw_frame_bgr.size == 0:
             return []
         rh, rw = raw_frame_bgr.shape[:2]
@@ -390,8 +391,35 @@ class _DeepBodyReID:
         if v_full is not None:
             vecs.append(v_full)
         nx1, ny1, nx2, ny2 = bbox_norm
+        bw = max(0.02, nx2 - nx1)
         bh = max(0.02, ny2 - ny1)
         upper_box = (nx1, ny1, nx2, min(ny2, ny1 + 0.62 * bh))
+        # When pose shoulders are visible, crop tightly around the human torso to avoid chair-backrest contamination
+        if kps_norm is not None and len(kps_norm) >= 13:
+            sh_pts = [
+                (float(kps_norm[i][0]), float(kps_norm[i][1]))
+                for i in (5, 6)
+                if float(kps_norm[i][2]) >= 0.25
+            ]
+            if len(sh_pts) == 2:
+                hip_pts = [
+                    (float(kps_norm[i][0]), float(kps_norm[i][1]))
+                    for i in (11, 12)
+                    if float(kps_norm[i][2]) >= 0.25
+                ]
+                sx_min = min(p[0] for p in sh_pts)
+                sx_max = max(p[0] for p in sh_pts)
+                sy_min = min(p[1] for p in sh_pts)
+                sh_span = max(0.025, sx_max - sx_min, bw * 0.35)
+                tx1 = max(nx1, sx_min - 0.22 * sh_span)
+                tx2 = min(nx2, sx_max + 0.22 * sh_span)
+                ty1 = max(ny1, sy_min - 0.18 * sh_span)
+                if hip_pts:
+                    ty2 = min(ny2, max(p[1] for p in hip_pts) + 0.10 * bh)
+                else:
+                    ty2 = min(ny2, sy_min + 0.52 * bh)
+                if (tx2 - tx1) >= 0.02 and (ty2 - ty1) >= 0.03:
+                    upper_box = (tx1, ty1, tx2, ty2)
         v_upper = self._extract_crop(raw_frame_bgr, upper_box, rw, rh)
         if v_upper is not None:
             vecs.append(v_upper)
@@ -442,6 +470,15 @@ def _is_back_turned_pose(kps_norm: Any) -> bool:
     nose_vis = float(kps_norm[0][2])
     eyes_vis = max(float(kps_norm[1][2]), float(kps_norm[2][2]))
     return nose_vis < 0.14 and eyes_vis < 0.14
+
+
+def _has_valid_human_pose(kps_norm: Any) -> bool:
+    """Return True only when keypoints contain >= 2 valid upper-body human landmarks (blocks empty chairs/bags)."""
+    if kps_norm is None or len(kps_norm) < 11:
+        return False
+    upper_valid = sum(1 for i in range(11) if float(kps_norm[i][2]) >= 0.25)
+    sh_or_head = any(float(kps_norm[i][2]) >= 0.25 for i in (0, 1, 2, 3, 4, 5, 6))
+    return upper_valid >= 2 and sh_or_head
 
 
 def _normalize_vec(vec: np.ndarray) -> np.ndarray:
@@ -1597,7 +1634,7 @@ class FaceAttendanceMatcher:
 
                     native_fw = float(best_face[2]) / max(1.0, up_scale)
                     _, _, det_s, eye_sp, yaw_r, _ = _face_geometry(best_face)
-                    semi_frontal_1hit = native_fw >= min_face_px and det_s >= 0.55 and eye_sp >= 0.15 and yaw_r <= 1.15
+                    semi_frontal_1hit = native_fw >= max(min_face_px, 16.0) and det_s >= 0.56 and eye_sp >= 0.16 and yaw_r <= 1.05
                     one_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= max(face_match_margin, 0.08))
                     multi_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= float(face_match_margin))
                     base_max_cand = float(np.max(matched_prof.base_embeddings @ best_eval_emb)) if matched_prof.centroid.shape[0] == best_eval_emb.shape[0] else 0.0
@@ -1606,13 +1643,13 @@ class FaceAttendanceMatcher:
                         and (
                             (
                                 semi_frontal_1hit
-                                and sim >= max(0.37, match_threshold + 0.03)
-                                and cent >= max(0.30, match_threshold - 0.04)
+                                and sim >= max(0.42, match_threshold + 0.03)
+                                and cent >= max(0.32, match_threshold - 0.04)
                             )
                             or (
-                                native_fw >= min_face_px
-                                and det_s >= 0.44
-                                and sim >= max(0.46, match_threshold + 0.06)
+                                native_fw >= max(min_face_px, 16.0)
+                                and det_s >= 0.46
+                                and sim >= max(0.48, match_threshold + 0.08)
                                 and cent >= max(0.34, match_threshold)
                             )
                         )
@@ -1870,7 +1907,7 @@ class FaceAttendanceMatcher:
                 if (now - st.last_body_sample_at) < sample_cd:
                     continue
                 st.last_body_sample_at = now
-                bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm)
+                bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
                 if bvecs:
                     st.last_body_vecs = bvecs
                 if st.strong_face_verified and not st.locked_by_torso and not st.locked_by_anchor and not st.locked_by_body_reid:
@@ -1894,7 +1931,10 @@ class FaceAttendanceMatcher:
                         or st.had_face_mismatch
                     ):
                         continue
-                    bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm)
+                    # Pose-Human Gate: when pose data is provided, never stitch a departed employee onto a keyless ghost/chair
+                    if kps_norms is not None and not _has_valid_human_pose(kps_map.get(tid)):
+                        continue
+                    bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
                     if not bvecs:
                         continue
                     cx = (bbox_norm[0] + bbox_norm[2]) * 0.5
@@ -1981,7 +2021,10 @@ class FaceAttendanceMatcher:
                         or st.had_face_mismatch
                     ):
                         continue
-                    bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm)
+                    # Pose-Human Gate: never let 360 OSNet Re-ID lock an empty chair / non-human box without keypoints
+                    if kps_norms is not None and not _has_valid_human_pose(kps_map.get(tid)):
+                        continue
+                    bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
                     if not bvecs:
                         continue
                     b_scores: list[tuple[float, _EnrolledProfile]] = [
