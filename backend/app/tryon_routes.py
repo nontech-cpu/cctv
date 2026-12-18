@@ -159,8 +159,20 @@ def _sign_webhook_payload(raw_body: bytes, secret: str) -> str:
 
 
 def _is_local_url(url: str) -> bool:
-    low = (url or "").strip().lower()
-    return ("localhost" in low) or ("127.0.0.1" in low) or ("0.0.0.0" in low)
+    import ipaddress
+
+    raw = (url or "").strip()
+    if not raw:
+        return True
+    parsed = urllib.parse.urlparse(raw)
+    host = (parsed.hostname or "").strip().lower()
+    if host in {"", "localhost", "127.0.0.1", "0.0.0.0", "::1"}:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        return ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local
+    except ValueError:
+        return host.endswith(".local")
 
 
 def _load_local_asset_base64(url: str, storage) -> Optional[str]:

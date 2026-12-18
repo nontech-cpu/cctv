@@ -392,16 +392,19 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
 
             webhook_url = str(payload.get("webhook_url") or "").strip()
             if webhook_url:
-                secret = str(payload.get("webhook_secret") or "")
-                body = json.dumps(done_payload).encode("utf-8")
-                sig = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest() if secret else ""
-                req = urllib.request.Request(
-                    webhook_url,
-                    data=body,
-                    headers={"Content-Type": "application/json", "X-TryOn-Signature": f"sha256={sig}"},
-                    method="POST",
-                )
-                urllib.request.urlopen(req, timeout=25.0).read()
+                try:
+                    secret = str(payload.get("webhook_secret") or "")
+                    body = json.dumps(done_payload).encode("utf-8")
+                    sig = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest() if secret else ""
+                    req = urllib.request.Request(
+                        webhook_url,
+                        data=body,
+                        headers={"Content-Type": "application/json", "X-TryOn-Signature": f"sha256={sig}"},
+                        method="POST",
+                    )
+                    urllib.request.urlopen(req, timeout=15.0).read()
+                except Exception as wh_exc:
+                    print(f"[Colab Worker] Optional webhook unreachable (backend will collect via /jobs): {wh_exc}")
     except Exception as exc:
         _update_job(
             job_id,
