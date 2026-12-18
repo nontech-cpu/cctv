@@ -109,6 +109,7 @@ def _ensure_settings_columns() -> None:
         "show_object_boxes": "ALTER TABLE system_settings ADD COLUMN show_object_boxes BOOLEAN NOT NULL DEFAULT 1",
         "phone_hold_grace_seconds": "ALTER TABLE system_settings ADD COLUMN phone_hold_grace_seconds FLOAT NOT NULL DEFAULT 1.5",
         "overlay_font_scale": "ALTER TABLE system_settings ADD COLUMN overlay_font_scale FLOAT NOT NULL DEFAULT 1.0",
+        "tryon_gpu_dispatch_url": "ALTER TABLE system_settings ADD COLUMN tryon_gpu_dispatch_url VARCHAR(512) NOT NULL DEFAULT ''",
     }
     with engine.begin() as conn:
         for col_name, ddl in migrations.items():

@@ -150,6 +150,9 @@ export function VirtualTryOnPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [cartBusy, setCartBusy] = useState(false);
   const [cartSuccessMsg, setCartSuccessMsg] = useState<string | null>(null);
+  const [gpuUrlInput, setGpuUrlInput] = useState("");
+  const [savingGpuUrl, setSavingGpuUrl] = useState(false);
+  const [gpuSavedOk, setGpuSavedOk] = useState(false);
 
   const clothInputRef = useRef<HTMLInputElement | null>(null);
   const personInputRef = useRef<HTMLInputElement | null>(null);
@@ -162,6 +165,7 @@ export function VirtualTryOnPage() {
         api.listTryOnSessions(10),
       ]);
       setConfig(cfg);
+      setGpuUrlInput(cfg.gpu_dispatch_url || "");
       if (cfg.supported_categories.length > 0) {
         setGarmentCategory((prev) =>
           cfg.supported_categories.includes(prev) ? prev : cfg.supported_categories[0]
@@ -492,17 +496,55 @@ export function VirtualTryOnPage() {
         </div>
       </div>
 
-      {/* GPU Worker Config Status Banner */}
-      {config && !config.modal_configured && (
-        <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-950/30 p-3.5 text-xs text-amber-200">
-          <div className="flex items-start gap-2">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-            <div>
-              <span className="font-semibold">GPU Worker URL Not Set Yet:</span> Cloth &amp; face uploads and B2B catalog filtering are live on local storage (`{config.storage_mode}`). Run <code className="rounded bg-slate-900 px-1.5 py-0.5 text-amber-300">ai-worker/VisionOps_TryOn_Colab.ipynb</code> on Google Colab Free T4 GPU (or deploy <code className="rounded bg-slate-900 px-1.5 py-0.5 text-amber-300">ai-worker/modal_app.py</code>) and paste its URL into <code className="rounded bg-slate-900 px-1.5 py-0.5 text-amber-300">MODAL_TRYON_DISPATCH_URL</code> in <code className="rounded bg-slate-900 px-1.5 py-0.5 text-amber-300">.env</code>.
-            </div>
-          </div>
+      {/* Direct GPU Worker URL Bar (Zero .env Editing Required!) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/90 p-3 text-xs">
+        <div className="flex items-center gap-2 text-slate-300">
+          <span
+            className={`h-2.5 w-2.5 rounded-full ${
+              config?.modal_configured ? "bg-emerald-400" : "bg-amber-400"
+            }`}
+          />
+          <span className="font-semibold text-white">Colab / Modal GPU Link:</span>
+          <span className="hidden text-slate-400 sm:inline">
+            Paste your Colab URL directly here (no `.env` editor needed)
+          </span>
         </div>
-      )}
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setSavingGpuUrl(true);
+            setGpuSavedOk(false);
+            setErrorMsg(null);
+            try {
+              const updated = await api.updateTryOnConfig(gpuUrlInput);
+              setConfig(updated);
+              setGpuUrlInput(updated.gpu_dispatch_url || "");
+              setGpuSavedOk(true);
+              window.setTimeout(() => setGpuSavedOk(false), 3000);
+            } catch (err) {
+              setErrorMsg(err instanceof Error ? err.message : "Failed to save GPU URL.");
+            } finally {
+              setSavingGpuUrl(false);
+            }
+          }}
+          className="flex flex-1 flex-wrap items-center gap-2 sm:max-w-xl"
+        >
+          <input
+            type="text"
+            value={gpuUrlInput}
+            onChange={(e) => setGpuUrlInput(e.target.value)}
+            placeholder="https://xxxx.trycloudflare.com/dispatch_tryon"
+            className="min-w-[220px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
+          />
+          <button
+            type="submit"
+            disabled={savingGpuUrl}
+            className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+          >
+            {savingGpuUrl ? "Saving..." : gpuSavedOk ? "Saved!" : "Save GPU URL"}
+          </button>
+        </form>
+      </div>
 
       {errorMsg && (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/50 bg-rose-950/40 p-3 text-xs text-rose-200">

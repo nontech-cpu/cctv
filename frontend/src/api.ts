@@ -286,6 +286,11 @@ export const api = {
 
   // Virtual Try-On & Dynamic B2B Catalog APIs
   getTryOnConfig: () => request<TryOnConfig>("/api/tryon/config"),
+  updateTryOnConfig: (gpuDispatchUrl: string) =>
+    request<TryOnConfig>("/api/tryon/config", {
+      method: "PUT",
+      body: JSON.stringify({ gpu_dispatch_url: gpuDispatchUrl }),
+    }),
   listTryOnStores: () => request<TryOnStore[]>("/api/tryon/stores"),
   createTryOnStore: (data: {
     name: string;

@@ -12,12 +12,17 @@ class TryOnConfigOut(BaseModel):
     storage_mode: str
     modal_configured: bool
     modal_dispatch_url_set: bool
+    gpu_dispatch_url: str = ""
     max_upload_mb: int
     supported_categories: list[str]
     inference_steps: int
     guidance_scale: float
     angles: list[str]
     accepted_upload_hint: str
+
+
+class TryOnConfigUpdate(BaseModel):
+    gpu_dispatch_url: str = Field(default="", max_length=512)
 
 
 class StoreCreate(BaseModel):

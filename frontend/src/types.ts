@@ -310,6 +310,7 @@ export interface TryOnConfig {
   storage_mode: string;
   modal_configured: boolean;
   modal_dispatch_url_set: boolean;
+  gpu_dispatch_url?: string;
   max_upload_mb: number;
   supported_categories: string[];
   inference_steps: number;

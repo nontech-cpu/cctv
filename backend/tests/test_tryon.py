@@ -78,6 +78,16 @@ def test_dynamic_catalog_inventory_filtering_and_cart():
         assert cfg_data["angles"] == ["front", "right", "back", "left"]
         assert "upper_body" in cfg_data["supported_categories"]
 
+        # 1b. Updating GPU URL from UI stores cleanly (auto-stripping prefix & appending /dispatch_tryon)
+        up_cfg = client.put(
+            "/api/tryon/config",
+            json={"gpu_dispatch_url": "MODAL_TRYON_DISPATCH_URL=https://sample-colab.trycloudflare.com"},
+        )
+        assert up_cfg.status_code == 200
+        assert up_cfg.json()["gpu_dispatch_url"] == "https://sample-colab.trycloudflare.com/dispatch_tryon"
+        # Reset back to empty so subsequent local tests stay isolated
+        client.put("/api/tryon/config", json={"gpu_dispatch_url": ""})
+
         # 2. Multi-tenant Store + Product + Variants CRUD
         st_resp = client.post(
             "/api/tryon/stores",

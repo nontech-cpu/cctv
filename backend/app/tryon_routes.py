@@ -29,6 +29,7 @@ from app.models import (
     Product,
     ProductVariant,
     Store,
+    SystemSettings,
     TryOnSession,
     utcnow,
 )
@@ -52,6 +53,7 @@ from app.tryon_schemas import (
     StoreCreate,
     StoreOut,
     TryOnConfigOut,
+    TryOnConfigUpdate,
     TryOnSessionCreate,
     TryOnSessionOut,
     UploadAssetOut,
@@ -192,7 +194,10 @@ def _load_local_asset_base64(url: str, storage) -> Optional[str]:
 
 
 def _normalize_dispatch_url(raw_url: str) -> str:
-    url = (raw_url or "").strip().rstrip("/")
+    url = (raw_url or "").strip()
+    if url.startswith("MODAL_TRYON_DISPATCH_URL="):
+        url = url.split("=", 1)[1].strip()
+    url = url.rstrip("/")
     if not url:
         return ""
     parsed = urllib.parse.urlparse(url)
@@ -252,8 +257,22 @@ def _apply_worker_payload(
     return sess
 
 
-def _read_live_dispatch_url() -> str:
-    """Read MODAL_TRYON_DISPATCH_URL dynamically from .env so Colab tunnel refreshes work without backend restart."""
+def _read_live_dispatch_url(db: Optional[Session] = None) -> str:
+    """Resolve active Colab/Modal dispatch URL from DB SystemSettings -> .env -> settings."""
+    own_db = False
+    if db is None:
+        db = SessionLocal()
+        own_db = True
+    try:
+        row = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+        if row and (row.tryon_gpu_dispatch_url or "").strip():
+            return _normalize_dispatch_url(row.tryon_gpu_dispatch_url)
+    except Exception:
+        pass
+    finally:
+        if own_db:
+            db.close()
+
     cfg = get_settings()
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return _normalize_dispatch_url(cfg.modal_tryon_dispatch_url)
@@ -283,7 +302,7 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
         if not sess:
             return
 
-        dispatch_url = _read_live_dispatch_url()
+        dispatch_url = _read_live_dispatch_url(db)
         if not dispatch_url:
             sess.status = "failed"
             sess.progress_percent = 0
@@ -415,15 +434,17 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
 
 
 @router.get("/config", response_model=TryOnConfigOut)
-def get_tryon_config():
+def get_tryon_config(db: Session = Depends(get_db)):
     cfg = get_settings()
     storage = get_tryon_storage()
     categories = [c.strip() for c in cfg.tryon_allowed_categories.split(",") if c.strip()]
-    has_dispatch = bool(_read_live_dispatch_url())
+    resolved_url = _read_live_dispatch_url(db)
+    has_dispatch = bool(resolved_url)
     return TryOnConfigOut(
         storage_mode="s3" if storage.is_s3_enabled() else "local",
         modal_configured=has_dispatch,
         modal_dispatch_url_set=has_dispatch,
+        gpu_dispatch_url=resolved_url,
         max_upload_mb=int(cfg.tryon_max_upload_mb),
         supported_categories=categories,
         inference_steps=int(cfg.tryon_inference_steps),
@@ -433,6 +454,19 @@ def get_tryon_config():
             "Upload unlimited cloth photos or screenshots (front, back, side, close-up prints) for exact design & texture refinement."
         ),
     )
+
+
+@router.put("/config", response_model=TryOnConfigOut)
+def update_tryon_config(payload: TryOnConfigUpdate, db: Session = Depends(get_db)):
+    row = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+    if row is None:
+        row = SystemSettings(id=1)
+        db.add(row)
+    cleaned = _normalize_dispatch_url(payload.gpu_dispatch_url)
+    row.tryon_gpu_dispatch_url = cleaned
+    row.updated_at = utcnow()
+    db.commit()
+    return get_tryon_config(db=db)
 
 
 @router.get("/stores", response_model=list[StoreOut])
