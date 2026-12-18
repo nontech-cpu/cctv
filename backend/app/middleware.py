@@ -13,6 +13,8 @@ EXEMPT_PATH_PREFIXES = (
     "/openapi.json",
     "/redoc",
     "/api/license/status",
+    "/api/tryon/media/",
+    "/api/tryon/webhooks/",
     "/ws/",
 )
 

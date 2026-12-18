@@ -30,6 +30,25 @@ class Settings(BaseSettings):
     telegram_chat_id: str = ""
     telegram_attendance_only: bool = True
 
+    # Virtual Try-On & Modal Serverless GPU Configuration
+    backend_public_url: str = "http://localhost:8000"
+    tryon_storage_backend: str = "local"  # local | s3
+    tryon_media_dir: str = "./tryon_media"
+    s3_endpoint_url: str = ""
+    s3_region: str = "auto"
+    s3_bucket_name: str = ""
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_public_base_url: str = ""
+    s3_presign_ttl_seconds: int = 900
+    modal_tryon_dispatch_url: str = ""
+    modal_auth_token: str = ""
+    tryon_webhook_secret: str = "dev-tryon-webhook-secret"
+    tryon_inference_steps: int = 32
+    tryon_guidance_scale: float = 2.5
+    tryon_max_upload_mb: int = 15
+    tryon_allowed_categories: str = "upper_body,lower_body,full_body,overall"
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

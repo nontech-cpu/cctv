@@ -1,0 +1,403 @@
+"""Tests for multi-tenant Virtual Try-On API, live stock filtering, unlimited cloth uploads, webhooks & garment refiner."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import shutil
+import sys
+from base64 import b64encode
+from pathlib import Path
+
+import cv2
+import numpy as np
+from fastapi.testclient import TestClient
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+BACKEND_DIR = ROOT_DIR / "backend"
+AI_WORKER_DIR = ROOT_DIR / "ai-worker"
+TEST_DB_PATH = ROOT_DIR / "test_cctv_tryon.db"
+TEST_MEDIA_DIR = ROOT_DIR / "test_tryon_media"
+
+os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB_PATH.as_posix()}"
+os.environ["TRYON_STORAGE_BACKEND"] = "local"
+os.environ["TRYON_MEDIA_DIR"] = TEST_MEDIA_DIR.as_posix()
+os.environ["TRYON_WEBHOOK_SECRET"] = "test-webhook-secret-xyz"
+os.environ["MODAL_TRYON_DISPATCH_URL"] = ""
+
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+if str(AI_WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(AI_WORKER_DIR))
+
+from app.config import get_settings  # noqa: E402
+from app.main import app  # noqa: E402
+from garment_refiner import (  # noqa: E402
+    assemble_cloth_pack,
+    build_category_agnostic_mask,
+    extract_clean_garment_rgb,
+    validate_person_photo,
+)
+
+
+def _make_png_bytes(w: int = 320, h: int = 420, color: tuple[int, int, int] = (40, 120, 210)) -> bytes:
+    img = np.full((h, w, 3), 245, dtype=np.uint8)
+    cv2.rectangle(img, (w // 5, h // 5), (4 * w // 5, 4 * h // 5), color, -1)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    return bytes(buf)
+
+
+def setup_module(module):
+    if TEST_DB_PATH.exists():
+        TEST_DB_PATH.unlink()
+    if TEST_MEDIA_DIR.exists():
+        shutil.rmtree(TEST_MEDIA_DIR, ignore_errors=True)
+    get_settings.cache_clear()
+
+
+def teardown_module(module):
+    if TEST_DB_PATH.exists():
+        try:
+            TEST_DB_PATH.unlink()
+        except OSError:
+            pass
+    if TEST_MEDIA_DIR.exists():
+        shutil.rmtree(TEST_MEDIA_DIR, ignore_errors=True)
+
+
+def test_dynamic_catalog_inventory_filtering_and_cart():
+    with TestClient(app) as client:
+        # 1. Dynamic config endpoint returns backend-driven capabilities
+        cfg = client.get("/api/tryon/config")
+        assert cfg.status_code == 200
+        cfg_data = cfg.json()
+        assert cfg_data["storage_mode"] == "local"
+        assert cfg_data["angles"] == ["front", "right", "back", "left"]
+        assert "upper_body" in cfg_data["supported_categories"]
+
+        # 2. Multi-tenant Store + Product + Variants CRUD
+        st_resp = client.post(
+            "/api/tryon/stores",
+            json={"name": "Apex Streetwear", "slug": "apex-streetwear", "currency": "INR"},
+        )
+        assert st_resp.status_code == 201
+        store = st_resp.json()
+
+        pr_resp = client.post(
+            "/api/tryon/catalog/products",
+            json={
+                "store_id": store["id"],
+                "name": "Heavyweight Graphic Tee",
+                "brand": "Apex",
+                "garment_category": "upper_body",
+                "price_cents": 199900,
+            },
+        )
+        assert pr_resp.status_code == 201
+        prod = pr_resp.json()
+
+        # In-stock Men/M variant
+        v_in = client.post(
+            "/api/tryon/catalog/variants",
+            json={
+                "product_id": prod["id"],
+                "sku": "APEX-TEE-MEN-M",
+                "gender": "Men",
+                "size": "M",
+                "color_name": "Cobalt",
+                "stock_quantity": 4,
+                "front_image_url": "https://example.com/tee-front.png",
+                "back_image_url": "https://example.com/tee-back.png",
+            },
+        )
+        assert v_in.status_code == 201
+
+        # Zero-stock Women/XL variant MUST be excluded from live filters and catalog results!
+        v_out = client.post(
+            "/api/tryon/catalog/variants",
+            json={
+                "product_id": prod["id"],
+                "sku": "APEX-TEE-WOM-XL",
+                "gender": "Women",
+                "size": "XL",
+                "color_name": "Cobalt",
+                "stock_quantity": 0,
+                "front_image_url": "https://example.com/tee-front.png",
+            },
+        )
+        assert v_out.status_code == 201
+
+        flt = client.get(f"/api/tryon/catalog/filters?store_id={store['id']}").json()
+        assert flt["genders"] == ["Men"]
+        assert flt["sizes"] == ["M"]
+        assert flt["total_in_stock_variants"] == 1
+
+        cat = client.get(f"/api/tryon/catalog?store_id={store['id']}&gender=Men&size=M").json()
+        assert len(cat) == 1
+        assert cat[0]["sku"] == "APEX-TEE-MEN-M"
+
+        # Add to cart validates live stock
+        cart_ok = client.post(
+            "/api/tryon/cart",
+            json={"variant_id": cat[0]["variant_id"], "quantity": 1},
+        )
+        assert cart_ok.status_code == 200
+        assert cart_ok.json()["sku"] == "APEX-TEE-MEN-M"
+
+        cart_oos = client.post(
+            "/api/tryon/cart",
+            json={"variant_id": v_out.json()["variant_id"], "quantity": 1},
+        )
+        assert cart_oos.status_code == 409
+
+
+def test_unlimited_cloth_upload_session_and_signed_modal_webhook():
+    with TestClient(app) as client:
+        # 1. Presigned local upload for multiple cloth screenshots/photos + person portrait
+        cloth_urls = []
+        for idx, color in enumerate(((180, 40, 40), (40, 180, 60), (50, 60, 190))):
+            pre = client.post(
+                "/api/tryon/uploads/presign",
+                json={"folder": "cloth", "filename": f"tee-{idx}.png", "content_type": "image/png"},
+            )
+            assert pre.status_code == 200
+            pre_data = pre.json()
+            put_res = client.put(
+                pre_data["upload_url"].replace("http://testserver", ""),
+                content=_make_png_bytes(400, 720, color=color),
+                headers={"Content-Type": "image/png"},
+            )
+            assert put_res.status_code == 200
+            cloth_urls.append(put_res.json()["url"])
+
+        # Also test direct base64 upload for user face portrait
+        face_res = client.post(
+            "/api/tryon/uploads/direct",
+            json={
+                "folder": "person",
+                "filename": "user-face.png",
+                "data_base64": b64encode(_make_png_bytes(380, 380, (200, 160, 140))).decode("ascii"),
+            },
+        )
+        assert face_res.status_code == 200
+        face_url = face_res.json()["url"]
+
+        # Verify uploaded media file is served cleanly
+        media_check = client.get(face_url.replace("http://testserver", ""))
+        assert media_check.status_code == 200
+        assert media_check.headers["content-type"] == "image/png"
+
+        # 2. Create TryOnSession with all 3 multi-angle cloth references
+        sess_res = client.post(
+            "/api/tryon/sessions",
+            json={
+                "source_mode": "custom_upload",
+                "garment_category": "upper_body",
+                "user_photo_url": face_url,
+                "user_photo_type": "face_portrait",
+                "cloth_reference_images": [
+                    {"url": cloth_urls[0], "angle_hint": "front", "label": "Front"},
+                    {"url": cloth_urls[1], "angle_hint": "back", "label": "Back"},
+                    {"url": cloth_urls[2], "angle_hint": "detail", "label": "Print Zoom"},
+                ],
+            },
+        )
+        assert sess_res.status_code == 202
+        sess = sess_res.json()
+        assert len(sess["cloth_reference_images"]) == 3
+        job_id = sess["job_id"]
+
+        # 3. Invalid webhook signature must be rejected (403)
+        bad_wh = client.post(
+            "/api/tryon/webhooks/modal",
+            json={"job_id": job_id, "status": "completed", "progress_percent": 100},
+            headers={"X-TryOn-Signature": "sha256=deadbeef"},
+        )
+        assert bad_wh.status_code == 403
+
+        # 4. Signed Modal completion webhook storing inline 4-angle images into local storage vault
+        sample_b64 = b64encode(_make_png_bytes(256, 340, (90, 90, 210))).decode("ascii")
+        wh_body = json.dumps(
+            {
+                "job_id": job_id,
+                "status": "completed",
+                "progress_percent": 100,
+                "status_message": "Done",
+                "views_base64": {
+                    "front": sample_b64,
+                    "right": sample_b64,
+                    "back": sample_b64,
+                    "left": sample_b64,
+                },
+                "metadata": {"refinement_score": 0.92},
+            }
+        ).encode("utf-8")
+        sig = hmac.new(b"test-webhook-secret-xyz", wh_body, hashlib.sha256).hexdigest()
+        ok_wh = client.post(
+            "/api/tryon/webhooks/modal",
+            content=wh_body,
+            headers={
+                "Content-Type": "application/json",
+                "X-TryOn-Signature": f"sha256={sig}",
+            },
+        )
+        assert ok_wh.status_code == 200
+        done = ok_wh.json()
+        assert done["status"] == "completed"
+        assert done["front_result_url"]
+        assert done["right_result_url"]
+        assert done["back_result_url"]
+        assert done["left_result_url"]
+
+        # Confirm generated 4-angle image URL loads cleanly
+        front_img = client.get(done["front_result_url"].replace("http://testserver", ""))
+        assert front_img.status_code == 200
+
+
+def test_garment_refiner_multi_image_and_masks():
+    # Mobile tall screenshot (h/w > 1.65) with solid white UI top/bottom bars
+    screenshot = np.full((1600, 720, 3), 255, dtype=np.uint8)
+    screenshot[350:1200, 140:580] = (30, 80, 180)
+    cleaned = extract_clean_garment_rgb(screenshot, target_size=(384, 512))
+    assert cleaned.shape == (512, 384, 3)
+
+    pack1 = assemble_cloth_pack([(screenshot, "front")], target_size=(384, 512))
+    pack3 = assemble_cloth_pack(
+        [(screenshot, "front"), (screenshot, "back"), (screenshot, "detail")],
+        target_size=(384, 512),
+    )
+    assert pack3.total_references == 3
+    assert pack3.back_ref_rgb is not None
+    assert pack3.refinement_score > pack1.refinement_score
+
+    portrait_meta = validate_person_photo(np.zeros((420, 440, 3), dtype=np.uint8), declared_type="auto")
+    assert portrait_meta["resolved_photo_type"] == "face_portrait"
+
+    mask_up = build_category_agnostic_mask(200, 160, "upper_body")
+    mask_lo = build_category_agnostic_mask(200, 160, "lower_body")
+    assert mask_up[60, 80] == 255 and mask_up[175, 80] == 0
+    assert mask_lo[150, 80] == 255 and mask_lo[60, 80] == 0
+
+
+def test_colab_zero_tunnel_inline_base64_and_polling_bridge():
+    """Verify bare tunnel URL dispatch + inline base64 payload + `/jobs/{job_id}` polling without any local ngrok."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from app.tryon_routes import _dispatch_to_modal_worker
+
+    received_payload: dict = {}
+    sample_b64 = b64encode(_make_png_bytes(160, 220, (70, 150, 90))).decode("ascii")
+
+    class _MockColabHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received_payload.update(body)
+            port = self.server.server_port
+            resp = json.dumps(
+                {
+                    "accepted": True,
+                    "job_id": body["job_id"],
+                    "modal_call_id": "colab-mock-1",
+                    "status_url": f"http://127.0.0.1:{port}/jobs/{body['job_id']}",
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def do_GET(self):
+            job_id = self.path.rsplit("/", 1)[-1]
+            resp = json.dumps(
+                {
+                    "job_id": job_id,
+                    "status": "completed",
+                    "progress_percent": 100,
+                    "status_message": "Done on mock Colab T4",
+                    "views_base64": {
+                        "front": sample_b64,
+                        "right": sample_b64,
+                        "back": sample_b64,
+                        "left": sample_b64,
+                    },
+                    "metadata": {"gpu": "Mock T4"},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(resp)
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockColabHandler)
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        # Bare root tunnel URL (no `/dispatch_tryon` suffix) must auto-resolve cleanly!
+        os.environ["MODAL_TRYON_DISPATCH_URL"] = f"http://127.0.0.1:{srv.server_port}"
+        get_settings.cache_clear()
+
+        with TestClient(app) as client:
+            c_up = client.post(
+                "/api/tryon/uploads/direct",
+                json={
+                    "folder": "cloth",
+                    "filename": "colab-cloth.png",
+                    "data_base64": b64encode(_make_png_bytes(300, 400, (10, 40, 180))).decode("ascii"),
+                },
+            ).json()
+            p_up = client.post(
+                "/api/tryon/uploads/direct",
+                json={
+                    "folder": "person",
+                    "filename": "colab-face.png",
+                    "data_base64": b64encode(_make_png_bytes(300, 300, (210, 170, 140))).decode("ascii"),
+                },
+            ).json()
+
+            # Create session without blocking TestClient background loop, then run dispatcher synchronously
+            from app.database import SessionLocal
+            from app.models import TryOnSession
+
+            job_id = "colabtestjob001"
+            db = SessionLocal()
+            try:
+                sess = TryOnSession(
+                    job_id=job_id,
+                    source_mode="custom_upload",
+                    garment_category="upper_body",
+                    user_photo_url=p_up["url"],
+                    user_photo_type="face_portrait",
+                    cloth_reference_urls_json=json.dumps([{"url": c_up["url"], "angle_hint": "front", "label": "F"}]),
+                    status="queued",
+                    progress_percent=5,
+                    status_message="Queued",
+                )
+                db.add(sess)
+                db.commit()
+                db.refresh(sess)
+                sess_id = sess.id
+            finally:
+                db.close()
+
+            _dispatch_to_modal_worker(sess_id, "http://localhost:8000")
+
+            assert received_payload.get("user_photo_base64")
+            assert received_payload["cloth_reference_images"][0].get("data_base64")
+            assert received_payload["webhook_url"] == ""
+
+            poll = client.get(f"/api/tryon/sessions/{job_id}").json()
+            assert poll["status"] == "completed"
+            assert poll["front_result_url"] and poll["right_result_url"]
+            assert poll["back_result_url"] and poll["left_result_url"]
+    finally:
+        srv.shutdown()
+        os.environ["MODAL_TRYON_DISPATCH_URL"] = ""
+        get_settings.cache_clear()

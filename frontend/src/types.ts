@@ -301,3 +301,102 @@ export interface AttendanceLog {
   current_activity?: string;
   sessions: AttendanceSession[];
 }
+
+export type GarmentAngleHint = "auto" | "front" | "back" | "side" | "detail";
+export type TryOnSourceMode = "custom_upload" | "store_catalog";
+export type UserPhotoType = "auto" | "face_portrait" | "full_or_half_body";
+
+export interface TryOnConfig {
+  storage_mode: string;
+  modal_configured: boolean;
+  modal_dispatch_url_set: boolean;
+  max_upload_mb: number;
+  supported_categories: string[];
+  inference_steps: number;
+  guidance_scale: number;
+  angles: string[];
+  accepted_upload_hint: string;
+}
+
+export interface TryOnStore {
+  id: number;
+  name: string;
+  slug: string;
+  description: string;
+  currency: string;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface TryOnCatalogFilters {
+  store_id: number | null;
+  genders: string[];
+  sizes: string[];
+  categories: string[];
+  total_in_stock_variants: number;
+}
+
+export interface TryOnCatalogItem {
+  variant_id: number;
+  product_id: number;
+  store_id: number;
+  store_name: string;
+  currency: string;
+  sku: string;
+  product_name: string;
+  brand: string;
+  description: string;
+  garment_category: string;
+  price_cents: number;
+  gender: string;
+  size: string;
+  color_name: string;
+  stock_quantity: number;
+  front_image_url: string;
+  back_image_url: string | null;
+  detail_images: string[];
+}
+
+export interface GarmentReferenceImage {
+  url: string;
+  angle_hint: GarmentAngleHint;
+  label: string;
+}
+
+export interface TryOnUploadedAsset {
+  url: string;
+  object_key: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  storage_mode: string;
+}
+
+export interface TryOnSession {
+  id: number;
+  job_id: string;
+  store_id: number | null;
+  variant_id: number | null;
+  custom_garment_id: number | null;
+  source_mode: TryOnSourceMode;
+  selected_gender: string;
+  selected_size: string;
+  garment_category: string;
+  user_photo_url: string;
+  user_photo_type: UserPhotoType;
+  cloth_reference_images: GarmentReferenceImage[];
+  status: "queued" | "validating" | "processing_front" | "generating_angles" | "completed" | "failed" | string;
+  progress_percent: number;
+  status_message: string;
+  error_message: string;
+  front_result_url: string | null;
+  right_result_url: string | null;
+  back_result_url: string | null;
+  left_result_url: string | null;
+  modal_call_id: string;
+  cart_added_at: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}

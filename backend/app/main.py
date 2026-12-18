@@ -80,6 +80,7 @@ from app.telegram_notifier import (
     resolve_telegram_config,
     send_telegram_message_sync,
 )
+from app.tryon_routes import router as tryon_router
 from app.ws_manager import ws_manager
 
 
@@ -315,6 +316,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(LicenseCheckMiddleware)
+app.include_router(tryon_router)
 
 
 @app.get("/health")

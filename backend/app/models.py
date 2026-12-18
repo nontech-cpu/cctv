@@ -247,3 +247,138 @@ class AttendanceSession(Base):
     status: Mapped[str] = mapped_column(String(24), default="ACTIVE", nullable=False)
 
     attendance_log: Mapped["AttendanceLog"] = relationship("AttendanceLog", back_populates="sessions")
+
+
+class Store(Base):
+    """Multi-tenant B2B retail store participating in Virtual Try-On."""
+
+    __tablename__ = "stores"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    slug: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    currency: Mapped[str] = mapped_column(String(12), default="INR", nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+    products: Mapped[list["Product"]] = relationship(
+        "Product", back_populates="store", cascade="all, delete-orphan"
+    )
+    tryon_sessions: Mapped[list["TryOnSession"]] = relationship(
+        "TryOnSession", back_populates="store"
+    )
+
+
+class Product(Base):
+    """Store garment catalog item supporting upper, lower, or full-body outfits."""
+
+    __tablename__ = "products"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    store_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("stores.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    brand: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    garment_category: Mapped[str] = mapped_column(String(32), default="upper_body", nullable=False)
+    price_cents: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+    store: Mapped["Store"] = relationship("Store", back_populates="products")
+    variants: Mapped[list["ProductVariant"]] = relationship(
+        "ProductVariant", back_populates="product", cascade="all, delete-orphan"
+    )
+
+
+class ProductVariant(Base):
+    """SKU-level garment variant with live Gender, Size, stock count, and reference images."""
+
+    __tablename__ = "product_variants"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    product_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("products.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    sku: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
+    gender: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    size: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    color_name: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    stock_quantity: Mapped[int] = mapped_column(Integer, default=0, nullable=False, index=True)
+    front_image_url: Mapped[str] = mapped_column(Text, nullable=False)
+    back_image_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    detail_images_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+    product: Mapped["Product"] = relationship("Product", back_populates="variants")
+    tryon_sessions: Mapped[list["TryOnSession"]] = relationship(
+        "TryOnSession", back_populates="variant"
+    )
+
+
+class CustomGarment(Base):
+    """User-uploaded custom cloth references (photo or screenshot, unlimited images for model refinement)."""
+
+    __tablename__ = "custom_garments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    title: Mapped[str] = mapped_column(String(200), default="Custom Outfit", nullable=False)
+    garment_category: Mapped[str] = mapped_column(String(32), default="upper_body", nullable=False)
+    gender_hint: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    size_hint: Mapped[str] = mapped_column(String(24), default="", nullable=False)
+    reference_images_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+    tryon_sessions: Mapped[list["TryOnSession"]] = relationship(
+        "TryOnSession", back_populates="custom_garment"
+    )
+
+
+class TryOnSession(Base):
+    """Async Virtual Try-On job tracking Front, Right, Back, and Left 360-degree generated views."""
+
+    __tablename__ = "tryon_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    store_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("stores.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    variant_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("product_variants.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    custom_garment_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("custom_garments.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    source_mode: Mapped[str] = mapped_column(String(32), default="custom_upload", nullable=False)
+    selected_gender: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    selected_size: Mapped[str] = mapped_column(String(24), default="", nullable=False)
+    garment_category: Mapped[str] = mapped_column(String(32), default="upper_body", nullable=False)
+    user_photo_url: Mapped[str] = mapped_column(Text, nullable=False)
+    user_photo_type: Mapped[str] = mapped_column(String(32), default="auto", nullable=False)
+    cloth_reference_urls_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False, index=True)
+    progress_percent: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    status_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    error_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    front_result_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    right_result_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    back_result_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    left_result_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    modal_call_id: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    cart_added_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    store: Mapped[Optional["Store"]] = relationship("Store", back_populates="tryon_sessions")
+    variant: Mapped[Optional["ProductVariant"]] = relationship("ProductVariant", back_populates="tryon_sessions")
+    custom_garment: Mapped[Optional["CustomGarment"]] = relationship(
+        "CustomGarment", back_populates="tryon_sessions"
+    )
+

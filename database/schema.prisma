@@ -1,0 +1,110 @@
+// Prisma Schema Reference for Multi-Tenant Virtual Try-On Platform (PostgreSQL)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Store {
+  id          Int            @id @default(autoincrement())
+  name        String         @db.VarChar(160)
+  slug        String         @unique @db.VarChar(120)
+  description String         @default("")
+  currency    String         @default("INR") @db.VarChar(12)
+  isActive    Boolean        @default(true) @map("is_active")
+  createdAt   DateTime       @default(now()) @map("created_at")
+  products    Product[]
+  sessions    TryOnSession[]
+
+  @@map("stores")
+}
+
+model Product {
+  id              Int              @id @default(autoincrement())
+  storeId         Int              @map("store_id")
+  name            String           @db.VarChar(200)
+  brand           String           @default("") @db.VarChar(120)
+  description     String           @default("")
+  garmentCategory String           @map("garment_category") @db.VarChar(32)
+  priceCents      Int              @default(0) @map("price_cents")
+  isActive        Boolean          @default(true) @map("is_active")
+  createdAt       DateTime         @default(now()) @map("created_at")
+  store           Store            @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  variants        ProductVariant[]
+
+  @@index([storeId, garmentCategory])
+  @@map("products")
+}
+
+model ProductVariant {
+  id               Int            @id @default(autoincrement())
+  productId        Int            @map("product_id")
+  sku              String         @unique @db.VarChar(120)
+  gender           String         @db.VarChar(32)
+  size             String         @db.VarChar(24)
+  colorName        String         @default("") @map("color_name") @db.VarChar(64)
+  stockQuantity    Int            @default(0) @map("stock_quantity")
+  frontImageUrl    String         @map("front_image_url")
+  backImageUrl     String?        @map("back_image_url")
+  detailImagesJson Json           @default("[]") @map("detail_images_json")
+  isActive         Boolean        @default(true) @map("is_active")
+  createdAt        DateTime       @default(now()) @map("created_at")
+  product          Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  sessions         TryOnSession[]
+
+  @@index([gender, size, stockQuantity])
+  @@map("product_variants")
+}
+
+model CustomGarment {
+  id                  Int            @id @default(autoincrement())
+  title               String         @default("Custom Outfit") @db.VarChar(200)
+  garmentCategory     String         @default("upper_body") @map("garment_category") @db.VarChar(32)
+  genderHint          String         @default("") @map("gender_hint") @db.VarChar(32)
+  sizeHint            String         @default("") @map("size_hint") @db.VarChar(24)
+  referenceImagesJson Json           @default("[]") @map("reference_images_json")
+  notes               String         @default("")
+  createdAt           DateTime       @default(now()) @map("created_at")
+  sessions            TryOnSession[]
+
+  @@map("custom_garments")
+}
+
+model TryOnSession {
+  id                     Int             @id @default(autoincrement())
+  jobId                  String          @unique @map("job_id") @db.VarChar(64)
+  storeId                Int?            @map("store_id")
+  variantId              Int?            @map("variant_id")
+  customGarmentId        Int?            @map("custom_garment_id")
+  sourceMode             String          @default("custom_upload") @map("source_mode") @db.VarChar(32)
+  selectedGender         String          @default("") @map("selected_gender") @db.VarChar(32)
+  selectedSize           String          @default("") @map("selected_size") @db.VarChar(24)
+  garmentCategory        String          @default("upper_body") @map("garment_category") @db.VarChar(32)
+  userPhotoUrl           String          @map("user_photo_url")
+  userPhotoType          String          @default("auto") @map("user_photo_type") @db.VarChar(32)
+  clothReferenceUrlsJson Json            @default("[]") @map("cloth_reference_urls_json")
+  status                 String          @default("queued") @db.VarChar(32)
+  progressPercent        Int             @default(0) @map("progress_percent")
+  statusMessage          String          @default("") @map("status_message")
+  errorMessage           String          @default("") @map("error_message")
+  frontResultUrl         String?         @map("front_result_url")
+  rightResultUrl         String?         @map("right_result_url")
+  backResultUrl          String?         @map("back_result_url")
+  leftResultUrl          String?         @map("left_result_url")
+  modalCallId            String          @default("") @map("modal_call_id") @db.VarChar(128)
+  cartAddedAt            DateTime?       @map("cart_added_at")
+  metadataJson           Json            @default("{}") @map("metadata_json")
+  createdAt              DateTime        @default(now()) @map("created_at")
+  updatedAt              DateTime        @updatedAt @map("updated_at")
+  completedAt            DateTime?       @map("completed_at")
+  store                  Store?          @relation(fields: [storeId], references: [id], onDelete: SetNull)
+  variant                ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  customGarment          CustomGarment?  @relation(fields: [customGarmentId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@map("tryon_sessions")
+}

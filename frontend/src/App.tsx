@@ -5,6 +5,7 @@ import { AttendancePage } from "./components/AttendancePage";
 import { FloorPlanDashboard } from "./components/FloorPlanDashboard";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { SystemHealthBar } from "./components/SystemHealthBar";
+import { VirtualTryOnPage } from "./components/VirtualTryOnPage";
 import { WaiterMobileView } from "./components/WaiterMobileView";
 import { ZoneCalibrator } from "./components/ZoneCalibrator";
 import { useDashboardSocket } from "./hooks/useDashboardSocket";
@@ -81,6 +82,7 @@ function AppShell() {
               />
             }
           />
+          <Route path="/try-on" element={<VirtualTryOnPage />} />
         </Routes>
       </main>
 

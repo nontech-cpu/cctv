@@ -13,6 +13,15 @@ import type {
   MagicSnapResponse,
   RetrainActionResponse,
   SystemSettings,
+  TryOnCatalogFilters,
+  TryOnCatalogItem,
+  TryOnConfig,
+  TryOnSession,
+  TryOnSourceMode,
+  TryOnStore,
+  TryOnUploadedAsset,
+  UserPhotoType,
+  GarmentReferenceImage,
   Zone,
   ZoneType,
 } from "./types";
@@ -274,4 +283,161 @@ export const api = {
     const qs = params.toString();
     return `${API_BASE_URL}/api/attendance/export${qs ? `?${qs}` : ""}`;
   },
+
+  // Virtual Try-On & Dynamic B2B Catalog APIs
+  getTryOnConfig: () => request<TryOnConfig>("/api/tryon/config"),
+  listTryOnStores: () => request<TryOnStore[]>("/api/tryon/stores"),
+  createTryOnStore: (data: {
+    name: string;
+    slug: string;
+    description?: string;
+    currency?: string;
+  }) =>
+    request<TryOnStore>("/api/tryon/stores", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  getTryOnCatalogFilters: (storeId?: number | null) =>
+    request<TryOnCatalogFilters>(
+      storeId != null
+        ? `/api/tryon/catalog/filters?store_id=${storeId}`
+        : "/api/tryon/catalog/filters"
+    ),
+  queryTryOnCatalog: (params: {
+    store_id?: number | null;
+    gender?: string;
+    size?: string;
+    garment_category?: string;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.store_id != null) qs.set("store_id", String(params.store_id));
+    if (params.gender) qs.set("gender", params.gender);
+    if (params.size) qs.set("size", params.size);
+    if (params.garment_category) qs.set("garment_category", params.garment_category);
+    if (params.search) qs.set("search", params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<TryOnCatalogItem[]>(`/api/tryon/catalog${suffix}`);
+  },
+  createTryOnProduct: (data: {
+    store_id: number;
+    name: string;
+    brand?: string;
+    description?: string;
+    garment_category: string;
+    price_cents: number;
+  }) =>
+    request<{ id: number; store_id: number; name: string }>("/api/tryon/catalog/products", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  createTryOnVariant: (data: {
+    product_id: number;
+    sku: string;
+    gender: string;
+    size: string;
+    color_name?: string;
+    stock_quantity: number;
+    front_image_url: string;
+    back_image_url?: string | null;
+    detail_images?: string[];
+  }) =>
+    request<TryOnCatalogItem>("/api/tryon/catalog/variants", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  uploadTryOnFile: async (
+    folder: "cloth" | "person" | "catalog",
+    file: Blob,
+    filename: string,
+    contentType: string
+  ): Promise<TryOnUploadedAsset> => {
+    const presign = await request<{
+      storage_mode: string;
+      method: string;
+      upload_url: string;
+      asset_url: string;
+      object_key: string;
+      headers: Record<string, string>;
+    }>("/api/tryon/uploads/presign", {
+      method: "POST",
+      body: JSON.stringify({
+        folder,
+        filename,
+        content_type: contentType || "image/png",
+      }),
+    });
+
+    if (presign.storage_mode === "local") {
+      const putRes = await fetch(presign.upload_url, {
+        method: presign.method || "PUT",
+        headers: {
+          "Content-Type": contentType || "application/octet-stream",
+        },
+        body: file,
+      });
+      if (!putRes.ok) {
+        const txt = await putRes.text();
+        throw new Error(txt || `Upload failed (${putRes.status})`);
+      }
+      return (await putRes.json()) as TryOnUploadedAsset;
+    }
+
+    const s3Put = await fetch(presign.upload_url, {
+      method: "PUT",
+      headers: presign.headers,
+      body: file,
+    });
+    if (!s3Put.ok) {
+      throw new Error(`Object storage upload failed (${s3Put.status})`);
+    }
+    return {
+      url: presign.asset_url,
+      object_key: presign.object_key,
+      width: 0,
+      height: 0,
+      size_bytes: file.size,
+      storage_mode: "s3",
+    };
+  },
+  createTryOnSession: (data: {
+    source_mode: TryOnSourceMode;
+    store_id?: number | null;
+    variant_id?: number | null;
+    garment_category: string;
+    selected_gender?: string;
+    selected_size?: string;
+    user_photo_url: string;
+    user_photo_type: UserPhotoType;
+    cloth_reference_images?: GarmentReferenceImage[];
+  }) =>
+    request<TryOnSession>("/api/tryon/sessions", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  listTryOnSessions: (limit = 12) =>
+    request<TryOnSession[]>(`/api/tryon/sessions?limit=${limit}`),
+  getTryOnSession: (jobId: string) =>
+    request<TryOnSession>(`/api/tryon/sessions/${encodeURIComponent(jobId)}`),
+  retryTryOnSession: (jobId: string) =>
+    request<TryOnSession>(`/api/tryon/sessions/${encodeURIComponent(jobId)}/retry`, {
+      method: "POST",
+    }),
+  addTryOnVariantToCart: (data: {
+    session_id?: number | null;
+    variant_id: number;
+    quantity?: number;
+  }) =>
+    request<{
+      status: string;
+      variant_id: number;
+      sku: string;
+      product_name: string;
+      size: string;
+      gender: string;
+      remaining_stock: number;
+    }>("/api/tryon/cart", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
 };

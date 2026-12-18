@@ -83,3 +83,26 @@ Update `DATABASE_URL` in `.env`:
 DATABASE_URL=postgresql://user:password@ep-your-neon-host.aws.neon.tech/neondb?sslmode=require
 ```
 Restart the backend — SQLAlchemy creates all tables automatically.
+
+---
+
+## 360° Virtual Try-On Platform (`/try-on` + Modal.com GPU Worker)
+
+Integrated directly as the **Try-On** tab in the main navigation menu, alongside:
+- `/database`: Normalized PostgreSQL / Prisma schemas (`schema.sql`, `schema.prisma`) and test-only CLI seeder (`seed.py`).
+- `/ai-worker`: Serverless GPU microservice (`modal_app.py`, `garment_refiner.py`) running Human Parsing, **CatVTON (FP16)** front compositing, and 4-angle multi-view synthesis (**Front, Right, Back, Left**) on **Modal.com** (`L40S` / `RTX 4090`, scale-to-zero after 60s, `/weights` Volume cache).
+- `/backend`: Dynamic Store/Catalog/Variant filtering (`stock_quantity > 0`), unlimited multi-image cloth upload (`presign` / S3 / local vault), async job queueing, and HMAC-verified Modal webhook ingestion.
+- `/frontend`: `VirtualTryOnPage.tsx` (Custom Multi-Image Cloth Studio + Live Store Catalog) & `TryOn360Viewer.tsx` (interactive drag-to-spin 4-angle viewer).
+
+### Deployment Commands (Modal + Backend + Frontend)
+```bash
+# 1. Deploy Serverless GPU Worker to Modal.com
+pip install modal
+modal setup
+modal deploy ai-worker/modal_app.py
+
+# 2. Set MODAL_TRYON_DISPATCH_URL, BACKEND_PUBLIC_URL & TRYON_WEBHOOK_SECRET in .env
+# 3. Start Backend & Frontend
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+cd frontend && npm install && npm run build && npm run preview -- --port 5173
+```

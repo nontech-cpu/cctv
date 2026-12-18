@@ -6,6 +6,7 @@ import {
   LayoutGrid,
   PenTool,
   Settings,
+  Shirt,
   Smartphone,
   Users,
   Volume2,
@@ -85,6 +86,10 @@ export function SystemHealthBar({
                     {activeAlertsCount}
                   </span>
                 )}
+              </NavLink>
+              <NavLink to="/try-on" className={navLinkClass}>
+                <Shirt className="h-4 w-4" />
+                Try-On
               </NavLink>
             </nav>
           </div>
