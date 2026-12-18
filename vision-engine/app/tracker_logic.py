@@ -211,11 +211,11 @@ class DynamicThresholds:
     clutter_alert_seconds: float = 600.0
     clutter_confidence: float = 0.28
     clutter_scan_interval_seconds: float = 12.0
-    object_detect_model: str = "yolo11s"
+    object_detect_model: str = "yolo11m"
     object_detect_imgsz: int = 640
-    object_detect_interval_seconds: float = 0.75
-    phone_confidence: float = 0.18
-    enable_hand_phone_roi: bool = True
+    object_detect_interval_seconds: float = 1.25
+    phone_confidence: float = 0.22
+    enable_hand_phone_roi: bool = False
     show_object_boxes: bool = True
     phone_hold_grace_seconds: float = 1.5
     overlay_font_scale: float = 1.0
@@ -968,17 +968,85 @@ class CameraZoneAnalyzer:
         return kept
 
     @staticmethod
+    def _filter_head_phone_ghosts(
+        phone_objs: list[dict[str, Any]],
+        tracked_persons: list[tuple[int, np.ndarray, Optional[np.ndarray]]],
+        frame_w: int,
+        frame_h: int,
+        kp_conf_thresh: float = 0.22,
+    ) -> list[dict[str, Any]]:
+        """Drop phantom cell-phone boxes sitting inside a person's head/hair/ear with no hand there (hair clip / earring)."""
+        if not phone_objs or not tracked_persons:
+            return phone_objs
+        kept: list[dict[str, Any]] = []
+        for po in phone_objs:
+            px1, py1, px2, py2 = po["bbox_norm"]
+            pcx, pcy = (px1 + px2) * 0.5, (py1 + py2) * 0.5
+            is_head_ghost = False
+            for _, bbox, kps in tracked_persons:
+                bx1 = float(bbox[0]) / max(1, frame_w)
+                by1 = float(bbox[1]) / max(1, frame_h)
+                bx2 = float(bbox[2]) / max(1, frame_w)
+                by2 = float(bbox[3]) / max(1, frame_h)
+                bw_n, bh_n = max(0.04, bx2 - bx1), max(0.06, by2 - by1)
+                eff_sh = max(0.03, bw_n * 0.45)
+
+                # Define tight upper head/hair/ear exclusion zone around head keypoints or top 30% of bbox
+                hx1, hy1 = bx1 + 0.08 * bw_n, by1
+                hx2, hy2 = bx2 - 0.08 * bw_n, by1 + 0.30 * bh_n
+                wrist_near = False
+                if kps is not None and len(kps) >= 11:
+                    if float(kps[5, 2]) >= kp_conf_thresh and float(kps[6, 2]) >= kp_conf_thresh:
+                        eff_sh = max(
+                            eff_sh,
+                            math.hypot(
+                                (float(kps[5, 0]) - float(kps[6, 0])) / max(1, frame_w),
+                                (float(kps[5, 1]) - float(kps[6, 1])) / max(1, frame_h),
+                            ),
+                        )
+                    h_pts = [
+                        (float(kps[i, 0]) / max(1, frame_w), float(kps[i, 1]) / max(1, frame_h))
+                        for i in (0, 1, 2, 3, 4)
+                        if float(kps[i, 2]) >= kp_conf_thresh
+                    ]
+                    if h_pts:
+                        xs_h = [p[0] for p in h_pts]
+                        ys_h = [p[1] for p in h_pts]
+                        pad_h = max(0.028, eff_sh * 0.38)
+                        hx1 = min(xs_h) - pad_h
+                        hx2 = max(xs_h) + pad_h
+                        hy1 = min(by1, min(ys_h) - pad_h * 0.9)
+                        hy2 = max(ys_h) + pad_h * 0.95
+                    for w_i in (9, 10):
+                        if float(kps[w_i, 2]) >= kp_conf_thresh:
+                            wx = float(kps[w_i, 0]) / max(1, frame_w)
+                            wy = float(kps[w_i, 1]) / max(1, frame_h)
+                            if math.hypot(wx - pcx, wy - pcy) <= max(0.045, eff_sh * 0.42):
+                                wrist_near = True
+                                break
+
+                if hx1 <= pcx <= hx2 and hy1 <= pcy <= hy2 and not wrist_near:
+                    is_head_ghost = True
+                    break
+            if not is_head_ghost:
+                kept.append(po)
+        return kept
+
+    @staticmethod
     def _resolve_phones_in_hand_vs_desk(
         phone_objs: list[dict[str, Any]],
         tracked_persons: list[tuple[int, np.ndarray, Optional[np.ndarray]]],
         laptop_boxes_norm: list[tuple[float, float, float, float]],
-        frame_w: int,
-        frame_h: int,
+        keyboard_mouse_boxes_norm: Optional[list[tuple[float, float, float, float]]] = None,
+        frame_w: int = 1280,
+        frame_h: int = 720,
         kp_conf_thresh: float = 0.22,
+        min_desk_phone_conf: float = 0.32,
     ) -> tuple[list[dict[str, Any]], dict[int, list[tuple[float, float, float, float]]]]:
         """Classify each detected phone geometrically as phone (in hand) vs phone (on desk)."""
         resolved: list[dict[str, Any]] = []
         phones_by_tid: dict[int, list[tuple[float, float, float, float]]] = {}
+        workstation_boxes = list(laptop_boxes_norm or []) + list(keyboard_mouse_boxes_norm or [])
 
         # Precompute per-person projected hand tips, wrists, and ear/head region in normalized space
         person_geom: list[dict[str, Any]] = []
@@ -992,9 +1060,11 @@ class CameraZoneAnalyzer:
             eff_sh = max(0.03, bw_n * 0.45)
             eff_th = max(0.05, bh_n * 0.42)
             hands: list[tuple[float, float]] = []
+            raw_wrists: list[tuple[float, float]] = []
             ear_pts: list[tuple[float, float]] = []
             both_wrists_close = False
             wrist_hull: Optional[tuple[float, float, float, float]] = None
+            at_workstation = False
 
             if kps is not None and len(kps) >= 13:
                 if float(kps[5, 2]) >= kp_conf_thresh and float(kps[6, 2]) >= kp_conf_thresh:
@@ -1008,24 +1078,32 @@ class CameraZoneAnalyzer:
                         wx = float(kps[w_i, 0]) / max(1, frame_w)
                         wy = float(kps[w_i, 1]) / max(1, frame_h)
                         hands.append((wx, wy))
+                        raw_wrists.append((wx, wy))
                         if float(kps[e_i, 2]) >= kp_conf_thresh:
                             ex = float(kps[e_i, 0]) / max(1, frame_w)
                             ey = float(kps[e_i, 1]) / max(1, frame_h)
-                            # Project palm/fingers 35% beyond wrist along forearm vector
-                            hx = max(0.0, min(1.0, wx + 0.35 * (wx - ex)))
-                            hy = max(0.0, min(1.0, wy + 0.35 * (wy - ey)))
+                            # Project palm/fingers 30% beyond wrist along forearm vector
+                            hx = max(0.0, min(1.0, wx + 0.30 * (wx - ex)))
+                            hy = max(0.0, min(1.0, wy + 0.30 * (wy - ey)))
                             hands.append((hx, hy))
                             hands.append(((wx + hx) * 0.5, (wy + hy) * 0.5))
+                if raw_wrists and workstation_boxes:
+                    ws_pad = min(0.030, max(0.012, eff_sh * 0.25))
+                    at_workstation = any(
+                        (lx1 - ws_pad) <= wx <= (lx2 + ws_pad) and (ly1 - ws_pad) <= wy <= (ly2 + ws_pad)
+                        for wx, wy in raw_wrists
+                        for lx1, ly1, lx2, ly2 in workstation_boxes
+                    )
                 if float(kps[9, 2]) >= kp_conf_thresh and float(kps[10, 2]) >= kp_conf_thresh:
                     w9 = (float(kps[9, 0]) / max(1, frame_w), float(kps[9, 1]) / max(1, frame_h))
                     w10 = (float(kps[10, 0]) / max(1, frame_w), float(kps[10, 1]) / max(1, frame_h))
-                    if math.hypot(w9[0] - w10[0], w9[1] - w10[1]) <= 0.65 * eff_sh:
+                    if math.hypot(w9[0] - w10[0], w9[1] - w10[1]) <= 0.45 * eff_sh:
                         both_wrists_close = True
                         xs_h = [p[0] for p in hands]
                         ys_h = [p[1] for p in hands]
                         if xs_h and ys_h:
                             wrist_hull = (min(xs_h), min(ys_h), max(xs_h), max(ys_h))
-                for h_i in (0, 3, 4):
+                for h_i in (3, 4):
                     if float(kps[h_i, 2]) >= kp_conf_thresh:
                         ear_pts.append(
                             (float(kps[h_i, 0]) / max(1, frame_w), float(kps[h_i, 1]) / max(1, frame_h))
@@ -1038,9 +1116,11 @@ class CameraZoneAnalyzer:
                     "eff_sh": eff_sh,
                     "eff_th": eff_th,
                     "hands": hands,
+                    "raw_wrists": raw_wrists,
                     "ear_pts": ear_pts,
                     "both_wrists_close": both_wrists_close,
                     "wrist_hull": wrist_hull,
+                    "at_workstation": at_workstation,
                 }
             )
 
@@ -1057,15 +1137,17 @@ class CameraZoneAnalyzer:
             for pg in person_geom:
                 eff_sh = pg["eff_sh"]
                 eff_th = pg["eff_th"]
-                pad_x = min(0.060, max(0.018, eff_sh * 0.44))
-                pad_y = min(0.075, max(0.022, eff_th * 0.40))
+                # Tight palm/wrist grip radius prevents nearby desk phones from falsely claiming "in hand"
+                pad_x = min(0.044, max(0.015, eff_sh * 0.32))
+                pad_y = min(0.050, max(0.018, eff_th * 0.26))
 
                 # Ignore dark laptop trackpad false-positives unless wrists are tucked holding phone
                 if inside_laptop and not pg["both_wrists_close"]:
                     continue
 
                 matched_dist: Optional[float] = None
-                for hx, hy in pg["hands"]:
+                pts_src = pg["raw_wrists"] if (pg["at_workstation"] and not pg["both_wrists_close"]) else pg["hands"]
+                for hx, hy in pts_src:
                     if (px1 - pad_x) <= hx <= (px2 + pad_x) and (py1 - pad_y) <= hy <= (py2 + pad_y):
                         d = math.hypot(hx - pcx, hy - pcy)
                         if matched_dist is None or d < matched_dist:
@@ -1073,16 +1155,16 @@ class CameraZoneAnalyzer:
 
                 if matched_dist is None and pg["wrist_hull"] is not None:
                     wx1, wy1, wx2, wy2 = pg["wrist_hull"]
-                    hpad = max(0.025, eff_sh * 0.35)
+                    hpad = min(0.030, max(0.015, eff_sh * 0.25))
                     if (wx1 - hpad) <= pcx <= (wx2 + hpad) and (wy1 - hpad) <= pcy <= (wy2 + hpad):
                         matched_dist = math.hypot((wx1 + wx2) * 0.5 - pcx, (wy1 + wy2) * 0.5 - pcy)
 
-                if matched_dist is None and pg["ear_pts"] and pg["hands"]:
-                    ear_pad = min(0.055, max(0.018, eff_sh * 0.45))
+                if matched_dist is None and pg["ear_pts"] and pg["raw_wrists"]:
+                    ear_pad = min(0.038, max(0.014, eff_sh * 0.30))
                     for ex, ey in pg["ear_pts"]:
                         if (px1 - ear_pad) <= ex <= (px2 + ear_pad) and (py1 - ear_pad) <= ey <= (py2 + ear_pad):
-                            # Confirm at least one hand is raised near head height
-                            if any(hy <= ey + 0.55 * eff_th for _, hy in pg["hands"]):
+                            # Confirm wrist itself is raised beside that ear
+                            if any(math.hypot(wx - ex, wy - ey) <= max(0.05, eff_sh * 0.45) for wx, wy in pg["raw_wrists"]):
                                 matched_dist = math.hypot(ex - pcx, ey - pcy)
                                 break
 
@@ -1097,6 +1179,8 @@ class CameraZoneAnalyzer:
                 item["label"] = "phone (in hand)"
                 phones_by_tid.setdefault(best_tid, []).append(po["bbox_norm"])
             else:
+                if float(po.get("conf", 0.0)) < min_desk_phone_conf:
+                    continue
                 item["state"] = "on_desk"
                 item["owner_tid"] = None
                 item["label"] = "phone (on desk)"
@@ -1161,7 +1245,7 @@ class CameraZoneAnalyzer:
         obj_person_sv = sv.Detections.empty()
         bag_boxes_px: list[np.ndarray] = []
         bag_centers_norm: list[tuple[float, float]] = []
-        obj_cache_ttl = max(2.2, float(thresholds.object_detect_interval_seconds) * 3.0)
+        obj_cache_ttl = max(3.5, float(thresholds.object_detect_interval_seconds) * 3.0)
 
         if detect_result is not None and detect_result.boxes is not None and len(detect_result.boxes) > 0:
             sv_det = sv.Detections.from_ultralytics(detect_result)
@@ -1204,23 +1288,52 @@ class CameraZoneAnalyzer:
                     )
                 return items
 
-            laptop_objs = _extract_objs((63,), 0.24, "laptop")
-            raw_monitor_objs = _extract_objs((62,), 0.26, "monitor")
+            kb_mouse_objs = self._dedup_object_list(
+                _extract_objs((64, 66), 0.22, "keyboard_mouse"),
+                iou_thresh=0.35,
+                contain_thresh=0.65,
+            )
+            raw_laptop_objs = self._dedup_object_list(
+                _extract_objs((63,), 0.40, "laptop"),
+                iou_thresh=0.25,
+                contain_thresh=0.55,
+            )
+            # Suppress black mechanical keyboard / desk-mat hallucinations misclassified as laptop
+            laptop_objs = [
+                lo
+                for lo in raw_laptop_objs
+                if not (
+                    lo["conf"] < 0.60
+                    and any(self._norm_box_iou(lo["bbox_norm"], ko["bbox_norm"]) >= 0.45 for ko in kb_mouse_objs)
+                )
+            ]
+            raw_monitor_objs = self._dedup_object_list(
+                _extract_objs((62,), 0.30, "monitor"),
+                iou_thresh=0.25,
+                contain_thresh=0.55,
+            )
             # Suppress monitor ghost if it heavily overlaps an already-detected laptop screen
             monitor_objs = [
                 mo
                 for mo in raw_monitor_objs
-                if not any(self._norm_box_iou(mo["bbox_norm"], lo["bbox_norm"]) >= 0.55 for lo in laptop_objs)
+                if not any(self._norm_box_iou(mo["bbox_norm"], lo["bbox_norm"]) >= 0.50 for lo in laptop_objs)
             ]
             phone_objs = self._dedup_object_list(
-                _extract_objs((67,), max(0.12, float(thresholds.phone_confidence)), "phone"),
+                _extract_objs((67,), max(0.20, float(thresholds.phone_confidence)), "phone"),
                 iou_thresh=0.25,
-                contain_thresh=0.60,
+                contain_thresh=0.55,
             )
-            bottle_objs = _extract_objs((39,), 0.24, "bottle")
-            bag_objs = _extract_objs(tuple(BAG_CLASS_IDS), 0.22, "bag")
-            kb_mouse_objs = _extract_objs((64, 66), 0.22, "keyboard_mouse")
-            book_objs = _extract_objs((73,), 0.22, "book")
+            bottle_objs = self._dedup_object_list(
+                _extract_objs((39,), 0.28, "bottle"),
+                iou_thresh=0.25,
+                contain_thresh=0.55,
+            )
+            bag_objs = self._dedup_object_list(
+                _extract_objs(tuple(BAG_CLASS_IDS), 0.25, "bag"),
+                iou_thresh=0.25,
+                contain_thresh=0.55,
+            )
+            book_objs = _extract_objs((73,), 0.25, "book")
             dishware_objs = _extract_objs(tuple(DISHWARE_CLASS_IDS), float(thresholds.object_confidence), "dishware")
 
             self._cached_objects = {
@@ -1557,8 +1670,15 @@ class CameraZoneAnalyzer:
 
         # Optional Hand/Lap ROI Phone Booster (native resolution crop, <=2 candidate tracks/cycle)
         if phone_roi_fn is not None and thresholds.enable_hand_phone_roi and tracked_persons:
-            resolved_pre, pre_by_tid = self._resolve_phones_in_hand_vs_desk(
-                phone_objs_live, tracked_persons, laptop_boxes_norm, frame_w, frame_h
+            _, pre_by_tid = self._resolve_phones_in_hand_vs_desk(
+                phone_objs_live,
+                tracked_persons,
+                laptop_boxes_norm,
+                keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
+                frame_w=frame_w,
+                frame_h=frame_h,
+                kp_conf_thresh=min(0.25, thresholds.pose_confidence),
+                min_desk_phone_conf=max(0.34, float(thresholds.phone_confidence)),
             )
             candidates_roi: list[tuple[int, tuple[float, float, float, float]]] = []
             for tid, bbox, kps in tracked_persons:
@@ -1602,14 +1722,25 @@ class CameraZoneAnalyzer:
                 phone_objs_live = self._dedup_object_list(phone_objs_live, iou_thresh=0.25, contain_thresh=0.60)
                 self._cached_objects["phone"] = list(phone_objs_live)
 
+        # Reject hair-clutcher / earring / cheek false-phone detections inside head region with no wrist there
+        phone_objs_live = self._filter_head_phone_ghosts(
+            phone_objs_live,
+            tracked_persons,
+            frame_w=frame_w,
+            frame_h=frame_h,
+            kp_conf_thresh=min(0.25, thresholds.pose_confidence),
+        )
+
         # Geometric phone (in hand) vs phone (on desk) resolution for EVERY frame
         resolved_phone_objs, person_phones_in_hand = self._resolve_phones_in_hand_vs_desk(
             phone_objs_live,
             tracked_persons,
             laptop_boxes_norm,
-            frame_w,
-            frame_h,
+            keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
+            frame_w=frame_w,
+            frame_h=frame_h,
             kp_conf_thresh=min(0.25, thresholds.pose_confidence),
+            min_desk_phone_conf=max(0.34, float(thresholds.phone_confidence)),
         )
         phone_boxes_norm = [p["bbox_norm"] for p in resolved_phone_objs]
         self.last_overlay_objects = (
@@ -1691,7 +1822,7 @@ class CameraZoneAnalyzer:
             action_eval = None
             standing_predicted = False
             tid_phone_in_hand = bool(person_phones_in_hand.get(tid))
-            tid_phone_boxes = person_phones_in_hand.get(tid) or phone_boxes_norm
+            tid_phone_boxes = person_phones_in_hand.get(tid) or []
             if not in_walkway and kps is not None and len(kps) >= 13:
                 kps_norm_arr = np.column_stack(
                     [

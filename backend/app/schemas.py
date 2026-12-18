@@ -80,11 +80,11 @@ class SystemSettingsBase(BaseModel):
     clutter_alert_seconds: float = Field(default=600.0, ge=15.0, le=3600.0)
     clutter_confidence: float = Field(default=0.28, ge=0.10, le=0.85)
     clutter_scan_interval_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
-    object_detect_model: str = Field(default="yolo11s", pattern="^(yolo11s|yolo11n)$")
+    object_detect_model: str = Field(default="yolo11m", pattern="^(yolo11m|yolo11s|yolo11n)$")
     object_detect_imgsz: int = Field(default=640, ge=320, le=1280)
-    object_detect_interval_seconds: float = Field(default=0.75, ge=0.2, le=5.0)
-    phone_confidence: float = Field(default=0.18, ge=0.10, le=0.65)
-    enable_hand_phone_roi: bool = True
+    object_detect_interval_seconds: float = Field(default=1.25, ge=0.2, le=5.0)
+    phone_confidence: float = Field(default=0.22, ge=0.10, le=0.65)
+    enable_hand_phone_roi: bool = False
     show_object_boxes: bool = True
     phone_hold_grace_seconds: float = Field(default=1.5, ge=0.3, le=5.0)
     overlay_font_scale: float = Field(default=1.0, ge=0.7, le=1.8)
@@ -153,7 +153,7 @@ class SystemSettingsUpdate(BaseModel):
     clutter_alert_seconds: Optional[float] = Field(default=None, ge=15.0, le=3600.0)
     clutter_confidence: Optional[float] = Field(default=None, ge=0.10, le=0.85)
     clutter_scan_interval_seconds: Optional[float] = Field(default=None, ge=2.0, le=60.0)
-    object_detect_model: Optional[str] = Field(default=None, pattern="^(yolo11s|yolo11n)$")
+    object_detect_model: Optional[str] = Field(default=None, pattern="^(yolo11m|yolo11s|yolo11n)$")
     object_detect_imgsz: Optional[int] = Field(default=None, ge=320, le=1280)
     object_detect_interval_seconds: Optional[float] = Field(default=None, ge=0.2, le=5.0)
     phone_confidence: Optional[float] = Field(default=None, ge=0.10, le=0.65)

@@ -2130,11 +2130,13 @@ def test_vid_1240_16b_live2_pure_face_and_accurate_actions():
     assert any("Sit" in v for v in labels_1240), f"Expected Sit in {labels_1240}"
     assert not any("Stretch" in v for v in labels_1240), f"False Stretching in {labels_1240}"
 
-    # 2. vid_16_b_f0133: Phone user detected as Phone; desk worker as Sitting (not Grooming)
+    # 2. vid_16_b_f0133: Zero false Grooming/Stretching; chin-resting worker reads Laptop Work (no empty-handed On Phone!)
     img_16b = cv2.imread(str(f_16b))
+    det_m_path = models_dir / ("yolo11m.pt" if (models_dir / "yolo11m.pt").exists() else "yolo11s.pt")
+    det_m = YOLO(str(det_m_path))
     analyzer2 = CameraZoneAnalyzer(camera_id=902)
     pose_16b = pose.predict(img_16b, imgsz=640, conf=cfg.pose_confidence, verbose=False)[0]
-    det_16b = det.predict(img_16b, imgsz=640, conf=0.15, verbose=False)[0]
+    det_16b = det_m.predict(img_16b, imgsz=640, conf=0.22, verbose=False)[0]
     for idx in range(3):
         analyzer2.process_frame(
             frame_shape=img_16b.shape[:2],
@@ -2144,7 +2146,7 @@ def test_vid_1240_16b_live2_pure_face_and_accurate_actions():
             now=200.0 + idx * 0.25,
         )
     labels_16b = [p["action_label"] for p in analyzer2.last_overlay_persons]
-    assert any("Phone" in v for v in labels_16b), f"Expected Phone in {labels_16b}"
+    assert any("Laptop Work" in v for v in labels_16b), f"Expected Laptop Work in {labels_16b}"
     assert not any("Grooming" in v for v in labels_16b), f"False Grooming in {labels_16b}"
 
     # 3. live_check_2: No phantom track on empty beanbag at top-center (cx~0.44, cy~0.10)
@@ -2230,7 +2232,7 @@ def test_insightface_sub1s_doorway_and_bdf2e433_accuracy():
 
     img_bdf = cv2.imread(str(bdf_path))
     pose = YOLO(str(models_dir / "yolo11n-pose.pt"))
-    det = YOLO(str(models_dir / "yolo11n.pt"))
+    det = YOLO(str(models_dir / ("yolo11m.pt" if (models_dir / "yolo11m.pt").exists() else "yolo11s.pt")))
 
     # Enroll Meethanshu from top-right desk crop of live_check_2 + cal_img, and Sunil from emp2 crops
     live2_path = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\sunil_dbg\live_check_2.jpg")
@@ -2262,7 +2264,7 @@ def test_insightface_sub1s_doorway_and_bdf2e433_accuracy():
         face_min_pixel_size=14.0,
     )
     rp = pose.predict(img_bdf, imgsz=640, conf=cfg.pose_confidence, verbose=False)[0]
-    dr = det.predict(img_bdf, imgsz=640, conf=0.15, verbose=False)[0]
+    dr = det.predict(img_bdf, imgsz=640, conf=0.22, verbose=False)[0]
     t_norms = []
     t_kps = {}
     for idx_t, (bx, kp) in enumerate(zip(rp.boxes.xyxy.cpu().numpy(), rp.keypoints.data.cpu().numpy()), start=1):
@@ -2840,7 +2842,12 @@ def test_cached_objects_phone_in_hand_vs_desk_monitor_work_and_hud_overlay():
     assert rendered_hd.shape == hd_bgr.shape
     assert int(np.sum(rendered_hd)) > int(np.sum(rendered))
 
-    # Verify duplicate phone box NMS suppresses overlapping phone detections cleanly
+    # Verify show_object_boxes=False renders cleanly (people & zones only, hiding object boxes)
+    rendered_no_obj = analyzer.render_overlay_on_frame(blank_bgr, show_object_boxes=False, font_scale_mult=1.0)
+    assert rendered_no_obj.shape == blank_bgr.shape
+    assert int(np.sum(rendered_no_obj)) < int(np.sum(rendered))
+
+    # Verify duplicate object NMS suppresses overlapping detections cleanly
     deduped = CameraZoneAnalyzer._dedup_object_list(
         [
             {"category": "phone", "conf": 0.71, "bbox_norm": (0.60, 0.80, 0.66, 0.88)},
@@ -2850,21 +2857,47 @@ def test_cached_objects_phone_in_hand_vs_desk_monitor_work_and_hud_overlay():
     assert len(deduped) == 1
     assert abs(deduped[0]["conf"] - 0.71) < 1e-6
 
-    # Optional real-image E2E validation on user's actual office CCTV photo if available on host
+    # Verify head/hair-clutcher false-phone rejection + keyboard-as-laptop suppression + empty-handed chin rest
+    an_clean = CameraZoneAnalyzer(camera_id=101)
+    kp_chin = np.array(_seated_kp(320, 180, hands_close=False), dtype=np.float32)
+    # Wrist resting casually under chin (not beside ear) with ZERO phone detected
+    kp_chin[9] = [315.0, 148.0, 0.90]
+    kp_chin[7] = [292.0, 195.0, 0.90]
+    pose_girl = _make_pose_result([[260, 100, 380, 275]], [kp_chin], [0.89])
+    det_halluc = _make_det_result(
+        [
+            [328, 108, 344, 126],  # Hair-clutcher/ear false phone inside girl's head (no wrist touching ear!)
+            [270, 195, 360, 250],  # Black mechanical keyboard (COCO 66)
+            [268, 192, 364, 255],  # False laptop (COCO 63, conf 0.34) overlapping keyboard -> suppressed!
+            [400, 200, 480, 260],  # Real laptop (COCO 63, conf 0.82)
+            [404, 205, 476, 256],  # Duplicate overlapping laptop (conf 0.45) -> NMS suppressed!
+        ],
+        [67, 66, 63, 63, 63],
+        [0.39, 0.58, 0.45, 0.82, 0.48],
+    )
+    det_halluc.names.update({63: "laptop", 66: "keyboard", 67: "cell phone"})
+    an_clean.process_frame((fh, fw), pose_girl, det_halluc, th, now=3100.0, frame_gray=gray)
+    clean_sum = an_clean.get_live_monitor_summary(now=3100.0)
+    assert clean_sum["object_counts"]["phones"] == 0, f"Hair clutcher leaked: {an_clean.last_overlay_objects}"
+    assert clean_sum["object_counts"]["laptops"] == 1, f"Duplicate/keyboard laptops leaked: {an_clean.last_overlay_objects}"
+    assert clean_sum["persons"][0]["on_phone"] is False
+
+    # Optional real-image E2E validation on user's actual office CCTV photo with yolo11m (or yolo11s)
     office_photo = Path(
         r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\.user_uploaded\media_1797501919275_887fe900.jpg"
     )
-    yolo11s_pt = Path("vision-engine/models/yolo11s.pt")
+    yolo11m_pt = Path("vision-engine/models/yolo11m.pt")
+    det_pt = yolo11m_pt if yolo11m_pt.exists() else Path("vision-engine/models/yolo11s.pt")
     pose_pt = Path("vision-engine/models/yolo11n-pose.pt")
-    if office_photo.exists() and yolo11s_pt.exists() and pose_pt.exists():
+    if office_photo.exists() and det_pt.exists() and pose_pt.exists():
         import cv2
         from ultralytics import YOLO
 
         img = cv2.imread(str(office_photo))
-        m_det = YOLO(str(yolo11s_pt))
+        m_det = YOLO(str(det_pt))
         m_pose = YOLO(str(pose_pt))
         r_pose = m_pose.predict(img, imgsz=480, conf=0.25, verbose=False)[0]
-        r_det = m_det.predict(img, imgsz=640, conf=0.18, verbose=False)[0]
+        r_det = m_det.predict(img, imgsz=640, conf=0.25, verbose=False)[0]
         real_an = CameraZoneAnalyzer(camera_id=100)
         real_an.process_frame(
             (img.shape[0], img.shape[1]),

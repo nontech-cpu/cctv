@@ -647,20 +647,21 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                       Object Detection Model
                     </label>
                     <select
-                      value={form.object_detect_model || "yolo11s"}
+                      value={form.object_detect_model || "yolo11m"}
                       onChange={(e) =>
                         setForm((prev) =>
                           prev
                             ? {
                                 ...prev,
-                                object_detect_model: e.target.value as "yolo11s" | "yolo11n",
+                                object_detect_model: e.target.value as "yolo11m" | "yolo11s" | "yolo11n",
                               }
                             : prev
                         )
                       }
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
                     >
-                      <option value="yolo11s">YOLO11s (High Phone/Monitor/Laptop Accuracy — Recommended)</option>
+                      <option value="yolo11m">YOLO11m (Best Phone/Monitor/Laptop Precision — Recommended)</option>
+                      <option value="yolo11s">YOLO11s (Balanced Speed &amp; Accuracy)</option>
                       <option value="yolo11n">YOLO11n (Ultra-Light Low-End CPU)</option>
                     </select>
                     <p className="text-[11px] text-slate-500">
@@ -677,13 +678,13 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                     "Object Scan Interval (s)",
                     "object_detect_interval_seconds",
                     "0.1",
-                    "How often workspace objects refresh & stay cached across pose frames (default 0.75s)"
+                    "Background async refresh interval for objects without slowing Pose FPS (default 1.25s)"
                   )}
                   {numField(
                     "Phone Detection Confidence",
                     "phone_confidence",
                     "0.02",
-                    "Sensitivity for small phones in hand or on desk (default 0.18)"
+                    "Minimum confidence for phones in hand (default 0.22; unattached desk phones require >= 0.34)"
                   )}
                   {numField(
                     "Phone Hold Grace (s)",

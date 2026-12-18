@@ -69,7 +69,7 @@ export interface SystemSettings {
   clutter_alert_seconds: number;
   clutter_confidence: number;
   clutter_scan_interval_seconds: number;
-  object_detect_model: "yolo11s" | "yolo11n";
+  object_detect_model: "yolo11m" | "yolo11s" | "yolo11n";
   object_detect_imgsz: number;
   object_detect_interval_seconds: number;
   phone_confidence: number;

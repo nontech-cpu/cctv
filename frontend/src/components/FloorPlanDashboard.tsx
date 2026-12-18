@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   Bell,
+  Box,
   CheckCircle2,
   Clock,
   Coffee,
@@ -137,6 +138,8 @@ export function FloorPlanDashboard({
   const [liveModalOpen, setLiveModalOpen] = useState(false);
   const [liveCamId, setLiveCamId] = useState<number | null>(null);
   const [showOverlay, setShowOverlay] = useState(true);
+  const [showObjectBoxes, setShowObjectBoxes] = useState(true);
+  const [togglingObjects, setTogglingObjects] = useState(false);
   const [streamKey, setStreamKey] = useState(() => Date.now());
   const [streamError, setStreamError] = useState(false);
   const [streamStalled, setStreamStalled] = useState(false);
@@ -183,6 +186,10 @@ export function FloorPlanDashboard({
     lastProgressAtRef.current = Date.now();
     setStreamError(false);
     setStreamStalled(false);
+    void api
+      .getSettings()
+      .then((s) => setShowObjectBoxes(Boolean(s.show_object_boxes)))
+      .catch(() => {});
     setStreamKey(Date.now());
     setLiveModalOpen(true);
   };
@@ -732,6 +739,30 @@ export function FloorPlanDashboard({
                 </button>
                 <button
                   type="button"
+                  disabled={togglingObjects || !showOverlay}
+                  onClick={async () => {
+                    const nextVal = !showObjectBoxes;
+                    setShowObjectBoxes(nextVal);
+                    setTogglingObjects(true);
+                    try {
+                      await api.updateSettings({ show_object_boxes: nextVal });
+                      reconnectLiveStream();
+                    } finally {
+                      setTogglingObjects(false);
+                    }
+                  }}
+                  title="ON: show laptop, monitor, phone, bottle & bag boxes. OFF: show only people & their activities."
+                  className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 ${
+                    showObjectBoxes && showOverlay
+                      ? "border-purple-500/60 bg-purple-600/90 text-white hover:bg-purple-500"
+                      : "border-slate-700 bg-slate-800 text-slate-300 hover:text-white"
+                  }`}
+                >
+                  <Box className="h-3.5 w-3.5" />
+                  Object Boxes: {showObjectBoxes ? "ON" : "OFF"}
+                </button>
+                <button
+                  type="button"
                   onClick={reconnectLiveStream}
                   className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
                   title="Reconnect Live Stream"
@@ -830,40 +861,42 @@ export function FloorPlanDashboard({
               const personCards = mon?.persons ?? [];
               return (
                 <div className="border-t border-slate-800 bg-slate-950/95 px-4 py-2 space-y-2">
-                  <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-purple-500/45 bg-purple-500/10 px-3 py-1 text-purple-200">
-                      <span className="h-2 w-2 rounded-full bg-purple-400" />
-                      Laptops {inv.laptops}
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/45 bg-amber-500/10 px-3 py-1 text-amber-200">
-                      <span className="h-2 w-2 rounded-full bg-amber-400" />
-                      Monitors {inv.monitors}
-                    </span>
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 ${
-                        inv.phones_in_hand > 0
-                          ? "border-rose-500/70 bg-rose-500/20 text-rose-200"
-                          : "border-rose-500/40 bg-rose-500/10 text-rose-200"
-                      }`}
-                      title={`In hand: ${inv.phones_in_hand} | On desk: ${inv.phones_on_desk}`}
-                    >
-                      <span className="h-2 w-2 rounded-full bg-rose-400" />
-                      Phones {inv.phones}
-                      {inv.phones_in_hand > 0 && (
-                        <span className="text-[10px] font-bold text-rose-300">
-                          ({inv.phones_in_hand} in hand)
-                        </span>
-                      )}
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/45 bg-sky-500/10 px-3 py-1 text-sky-200">
-                      <span className="h-2 w-2 rounded-full bg-sky-400" />
-                      Bottles {inv.bottles}
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-600/60 bg-slate-800/60 px-3 py-1 text-slate-200">
-                      <span className="h-2 w-2 rounded-full bg-slate-400" />
-                      Bags {inv.bags}
-                    </span>
-                  </div>
+                  {showObjectBoxes && (
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-purple-500/45 bg-purple-500/10 px-3 py-1 text-purple-200">
+                        <span className="h-2 w-2 rounded-full bg-purple-400" />
+                        Laptops {inv.laptops}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/45 bg-amber-500/10 px-3 py-1 text-amber-200">
+                        <span className="h-2 w-2 rounded-full bg-amber-400" />
+                        Monitors {inv.monitors}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 ${
+                          inv.phones_in_hand > 0
+                            ? "border-rose-500/70 bg-rose-500/20 text-rose-200"
+                            : "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                        }`}
+                        title={`In hand: ${inv.phones_in_hand} | On desk: ${inv.phones_on_desk}`}
+                      >
+                        <span className="h-2 w-2 rounded-full bg-rose-400" />
+                        Phones {inv.phones}
+                        {inv.phones_in_hand > 0 && (
+                          <span className="text-[10px] font-bold text-rose-300">
+                            ({inv.phones_in_hand} in hand)
+                          </span>
+                        )}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/45 bg-sky-500/10 px-3 py-1 text-sky-200">
+                        <span className="h-2 w-2 rounded-full bg-sky-400" />
+                        Bottles {inv.bottles}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-600/60 bg-slate-800/60 px-3 py-1 text-slate-200">
+                        <span className="h-2 w-2 rounded-full bg-slate-400" />
+                        Bags {inv.bags}
+                      </span>
+                    </div>
+                  )}
 
                   {deskCards.length > 0 ? (
                     <div className="grid max-h-40 grid-cols-2 gap-2 overflow-y-auto pr-1 sm:grid-cols-3 lg:grid-cols-4">

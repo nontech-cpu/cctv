@@ -202,14 +202,21 @@ class AdaptiveModelManager:
 
         return cached_ov_dir
 
+    @staticmethod
+    def _normalize_object_model_name(name: str) -> str:
+        val = str(name or "").strip().lower()
+        if val in {"yolo11m", "yolo11s", "yolo11n"}:
+            return val
+        return "yolo11m"
+
     def load_models(
         self,
         imgsz: int = 640,
-        object_model_name: str = "yolo11s",
+        object_model_name: str = "yolo11m",
         object_imgsz: Optional[int] = None,
     ) -> None:
         """Load pose and object detection models for the target inference resolutions."""
-        obj_name = "yolo11n" if str(object_model_name or "").strip().lower() == "yolo11n" else "yolo11s"
+        obj_name = self._normalize_object_model_name(object_model_name)
         obj_sz = int(object_imgsz) if object_imgsz is not None else max(640, int(imgsz))
         if (
             self.pose_model is not None
@@ -258,9 +265,9 @@ class AdaptiveModelManager:
             self.profile.use_fp16,
         )
 
-    def get_phone_roi_model(self, model_name: str = "yolo11s", imgsz: int = 320) -> Any:
-        """Lazy-load cached small-crop object detector for high-recall hand/lap phone verification."""
-        obj_name = "yolo11n" if str(model_name or "").strip().lower() == "yolo11n" else "yolo11s"
+    def get_phone_roi_model(self, model_name: str = "yolo11m", imgsz: int = 320) -> Any:
+        """Lazy-load cached small-crop object detector for optional hand/lap phone verification."""
+        obj_name = self._normalize_object_model_name(model_name)
         key = (obj_name, int(imgsz))
         cached = self._phone_roi_models.get(key)
         if cached is not None:

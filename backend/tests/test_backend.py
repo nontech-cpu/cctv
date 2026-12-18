@@ -569,10 +569,11 @@ def test_object_monitoring_settings_and_camera_monitor_summary_relay():
     """Verify object monitoring settings CRUD and live camera monitor telemetry relay."""
     with TestClient(app) as client:
         s0 = client.get("/api/settings").json()
-        assert s0["object_detect_model"] == "yolo11s"
+        assert s0["object_detect_model"] == "yolo11m"
         assert s0["object_detect_imgsz"] == 640
-        assert abs(s0["object_detect_interval_seconds"] - 0.75) < 1e-6
-        assert s0["enable_hand_phone_roi"] is True
+        assert abs(s0["object_detect_interval_seconds"] - 1.25) < 1e-6
+        assert abs(s0["phone_confidence"] - 0.22) < 1e-6
+        assert s0["enable_hand_phone_roi"] is False
         assert s0["show_object_boxes"] is True
         assert abs(s0["overlay_font_scale"] - 1.0) < 1e-6
 
@@ -585,12 +586,14 @@ def test_object_monitoring_settings_and_camera_monitor_summary_relay():
                 "phone_confidence": 0.20,
                 "phone_hold_grace_seconds": 2.0,
                 "overlay_font_scale": 1.3,
+                "show_object_boxes": False,
             },
         )
         assert upd.status_code == 200
         body = upd.json()
         assert body["object_detect_model"] == "yolo11n"
         assert body["object_detect_imgsz"] == 800
+        assert body["show_object_boxes"] is False
         assert abs(body["phone_hold_grace_seconds"] - 2.0) < 1e-6
         assert abs(body["overlay_font_scale"] - 1.3) < 1e-6
 

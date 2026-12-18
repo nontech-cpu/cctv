@@ -335,6 +335,23 @@ class ActionSequenceClassifier:
         true_overhead_above_head = bool(
             curr[w_idx, 2] >= conf_th and curr[w_idx, 1] < min_head_y - 0.30 * eff_torso_h
         )
+        strict_ear_call = False
+        if (
+            not high_above_head
+            and not inside_hair_crown
+            and curr[w_idx, 2] >= conf_th
+            and curr[sh_idx, 2] >= conf_th
+            and curr[w_idx, 1] <= float(curr[sh_idx, 1]) - 0.04 * eff_torso_h
+            and (forearm_tucked_to_head or not elbow_visible or float(curr[e_idx, 1]) >= float(curr[sh_idx, 1]) - 0.04 * eff_torso_h)
+        ):
+            ear_pts_only = [curr[i, :2] for i in (3, 4) if curr[i, 2] >= 0.25]
+            if ear_pts_only:
+                ear_dist_ratio = min(float(np.linalg.norm(curr[w_idx, :2] - ep)) for ep in ear_pts_only) / eff_sh_w
+                max_ear_y = max(float(ep[1]) for ep in ear_pts_only)
+                # Strict ear-call: wrist pressed tightly beside ear/temple (above cheek/chin)
+                if ear_dist_ratio <= min(0.44, float(ear_phone_clearance_ratio)) and float(curr[w_idx, 1]) <= max_ear_y + 0.35 * head_h:
+                    strict_ear_call = True
+
         in_ear_phone_zone = bool(
             not high_above_head
             and not inside_hair_crown
@@ -470,8 +487,9 @@ class ActionSequenceClassifier:
             min(0.045, max(0.016, eff_sh_w * 0.35)),
         )
 
-        # Detect two-hand texting/holding phone close together in front of chest/lap (vs wide keyboard typing)
+        # Detect tight two-hand phone cupping (narrow <= 0.36 shoulder width, empty-handed) vs loose folded hands
         both_wrists_close = False
+        both_wrists_tight_cup = False
         mean_wrist_y = sh_mid_y + eff_torso_h
         if curr[9, 2] >= conf_th and curr[10, 2] >= conf_th:
             w_dist = float(np.linalg.norm(curr[9, :2] - curr[10, :2]))
@@ -481,17 +499,19 @@ class ActionSequenceClassifier:
                 and (curr[8, 2] < conf_th or curr[8, 1] > curr[6, 1] + 0.12 * eff_torso_h)
             )
             if (
-                w_dist <= 0.52 * eff_sh_w
+                w_dist <= 0.48 * eff_sh_w
                 and elbows_tucked
                 and mean_wrist_y >= (sh_mid_y + 0.08 * eff_torso_h)
-                and mean_wrist_y <= (sh_mid_y + 1.05 * eff_torso_h)
+                and mean_wrist_y <= (sh_mid_y + 1.00 * eff_torso_h)
             ):
                 both_wrists_close = True
+                if w_dist <= 0.46 * eff_sh_w and mean_wrist_y <= (sh_mid_y + 0.85 * eff_torso_h):
+                    both_wrists_tight_cup = True
 
         holding_phone = bool(phone_in_hand_confirmed)
         if not holding_phone and phone_boxes_norm:
-            pad_x = min(0.065, max(0.018, eff_sh_w * 0.42))
-            pad_y = min(0.095, max(0.022, eff_torso_h * 0.45)) if not at_any_workstation else min(0.07, max(0.020, eff_torso_h * 0.35))
+            pad_x = min(0.045, max(0.015, eff_sh_w * 0.30))
+            pad_y = min(0.055, max(0.018, eff_torso_h * 0.28)) if not at_any_workstation else min(0.040, max(0.015, eff_torso_h * 0.22))
             for px1, py1, px2, py2 in phone_boxes_norm:
                 pcx, pcy = (px1 + px2) * 0.5, (py1 + py2) * 0.5
                 inside_laptop = bool(
@@ -511,7 +531,10 @@ class ActionSequenceClassifier:
                 if holding_phone:
                     break
 
-        two_hand_phone_posture = bool(both_wrists_close and looking_down and (holding_phone or not at_any_workstation))
+        two_hand_phone_posture = bool(
+            (both_wrists_close and holding_phone)
+            or (both_wrists_tight_cup and looking_down and not at_any_workstation and not near_book_or_notes)
+        )
 
         # --- Layer 2: 5-Class ONNX Temporal Sequence Classifier ---
         raw_logits = self.predict_logits(arr)
@@ -597,15 +620,7 @@ class ActionSequenceClassifier:
             and (
                 holding_phone
                 or two_hand_phone_posture
-                or in_ear_phone_zone
-                or (
-                    predicted_class == "grooming_or_phone"
-                    and (l_up_sh or r_up_sh)
-                    and not inside_hair_crown
-                    and not elbow_lifted
-                    and min_head_dist_ratio is not None
-                    and min_head_dist_ratio < float(ear_phone_clearance_ratio)
-                )
+                or strict_ear_call
             )
         )
         active_grooming = bool(

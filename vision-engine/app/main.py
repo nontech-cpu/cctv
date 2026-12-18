@@ -107,6 +107,8 @@ class VisionEngineService:
         self._last_identities: dict[int, dict[int, dict[str, Any]]] = {}
         self._face_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="face-rec")
         self._face_futures: dict[int, Future] = {}
+        self._object_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="obj-det")
+        self._object_futures: dict[int, Future] = {}
         self._enrolled_employees_cache: list[dict[str, Any]] = []
         self.zone_states: dict[int, str] = {}
         self._live_stream_prefs: dict[int, dict[str, Any]] = {}
@@ -193,11 +195,11 @@ class VisionEngineService:
             clutter_alert_seconds=float(s.get("clutter_alert_seconds", 600.0)),
             clutter_confidence=float(s.get("clutter_confidence", 0.28)),
             clutter_scan_interval_seconds=float(s.get("clutter_scan_interval_seconds", 12.0)),
-            object_detect_model=str(s.get("object_detect_model", "yolo11s") or "yolo11s"),
+            object_detect_model=str(s.get("object_detect_model", "yolo11m") or "yolo11m"),
             object_detect_imgsz=int(s.get("object_detect_imgsz", 640)),
-            object_detect_interval_seconds=float(s.get("object_detect_interval_seconds", 0.75)),
-            phone_confidence=float(s.get("phone_confidence", 0.18)),
-            enable_hand_phone_roi=bool(s.get("enable_hand_phone_roi", True)),
+            object_detect_interval_seconds=float(s.get("object_detect_interval_seconds", 1.25)),
+            phone_confidence=float(s.get("phone_confidence", 0.22)),
+            enable_hand_phone_roi=bool(s.get("enable_hand_phone_roi", False)),
             show_object_boxes=bool(s.get("show_object_boxes", True)),
             phone_hold_grace_seconds=float(s.get("phone_hold_grace_seconds", 1.5)),
             overlay_font_scale=float(s.get("overlay_font_scale", 1.0)),
@@ -592,24 +594,35 @@ class VisionEngineService:
                 with self._config_lock:
                     analyzer = self.analyzers.get(cid)
                 det_interval = max(
-                    0.2,
+                    0.35,
                     min(
                         float(thresholds.object_detect_interval_seconds),
                         float(thresholds.dishware_interval_seconds),
                     ),
                 )
+                immediate_check = bool(
+                    analyzer is not None
+                    and analyzer.wants_immediate_dishware_check(
+                        now, grace_seconds=thresholds.vacate_grace_seconds
+                    )
+                )
                 need_det = (
                     (cid not in last_det_run)
                     or ((now - last_det_run[cid]) >= det_interval)
-                    or (
-                        analyzer is not None
-                        and analyzer.wants_immediate_dishware_check(
-                            now, grace_seconds=thresholds.vacate_grace_seconds
-                        )
-                    )
+                    or immediate_check
                 )
 
+                # Harvest completed async object detection result without ever stalling Pose/ByteTrack FPS
+                det_res = None
                 det_frame_shape: Optional[tuple[int, int]] = None
+                pending_obj = self._object_futures.get(cid)
+                if pending_obj is not None and pending_obj.done():
+                    self._object_futures.pop(cid, None)
+                    try:
+                        det_res, det_frame_shape = pending_obj.result()
+                    except Exception as exc:
+                        logger.debug("Async object detection failed for cam %d: %s", cid, exc)
+
                 t0 = time.perf_counter()
                 with self._infer_lock:
                     pose_results = self.model_manager.pose_model.predict(
@@ -620,19 +633,41 @@ class VisionEngineService:
                         half=self.model_manager.profile.use_fp16,
                         verbose=False,
                     )
-                    det_results = None
-                    if need_det:
+
+                if need_det and cid not in self._object_futures:
+                    det_model_snap = self.model_manager.detect_model
+                    if det_model_snap is not None:
                         det_in = _resize_for_inference(frame, int(thresholds.object_detect_imgsz))
                         det_in = _enhance_low_light_clahe(det_in, only_if_dark=True)
-                        det_frame_shape = (det_in.shape[0], det_in.shape[1])
-                        det_results = self.model_manager.detect_model.predict(
-                            det_in,
-                            imgsz=int(thresholds.object_detect_imgsz),
-                            conf=min(float(thresholds.phone_confidence), float(thresholds.object_confidence), 0.18),
-                            device=self.model_manager.profile.device,
-                            half=self.model_manager.profile.use_fp16,
-                            verbose=False,
+                        det_sz = int(thresholds.object_detect_imgsz)
+                        det_conf = min(
+                            float(thresholds.phone_confidence),
+                            float(thresholds.object_confidence),
+                            0.28,
                         )
+                        dev_snap = self.model_manager.profile.device
+                        half_snap = self.model_manager.profile.use_fp16
+
+                        def _run_obj_job(
+                            dm=det_model_snap,
+                            dimg=det_in,
+                            dsz=det_sz,
+                            dcf=det_conf,
+                            dv=dev_snap,
+                            hf=half_snap,
+                        ) -> tuple[Any, tuple[int, int]]:
+                            with self._infer_lock:
+                                r_list = dm.predict(
+                                    dimg,
+                                    imgsz=dsz,
+                                    conf=dcf,
+                                    device=dv,
+                                    half=hf,
+                                    verbose=False,
+                                )
+                            return (r_list[0] if r_list else None), (dimg.shape[0], dimg.shape[1])
+
+                        self._object_futures[cid] = self._object_executor.submit(_run_obj_job)
                         last_det_run[cid] = now
 
                 clutter_boxes: Optional[list[dict[str, Any]]] = None
@@ -679,7 +714,6 @@ class VisionEngineService:
                 )
 
                 pose_res = pose_results[0] if pose_results else None
-                det_res = det_results[0] if det_results else None
 
                 def _extract_zone_crop_bounds(zone_points: list[list[float]]) -> Optional[tuple[int, int, int, int]]:
                     if not zone_points:
@@ -870,7 +904,7 @@ class VisionEngineService:
                             r_list = roi_model.predict(
                                 crop,
                                 imgsz=320,
-                                conf=max(0.12, float(thresholds.phone_confidence)),
+                                conf=max(0.24, float(thresholds.phone_confidence)),
                                 classes=[67],
                                 device=self.model_manager.profile.device,
                                 half=self.model_manager.profile.use_fp16,
@@ -915,7 +949,7 @@ class VisionEngineService:
                     track_identities=prev_identities,
                     clutter_boxes=clutter_boxes,
                     det_frame_shape=det_frame_shape,
-                    phone_roi_fn=_hand_phone_roi_lookup if (need_det and thresholds.enable_hand_phone_roi) else None,
+                    phone_roi_fn=_hand_phone_roi_lookup if (det_res is not None and thresholds.enable_hand_phone_roi) else None,
                 )
 
                 attendance_observations: list[dict[str, Any]] = []
@@ -1142,16 +1176,17 @@ class VisionEngineService:
                 if frame is None:
                     continue
                 need_overlay = bool(pref.get("overlay", False))
-                # Skip duplicate encoding unless frame_seq changed or 2s keepalive heartbeat elapsed
+                # Skip duplicate encoding unless frame_seq/toggle flags changed or 2s keepalive heartbeat elapsed
+                state_sig = (seq, need_overlay, show_obj_boxes, round(overlay_font_scale, 2))
                 if (
-                    last_seq_sent.get(cid) == (seq, need_overlay)
+                    last_seq_sent.get(cid) == state_sig
                     and (now - last_sent.get(cid, 0.0)) < 2.0
                 ):
                     continue
 
                 did_send = True
                 last_sent[cid] = now
-                last_seq_sent[cid] = (seq, need_overlay)
+                last_seq_sent[cid] = state_sig
                 preview_frame = _resize_for_inference(frame, live_max_dim)
                 # Avoid heavyweight CPU Gaussian unsharp pass above 1280p when low-latency mode is enabled
                 if live_sharpen and not (low_latency_mode and preview_frame.shape[1] > 1280):
@@ -1393,6 +1428,8 @@ class VisionEngineService:
         self._stop_event.set()
         for stream in list(self.streams.values()):
             stream.stop()
+        self._face_executor.shutdown(wait=False)
+        self._object_executor.shutdown(wait=False)
         logger.info("Vision Engine shut down cleanly.")
 
 
