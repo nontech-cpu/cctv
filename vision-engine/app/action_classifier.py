@@ -477,14 +477,14 @@ class ActionSequenceClassifier:
             for wi in (9, 10)
         )
         wrists_occluded = all(curr[wi, 2] < conf_th for wi in (9, 10))
-        # Detect sitting directly in front of a laptop even when wrists rest slightly back or behind open screen
+        # Detect sitting directly in front of a laptop (including external keyboard setups) even when wrists rest back or behind open screen
         facing_laptop = False
         if laptop_boxes_norm and (at_kb_mouse or wrists_at_desk or wrists_occluded):
-            max_lx = max(0.14, eff_sh_w * 1.65)
-            max_ly = max(0.24, eff_torso_h * 1.85)
+            max_lx = max(0.22, eff_sh_w * 2.25)
+            max_ly = max(0.26, eff_torso_h * 1.95)
             for lx1, ly1, lx2, ly2 in laptop_boxes_norm:
                 lcx, lcy = (lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5
-                if abs(lcx - sh_cx) <= max_lx and -0.04 <= (lcy - sh_mid_y) <= max_ly:
+                if abs(lcx - sh_cx) <= max_lx and -0.05 <= (lcy - sh_mid_y) <= max_ly:
                     facing_laptop = True
                     break
         # Detect sitting directly in front of a desktop monitor even when keyboard/mouse is occluded by desk edge
@@ -524,9 +524,10 @@ class ActionSequenceClassifier:
             and not (at_any_workstation and (other_wrist_at_workstation or facing_laptop))
         )
 
-        # Detect tight two-hand phone cupping (narrow <= 0.36 shoulder width, empty-handed) vs loose folded hands
+        # Detect tight two-hand phone cupping & elevated two-hand phone holding (works EVEN in front of an open laptop!)
         both_wrists_close = False
         both_wrists_tight_cup = False
+        elevated_two_hand_phone_hold = False
         mean_wrist_y = sh_mid_y + eff_torso_h
         if curr[9, 2] >= conf_th and curr[10, 2] >= conf_th:
             w_dist = float(np.linalg.norm(curr[9, :2] - curr[10, :2]))
@@ -535,6 +536,26 @@ class ActionSequenceClassifier:
                 (curr[7, 2] < conf_th or curr[7, 1] > curr[5, 1] + 0.12 * eff_torso_h)
                 and (curr[8, 2] < conf_th or curr[8, 1] > curr[6, 1] + 0.12 * eff_torso_h)
             )
+            # Measure upward forearm lift (typing hands angle DOWN onto keyboard -> negative; holding a phone angles UP -> positive!)
+            fa_l_up = (
+                (float(curr[7, 1]) - float(curr[9, 1])) / eff_torso_h
+                if curr[7, 2] >= conf_th
+                else -1.0
+            )
+            fa_r_up = (
+                (float(curr[8, 1]) - float(curr[10, 1])) / eff_torso_h
+                if curr[8, 2] >= conf_th
+                else -1.0
+            )
+            # Compute projected palm-to-palm convergence distance
+            palm_dist = w_dist
+            if curr[7, 2] >= conf_th and curr[8, 2] >= conf_th:
+                p9_x = float(curr[9, 0]) + 0.32 * (float(curr[9, 0]) - float(curr[7, 0]))
+                p9_y = float(curr[9, 1]) + 0.32 * (float(curr[9, 1]) - float(curr[7, 1]))
+                p10_x = float(curr[10, 0]) + 0.32 * (float(curr[10, 0]) - float(curr[8, 0]))
+                p10_y = float(curr[10, 1]) + 0.32 * (float(curr[10, 1]) - float(curr[8, 1]))
+                palm_dist = float(np.hypot(p9_x - p10_x, p9_y - p10_y))
+
             if (
                 w_dist <= 0.52 * eff_sh_w
                 and elbows_tucked
@@ -544,6 +565,21 @@ class ActionSequenceClassifier:
                 both_wrists_close = True
                 if w_dist <= 0.36 * eff_sh_w and mean_wrist_y <= (sh_mid_y + 0.78 * eff_torso_h):
                     both_wrists_tight_cup = True
+
+            # Elevated two-hand phone holding: BOTH forearms clearly angled UPWARD off the desk with converged palms
+            # in front of chest/upper-torso (unmistakably distinct from downward keyboard typing even in front of a laptop!)
+            if (
+                not two_hands_elevated
+                and elbows_tucked
+                and fa_l_up >= 0.14
+                and fa_r_up >= 0.14
+                and (w_dist <= 0.44 * eff_sh_w or palm_dist <= 0.36 * eff_sh_w)
+                and mean_wrist_y >= (sh_mid_y - 0.05 * eff_torso_h)
+                and mean_wrist_y <= (sh_mid_y + 0.78 * eff_torso_h)
+                and not near_book_or_notes
+                and not near_dishware
+            ):
+                elevated_two_hand_phone_hold = True
 
         holding_phone = bool(phone_in_hand_confirmed)
         if not holding_phone and phone_boxes_norm:
@@ -570,6 +606,7 @@ class ActionSequenceClassifier:
 
         two_hand_phone_posture = bool(
             (both_wrists_close and holding_phone)
+            or elevated_two_hand_phone_hold
             or (
                 both_wrists_tight_cup
                 and looking_down
@@ -670,6 +707,8 @@ class ActionSequenceClassifier:
             phone_evidence = "box_in_hand"
         elif strict_ear_call:
             phone_evidence = "pose_ear_call"
+        elif elevated_two_hand_phone_hold:
+            phone_evidence = "pose_elevated_cup"
         elif two_hand_phone_posture:
             phone_evidence = "pose_cup"
         else:
@@ -923,13 +962,17 @@ class ActionSequenceClassifier:
                     recent_ws_tag in {"Laptop Work", "Monitor Work"} and eval_res.at_workstation
                 )
                 if from_workstation:
-                    # Transitioning out of active Laptop/Monitor Work requires sustained >= 0.85s confirmation
-                    phone_confirmed = held_s >= 0.85 or (hits >= 3 and eval_res.phone_box_conf >= 0.45)
-                elif eval_res.phone_box_conf >= 0.55:
+                    # Confirmed real phone in hand transitions cleanly out of Laptop/Monitor Work within ~0.55s
+                    phone_confirmed = held_s >= 0.55 or (hits >= 2 and eval_res.phone_box_conf >= 0.32)
+                elif eval_res.phone_box_conf >= 0.50:
                     # High-confidence in-hand phone away from workstation confirms immediately
                     phone_confirmed = True
                 else:
-                    phone_confirmed = held_s >= 0.45 or hits >= 2
+                    phone_confirmed = held_s >= 0.40 or hits >= 2
+            elif evidence == "pose_elevated_cup":
+                # Both forearms clearly lifted UP + converged palms holding phone (even in front of an open laptop):
+                # confirm after 0.95s sustained hold (or >= 3 consistent ticks) so 1-frame hand clasps never false-trigger
+                phone_confirmed = held_s >= 0.95 or hits >= 3
             elif evidence == "pose_ear_call" and not eval_res.at_workstation and prev_confirmed not in {"Laptop Work", "Monitor Work"}:
                 # Unambiguous ear-level phone call away from any workstation confirms cleanly
                 phone_confirmed = True

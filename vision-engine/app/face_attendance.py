@@ -423,6 +423,11 @@ class _DeepBodyReID:
         v_upper = self._extract_crop(raw_frame_bgr, upper_box, rw, rh)
         if v_upper is not None:
             vecs.append(v_upper)
+        # 3rd occlusion-safe head+upper-shoulders crop (survives when lower body hides behind a foreground coworker!)
+        head_sh_box = (nx1, ny1, nx2, min(ny2, ny1 + 0.42 * bh))
+        v_head_sh = self._extract_crop(raw_frame_bgr, head_sh_box, rw, rh)
+        if v_head_sh is not None:
+            vecs.append(v_head_sh)
         return vecs
 
 
@@ -1294,8 +1299,8 @@ class FaceAttendanceMatcher:
                 st.last_checked_at = now
                 tracks_needing_check.append((tid, bbox_norm, st))
 
-        # Capture any newly dropped verified tracks into short-term stitch cache before ByteTrack gaps break identity
-        stitch_win = max(2.0, float(track_stitch_window_seconds))
+        # Capture any newly dropped verified tracks into occlusion-safe stitch cache before ByteTrack gaps break identity
+        stitch_win = max(45.0, float(track_stitch_window_seconds))
         for prev_tid, prev_st in self._track_states.items():
             if (
                 prev_tid not in active_tids
@@ -2066,7 +2071,13 @@ class FaceAttendanceMatcher:
                         st.body_reid_emp_id = best_b_prof.employee_id
                         st.body_reid_hits = 1
                     assigned_reid_tids.add(tid)
-                    if st.body_reid_hits >= 2:
+                    # Instant 1-hit re-lock for already face-verified-today employees with clear margin (eliminates Person #N flash!)
+                    req_reid_hits = (
+                        1
+                        if (best_b >= (body_reid_threshold + 0.04) or tid in back_turned_tids)
+                        else 2
+                    )
+                    if st.body_reid_hits >= req_reid_hits:
                         st.locked_emp_id = best_b_prof.employee_id
                         st.locked_name = best_b_prof.name
                         st.locked_role = best_b_prof.role

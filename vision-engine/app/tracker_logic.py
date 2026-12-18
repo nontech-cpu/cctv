@@ -332,7 +332,8 @@ class _ByteTrackWrapper:
         self._init_tracker(self._frame_rate)
 
     def _init_tracker(self, frame_rate: int) -> None:
-        buf_frames = max(48, int(round(frame_rate * 24.0)))
+        # Scale buffer for 16-20 FPS live inference so brief occlusions (~15-20s) never reset track IDs
+        buf_frames = max(120, int(round(max(frame_rate, 16) * 20.0)))
         if hasattr(sv, "ByteTrack"):
             self._sv_tracker = sv.ByteTrack(
                 track_activation_threshold=0.18,
@@ -424,6 +425,7 @@ class CameraZoneAnalyzer:
         self._track_confirmed: set[int] = set()
         self._talking_pair_start: dict[tuple[int, int], float] = {}
         self._person_on_phone_nokps_hits: dict[int, int] = {}
+        self._recent_verified_identities: dict[int, dict[str, Any]] = {}
         self.last_overlay_objects: list[dict[str, Any]] = []
         self._zone_occupied_seconds: dict[int, float] = {}
         self._zone_phone_seconds: dict[int, float] = {}
@@ -1082,6 +1084,7 @@ class CameraZoneAnalyzer:
             raw_wrists: list[tuple[float, float]] = []
             ear_pts: list[tuple[float, float]] = []
             both_wrists_close = False
+            has_raised_forearm = False
             wrist_hull: Optional[tuple[float, float, float, float]] = None
             at_workstation = False
 
@@ -1101,9 +1104,11 @@ class CameraZoneAnalyzer:
                         if float(kps[e_i, 2]) >= kp_conf_thresh:
                             ex = float(kps[e_i, 0]) / max(1, frame_w)
                             ey = float(kps[e_i, 1]) / max(1, frame_h)
-                            # Project palm/fingers 30% beyond wrist along forearm vector
-                            hx = max(0.0, min(1.0, wx + 0.30 * (wx - ex)))
-                            hy = max(0.0, min(1.0, wy + 0.30 * (wy - ey)))
+                            if (ey - wy) >= 0.04 * eff_th:
+                                has_raised_forearm = True
+                            # Project palm/fingers 32% beyond wrist along forearm vector
+                            hx = max(0.0, min(1.0, wx + 0.32 * (wx - ex)))
+                            hy = max(0.0, min(1.0, wy + 0.32 * (wy - ey)))
                             hands.append((hx, hy))
                             hands.append(((wx + hx) * 0.5, (wy + hy) * 0.5))
                 if raw_wrists and workstation_boxes:
@@ -1138,6 +1143,7 @@ class CameraZoneAnalyzer:
                     "raw_wrists": raw_wrists,
                     "ear_pts": ear_pts,
                     "both_wrists_close": both_wrists_close,
+                    "has_raised_forearm": has_raised_forearm,
                     "wrist_hull": wrist_hull,
                     "at_workstation": at_workstation,
                 }
@@ -1154,24 +1160,28 @@ class CameraZoneAnalyzer:
             )
 
             is_stationary_desk = bool(po.get("stationary_on_desk", False))
+            from_wrist_roi = bool(po.get("from_wrist_roi", False))
             for pg in person_geom:
                 eff_sh = pg["eff_sh"]
                 eff_th = pg["eff_th"]
                 ws_typing = bool(pg["at_workstation"] and not pg["both_wrists_close"])
-                # Ultra-tight grip bounds while actively typing at laptop/keyboard prevent nearby desk phones from hijacking "in hand"
-                if ws_typing:
+                # Distinguish motionless desk phones beside keyboards vs moving/raised phones held in palms above laptops
+                if is_stationary_desk and ws_typing:
                     pad_x = min(0.018, max(0.008, eff_sh * 0.14))
                     pad_y = min(0.022, max(0.010, eff_th * 0.14))
+                elif ws_typing and not from_wrist_roi and not pg["has_raised_forearm"]:
+                    pad_x = min(0.022, max(0.010, eff_sh * 0.18))
+                    pad_y = min(0.026, max(0.012, eff_th * 0.16))
                 else:
-                    pad_x = min(0.042, max(0.015, eff_sh * 0.30))
-                    pad_y = min(0.048, max(0.018, eff_th * 0.25))
+                    pad_x = min(0.040, max(0.014, eff_sh * 0.28))
+                    pad_y = min(0.046, max(0.016, eff_th * 0.24))
 
-                # Ignore dark laptop trackpad false-positives unless wrists are tucked holding phone
-                if inside_laptop and not pg["both_wrists_close"]:
+                # Ignore dark laptop trackpad false-positives unless wrists are cupped or forearm is lifted holding phone
+                if inside_laptop and not (pg["both_wrists_close"] or (pg["has_raised_forearm"] and (from_wrist_roi or not is_stationary_desk))):
                     continue
 
                 matched_dist: Optional[float] = None
-                pts_src = pg["raw_wrists"] if ws_typing else pg["hands"]
+                pts_src = pg["raw_wrists"] if (is_stationary_desk and ws_typing) else pg["hands"]
                 for hx, hy in pts_src:
                     if is_stationary_desk and ws_typing:
                         # A phone lying motionless on the desk beside a keyboard only counts if a wrist directly covers it
@@ -1242,6 +1252,7 @@ class CameraZoneAnalyzer:
         phone_roi_fn: Optional[
             Callable[[tuple[float, float, float, float]], list[tuple[float, float, float, float, float]]]
         ] = None,
+        extra_phone_boxes: Optional[list[tuple[float, float, float, float, float]]] = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Run tracking, anti-false-positive rules, object intelligence, and dishware counts for all zones."""
         now = now if now is not None else time.monotonic()
@@ -1360,8 +1371,25 @@ class CameraZoneAnalyzer:
                 )
             ]
             book_objs = _extract_objs((73,), 0.25, "book")
+            raw_phone_objs = _extract_objs((67,), max(0.20, float(thresholds.phone_confidence)), "phone")
+            if extra_phone_boxes:
+                for ex1, ey1, ex2, ey2, ecf in extra_phone_boxes:
+                    raw_phone_objs.append(
+                        {
+                            "category": "phone",
+                            "label": "phone",
+                            "conf": round(float(ecf), 3),
+                            "bbox_norm": (
+                                max(0.0, min(1.0, float(ex1))),
+                                max(0.0, min(1.0, float(ey1))),
+                                max(0.0, min(1.0, float(ex2))),
+                                max(0.0, min(1.0, float(ey2))),
+                            ),
+                            "from_wrist_roi": True,
+                        }
+                    )
             raw_phone_objs = self._dedup_object_list(
-                _extract_objs((67,), max(0.20, float(thresholds.phone_confidence)), "phone"),
+                raw_phone_objs,
                 iou_thresh=0.25,
                 contain_thresh=0.55,
             )
@@ -1625,10 +1653,26 @@ class CameraZoneAnalyzer:
                     pb = raw_boxes[idx]
                     kp = raw_kps[idx]
                     head_max = float(np.max(kp[0:5, 2])) if len(kp) >= 5 else 0.0
+                    h_pts_i = [(float(kp[h_i, 0]) / max(1, frame_w), float(kp[h_i, 1]) / max(1, frame_h)) for h_i in range(min(5, len(kp))) if float(kp[h_i, 2]) >= 0.30]
+                    h_ctr_i = (sum(p[0] for p in h_pts_i) / len(h_pts_i), sum(p[1] for p in h_pts_i) / len(h_pts_i)) if h_pts_i else None
                     is_split_frag = False
                     for prev_idx in accepted_indices:
                         prev_b = raw_boxes[prev_idx]
-                        if _bbox_iou(pb, prev_b) >= 0.45 or (
+                        prev_kp = raw_kps[prev_idx]
+                        prev_h_pts = [(float(prev_kp[h_i, 0]) / max(1, frame_w), float(prev_kp[h_i, 1]) / max(1, frame_h)) for h_i in range(min(5, len(prev_kp))) if float(prev_kp[h_i, 2]) >= 0.30]
+                        prev_h_ctr = (sum(p[0] for p in prev_h_pts) / len(prev_h_pts), sum(p[1] for p in prev_h_pts) / len(prev_h_pts)) if prev_h_pts else None
+                        distinct_heads = (
+                            h_ctr_i is not None
+                            and prev_h_ctr is not None
+                            and math.hypot(h_ctr_i[0] - prev_h_ctr[0], h_ctr_i[1] - prev_h_ctr[1]) >= 0.05
+                        )
+                        iou_dup = _bbox_iou(pb, prev_b)
+                        if distinct_heads:
+                            # Two different people overlapping (e.g., back-row person sitting behind foreground coworker): preserve both!
+                            if iou_dup >= 0.78:
+                                is_split_frag = True
+                                break
+                        elif iou_dup >= 0.45 or (
                             _bbox_containment(pb, prev_b) >= 0.55 and head_max < 0.28
                         ):
                             is_split_frag = True
@@ -2815,12 +2859,60 @@ class CameraZoneAnalyzer:
             )
 
         # Cache normalized overlay data for on-demand Watch Live ?overlay=true rendering
+        # + Zero-frame spatial identity carryover for already-verified employees during brief ByteTrack ID hops
         overlay_persons: list[dict[str, Any]] = []
-        id_map = track_identities or {}
+        id_map = dict(track_identities or {})
         zone_name_by_id = {z.id: z.name for z in self.zones}
+        active_emp_ids_now: set[int] = set()
+        for tid_v, bbox_v, _ in tracked_persons:
+            ident_v = id_map.get(tid_v)
+            if ident_v and ident_v.get("employee_id") is not None:
+                eid_v = int(ident_v["employee_id"])
+                active_emp_ids_now.add(eid_v)
+                self._recent_verified_identities[eid_v] = {
+                    "employee_id": eid_v,
+                    "name": ident_v.get("name"),
+                    "role": ident_v.get("role"),
+                    "bbox_norm": (
+                        float(bbox_v[0]) / max(1, frame_w),
+                        float(bbox_v[1]) / max(1, frame_h),
+                        float(bbox_v[2]) / max(1, frame_w),
+                        float(bbox_v[3]) / max(1, frame_h),
+                    ),
+                    "torso_norm": person_torso_norm.get(tid_v),
+                    "last_ts": now,
+                }
+        for eid_old in [k for k, v in self._recent_verified_identities.items() if (now - float(v.get("last_ts", 0.0))) > 4.0]:
+            self._recent_verified_identities.pop(eid_old, None)
+
+        claimed_carryover_emps: set[int] = set(active_emp_ids_now)
         for tid, bbox, kps in tracked_persons:
             hist = self.tracks.get(tid)
             ident = id_map.get(tid)
+            b_norm_t = (
+                float(bbox[0]) / max(1, frame_w),
+                float(bbox[1]) / max(1, frame_h),
+                float(bbox[2]) / max(1, frame_w),
+                float(bbox[3]) / max(1, frame_h),
+            )
+            if ident is None and self._recent_verified_identities:
+                t_pt = person_torso_norm.get(tid)
+                best_carry = None
+                best_carry_score = -1.0
+                for eid_c, info_c in self._recent_verified_identities.items():
+                    if eid_c in claimed_carryover_emps:
+                        continue
+                    iou_c = self._norm_box_iou(b_norm_t, info_c["bbox_norm"])
+                    t_c = info_c.get("torso_norm")
+                    tdist_c = math.hypot(t_pt[0] - t_c[0], t_pt[1] - t_c[1]) if (t_pt and t_c) else 999.0
+                    if iou_c >= 0.40 or tdist_c <= 0.08:
+                        sc_c = iou_c + max(0.0, 0.12 - tdist_c)
+                        if sc_c > best_carry_score:
+                            best_carry_score = sc_c
+                            best_carry = info_c
+                if best_carry is not None:
+                    ident = best_carry
+                    claimed_carryover_emps.add(int(best_carry["employee_id"]))
             kps_norm = None
             head_norm: Optional[tuple[float, float]] = None
             if kps is not None:

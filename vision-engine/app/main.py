@@ -612,14 +612,15 @@ class VisionEngineService:
                     or immediate_check
                 )
 
-                # Harvest completed async object detection result without ever stalling Pose/ByteTrack FPS
+                # Harvest completed async object detection (+ tight wrist-ROI phone crops) without stalling Pose FPS
                 det_res = None
                 det_frame_shape: Optional[tuple[int, int]] = None
+                extra_wrist_phones: Optional[list[tuple[float, float, float, float, float]]] = None
                 pending_obj = self._object_futures.get(cid)
                 if pending_obj is not None and pending_obj.done():
                     self._object_futures.pop(cid, None)
                     try:
-                        det_res, det_frame_shape = pending_obj.result()
+                        det_res, det_frame_shape, extra_wrist_phones = pending_obj.result()
                     except Exception as exc:
                         logger.debug("Async object detection failed for cam %d: %s", cid, exc)
 
@@ -647,6 +648,42 @@ class VisionEngineService:
                         )
                         dev_snap = self.model_manager.profile.device
                         half_snap = self.model_manager.profile.use_fp16
+                        # Snapshot tight wrist/palm crop coordinates on native 1080p frame for small in-hand phones
+                        wrist_crops_spec: list[tuple[int, int, int, int]] = []
+                        raw_h_f, raw_w_f = frame.shape[:2]
+                        if analyzer is not None and analyzer.last_overlay_persons:
+                            for op_p in analyzer.last_overlay_persons[:4]:
+                                kpn = op_p.get("kps_norm")
+                                bn = op_p.get("bbox_norm")
+                                if not kpn or len(kpn) < 11 or not bn:
+                                    continue
+                                w_pts_px: list[tuple[float, float]] = []
+                                for wi, ei in ((9, 7), (10, 8)):
+                                    if float(kpn[wi][2]) >= 0.22:
+                                        wx_p = float(kpn[wi][0]) * raw_w_f
+                                        wy_p = float(kpn[wi][1]) * raw_h_f
+                                        w_pts_px.append((wx_p, wy_p))
+                                        if float(kpn[ei][2]) >= 0.22:
+                                            ex_p = float(kpn[ei][0]) * raw_w_f
+                                            ey_p = float(kpn[ei][1]) * raw_h_f
+                                            w_pts_px.append((wx_p + 0.35 * (wx_p - ex_p), wy_p + 0.35 * (wy_p - ey_p)))
+                                if not w_pts_px:
+                                    continue
+                                bw_px = max(40.0, (float(bn[2]) - float(bn[0])) * raw_w_f)
+                                bh_px = max(40.0, (float(bn[3]) - float(bn[1])) * raw_h_f)
+                                pad_px = max(48.0, min(110.0, 0.38 * max(bw_px, bh_px)))
+                                cx0 = max(0, int(min(p[0] for p in w_pts_px) - pad_px))
+                                cy0 = max(0, int(min(p[1] for p in w_pts_px) - pad_px))
+                                cx1 = min(raw_w_f, int(max(p[0] for p in w_pts_px) + pad_px))
+                                cy1 = min(raw_h_f, int(max(p[1] for p in w_pts_px) + pad_px))
+                                if (cx1 - cx0) >= 48 and (cy1 - cy0) >= 48:
+                                    wrist_crops_spec.append((cx0, cy0, cx1, cy1))
+                        raw_crops_data = [
+                            (cx0, cy0, cx1, cy1, frame[cy0:cy1, cx0:cx1].copy())
+                            for (cx0, cy0, cx1, cy1) in wrist_crops_spec
+                        ]
+                        obj_model_name_snap = str(thresholds.object_detect_model or "yolo11m")
+                        wrist_phone_conf_snap = max(0.18, float(thresholds.phone_confidence) - 0.04)
 
                         def _run_obj_job(
                             dm=det_model_snap,
@@ -655,7 +692,12 @@ class VisionEngineService:
                             dcf=det_conf,
                             dv=dev_snap,
                             hf=half_snap,
-                        ) -> tuple[Any, tuple[int, int]]:
+                            wcrops=raw_crops_data,
+                            rw_full=raw_w_f,
+                            rh_full=raw_h_f,
+                            mname=obj_model_name_snap,
+                            wconf=wrist_phone_conf_snap,
+                        ) -> tuple[Any, tuple[int, int], list[tuple[float, float, float, float, float]]]:
                             with self._infer_lock:
                                 r_list = dm.predict(
                                     dimg,
@@ -665,7 +707,43 @@ class VisionEngineService:
                                     half=hf,
                                     verbose=False,
                                 )
-                            return (r_list[0] if r_list else None), (dimg.shape[0], dimg.shape[1])
+                            wrist_phones: list[tuple[float, float, float, float, float]] = []
+                            if wcrops:
+                                try:
+                                    roi_m = self.model_manager.get_phone_roi_model(
+                                        model_name=mname,
+                                        imgsz=320,
+                                    )
+                                    for cx0, cy0, _cx1, _cy1, cimg in wcrops:
+                                        with self._infer_lock:
+                                            wr = roi_m.predict(
+                                                cimg,
+                                                imgsz=320,
+                                                conf=wconf,
+                                                classes=[67],
+                                                device=dv,
+                                                half=hf,
+                                                verbose=False,
+                                            )
+                                        if wr and wr[0].boxes is not None and len(wr[0].boxes) > 0:
+                                            bxy = wr[0].boxes.xyxy.cpu().numpy()
+                                            bcf = wr[0].boxes.conf.cpu().numpy()
+                                            bcl = wr[0].boxes.cls.cpu().numpy().astype(int)
+                                            for bp, cfv, clv in zip(bxy, bcf, bcl):
+                                                if clv != 67:
+                                                    continue
+                                                wrist_phones.append(
+                                                    (
+                                                        (cx0 + float(bp[0])) / max(1, rw_full),
+                                                        (cy0 + float(bp[1])) / max(1, rh_full),
+                                                        (cx0 + float(bp[2])) / max(1, rw_full),
+                                                        (cy0 + float(bp[3])) / max(1, rh_full),
+                                                        float(cfv),
+                                                    )
+                                                )
+                                except Exception as exc_w:
+                                    logger.debug("Async wrist-ROI phone crop skipped: %s", exc_w)
+                            return (r_list[0] if r_list else None), (dimg.shape[0], dimg.shape[1]), wrist_phones
 
                         self._object_futures[cid] = self._object_executor.submit(_run_obj_job)
                         last_det_run[cid] = now
@@ -950,6 +1028,7 @@ class VisionEngineService:
                     clutter_boxes=clutter_boxes,
                     det_frame_shape=det_frame_shape,
                     phone_roi_fn=_hand_phone_roi_lookup if (det_res is not None and thresholds.enable_hand_phone_roi) else None,
+                    extra_phone_boxes=extra_wrist_phones,
                 )
 
                 attendance_observations: list[dict[str, Any]] = []
@@ -958,7 +1037,7 @@ class VisionEngineService:
                 if pending_future is not None and pending_future.done():
                     self._face_futures.pop(cid, None)
                     try:
-                        f_identities, f_att_obs, f_dirty = pending_future.result()
+                        f_identities, f_att_obs, f_dirty, f_submitted_tids = pending_future.result()
                         act_by_tid = {
                             int(p["tid"]): str(p.get("activity_tag") or "")
                             for p in analyzer.last_overlay_persons
@@ -969,13 +1048,25 @@ class VisionEngineService:
                         if f_dirty:
                             self._sync_daily_caches_async(f_dirty)
                         with self._config_lock:
-                            self._last_identities[cid] = f_identities
+                            merged_ids = dict(self._last_identities.get(cid) or {})
+                            for stid in f_submitted_tids:
+                                if stid in f_identities:
+                                    merged_ids[stid] = f_identities[stid]
+                                else:
+                                    merged_ids.pop(stid, None)
+                            for k_id, v_id in f_identities.items():
+                                merged_ids[k_id] = v_id
+                            active_now_tids = {int(p["tid"]) for p in analyzer.last_overlay_persons}
+                            merged_ids = {k_m: v_m for k_m, v_m in merged_ids.items() if k_m in active_now_tids}
+                            self._last_identities[cid] = merged_ids
+                        # Only update tracks that were actually evaluated in this face job (never wipe a brand-new carried-over track!)
                         for p in analyzer.last_overlay_persons:
-                            ident = f_identities.get(int(p["tid"]))
-                            if ident:
+                            ptid = int(p["tid"])
+                            if ptid in f_identities:
+                                ident = f_identities[ptid]
                                 p["employee_name"] = ident["name"]
                                 p["employee_role"] = ident["role"]
-                            else:
+                            elif ptid in f_submitted_tids:
                                 p["employee_name"] = None
                                 p["employee_role"] = None
                     except Exception as exc:
@@ -1045,7 +1136,7 @@ class VisionEngineService:
                         srt=m_stitch_thresh,
                         dz=door_zones_snapshot,
                         dm=m_door_margin,
-                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int]]:
                         ids_out, att_out = fm.identify_tracks(
                             raw_frame_bgr=fr,
                             tracked_norms=tn,
@@ -1068,7 +1159,7 @@ class VisionEngineService:
                             door_zones=dz,
                             door_proximity_margin=dm,
                         )
-                        return ids_out, att_out, fm.pop_dirty_daily_caches()
+                        return ids_out, att_out, fm.pop_dirty_daily_caches(), {int(t_i) for t_i, _ in tn}
 
                     self._face_futures[cid] = self._face_executor.submit(_run_face_job)
                 elif (

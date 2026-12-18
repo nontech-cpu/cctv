@@ -2486,7 +2486,7 @@ def test_temporal_pooling_dual_crop_reid_and_track_stitcher():
     frame_mitali[345:410, 400:560] = (140, 90, 50)
     m_box = (400 / 640.0, 260 / 480.0, 560 / 640.0, 410 / 480.0)
     dual_vecs = reid.extract_dual(frame_mitali, m_box)
-    assert len(dual_vecs) == 2 and all(v.shape == (256,) for v in dual_vecs)
+    assert len(dual_vecs) >= 2 and all(v.shape == (256,) for v in dual_vecs)
 
     matcher_st = FaceAttendanceMatcher(models_dir)
     assert matcher_st._ensure_runtime() is True
@@ -3060,6 +3060,115 @@ def test_production_chair_veto_stationary_desk_phone_giant_tv_and_pose_gated_rei
                 chair_iou = max((_bbox_iou(pb, db) for db, dc in zip(d_boxes, d_cls) if dc in (56, 57)), default=0.0)
                 op_iou = max((_bbox_iou(pb, db) for db, dc, df in zip(d_boxes, d_cls, d_conf) if dc == 0 and df >= 0.30), default=0.0)
                 assert not (chair_iou >= 0.50 and op_iou < 0.25 and p_out["det_conf"] < 0.60), f"Chair ghost survived: {p_out}"
+
+
+def test_vid_400pm_phone_in_front_of_laptop_occluded_heads_and_zero_flicker():
+    """Targeted regression on user's 4:00 PM video: Pari & Mitali -> On Phone at open laptops, Meethanshu -> Laptop Work, occluded distinct-head preservation, and 0-frame carryover."""
+    fw, fh = 640, 360
+    th = DynamicThresholds()
+    gray = np.full((fh, fw), 115, dtype=np.uint8)
+
+    # 1. Distinct-head occluded back-row person preservation (IoU ~0.50 between front & back person -> BOTH preserved!)
+    an_occ = CameraZoneAnalyzer(camera_id=301)
+    kp_front = np.zeros((17, 3), dtype=np.float32)
+    kp_front[0:5] = [[390, 210, 0.92], [385, 205, 0.90], [395, 205, 0.90], [380, 210, 0.90], [400, 210, 0.90]]
+    kp_front[5:13] = [[370, 240, 0.95], [415, 240, 0.95], [360, 275, 0.90], [425, 275, 0.90], [365, 265, 0.90], [405, 265, 0.90], [375, 305, 0.90], [410, 305, 0.90]]
+    kp_back = np.zeros((17, 3), dtype=np.float32)
+    kp_back[0:5] = [[365, 145, 0.90], [360, 140, 0.88], [370, 140, 0.88], [355, 145, 0.88], [375, 145, 0.88]]
+    kp_back[5:13] = [[348, 180, 0.92], [390, 180, 0.92], [345, 225, 0.88], [392, 225, 0.88], [360, 205, 0.88], [372, 205, 0.88], [355, 255, 0.85], [385, 255, 0.85]]
+    # Boxes overlap strongly (IoU ~ 0.48), yet heads are clearly separated (y=145 vs y=210)!
+    pose_occ = _make_pose_result([[340, 185, 445, 335], [335, 130, 425, 290]], [kp_front, kp_back], [0.85, 0.72])
+    an_occ.process_frame((fh, fw), pose_occ, None, th, now=7000.0, frame_gray=gray)
+    assert len(an_occ.last_overlay_persons) == 2, f"Occluded back-row person dropped: {an_occ.last_overlay_persons}"
+
+    # 2. Zero-frame spatial identity carryover when ByteTrack ID changes (#1 -> #2) while track_identities lags
+    tid_front = int(an_occ.last_overlay_persons[0]["tid"])
+    an_occ.process_frame(
+        (fh, fw),
+        pose_occ,
+        None,
+        th,
+        now=7000.5,
+        frame_gray=gray,
+        track_identities={tid_front: {"employee_id": 7, "name": "Mitali", "role": "employee", "confidence": 0.75}},
+    )
+    assert an_occ.last_overlay_persons[0]["employee_name"] == "Mitali"
+    # Simulate track_identities momentarily missing the ID (new ByteTrack ID / async lag) -> 0-frame carryover preserves "Mitali"!
+    an_occ.process_frame((fh, fw), pose_occ, None, th, now=7001.2, frame_gray=gray, track_identities={})
+    assert any(p.get("employee_name") == "Mitali" for p in an_occ.last_overlay_persons), (
+        f"Zero-frame carryover failed: {an_occ.last_overlay_persons}"
+    )
+
+    # 3. Real 4:00 PM Video Frames E2E Verification (f_0000, f_0168, f_0337, f_0506)
+    frames_dir = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\vid_400pm")
+    yolo11m_pt = Path("vision-engine/models/yolo11m.pt")
+    pose_pt = Path("vision-engine/models/yolo11n-pose.pt")
+    frame_paths = [frames_dir / n for n in ("f_0000.jpg", "f_0168.jpg", "f_0337.jpg", "f_0506.jpg")]
+    if all(p.exists() for p in frame_paths) and yolo11m_pt.exists() and pose_pt.exists():
+        import cv2
+        from ultralytics import YOLO
+
+        m_det = YOLO(str(yolo11m_pt))
+        m_pose = YOLO(str(pose_pt))
+        an_real = CameraZoneAnalyzer(camera_id=302)
+        for step_i, fp in enumerate(frame_paths):
+            img_full = cv2.imread(str(fp))
+            img = img_full[52:670, 102:1202]
+            rh, rw = img.shape[:2]
+            r_pose = m_pose.predict(img, imgsz=480, conf=0.25, verbose=False)[0]
+            r_det = m_det.predict(img, imgsz=640, conf=0.22, verbose=False)[0]
+            # Simulate async tight wrist-ROI phone crops just like main.py's _run_obj_job
+            extra_phones: list[tuple[float, float, float, float, float]] = []
+            if r_pose.boxes is not None and r_pose.keypoints is not None:
+                p_kps = r_pose.keypoints.data.cpu().numpy()
+                p_boxes = r_pose.boxes.xyxy.cpu().numpy()
+                for pi, pb in enumerate(p_boxes):
+                    kp = p_kps[pi]
+                    w_pts = []
+                    for wi, ei in ((9, 7), (10, 8)):
+                        if kp[wi, 2] >= 0.22:
+                            wx, wy = float(kp[wi, 0]), float(kp[wi, 1])
+                            w_pts.append((wx, wy))
+                            if kp[ei, 2] >= 0.22:
+                                w_pts.append((wx + 0.35 * (wx - float(kp[ei, 0])), wy + 0.35 * (wy - float(kp[ei, 1]))))
+                    if not w_pts:
+                        continue
+                    pad = max(48.0, min(110.0, 0.38 * max(float(pb[2] - pb[0]), float(pb[3] - pb[1]))))
+                    cx0 = max(0, int(min(p[0] for p in w_pts) - pad))
+                    cy0 = max(0, int(min(p[1] for p in w_pts) - pad))
+                    cx1 = min(rw, int(max(p[0] for p in w_pts) + pad))
+                    cy1 = min(rh, int(max(p[1] for p in w_pts) + pad))
+                    if (cx1 - cx0) >= 48 and (cy1 - cy0) >= 48:
+                        wr = m_det.predict(img[cy0:cy1, cx0:cx1], imgsz=320, conf=0.18, classes=[67], verbose=False)[0]
+                        if wr.boxes is not None and len(wr.boxes) > 0:
+                            for rb, rcf in zip(wr.boxes.xyxy.cpu().numpy(), wr.boxes.conf.cpu().numpy()):
+                                extra_phones.append(
+                                    ((cx0 + float(rb[0])) / rw, (cy0 + float(rb[1])) / rh, (cx0 + float(rb[2])) / rw, (cy0 + float(rb[3])) / rh, float(rcf))
+                                )
+            an_real.process_frame(
+                (rh, rw),
+                r_pose,
+                r_det,
+                th,
+                now=8000.0 + step_i * 0.55,
+                det_frame_shape=(rh, rw),
+                extra_phone_boxes=extra_phones,
+            )
+
+        by_role: dict[str, dict[str, Any]] = {}
+        for p_out in an_real.last_overlay_persons:
+            bx1, by1, bx2, by2 = p_out["bbox_norm"]
+            cx_p = (bx1 + bx2) * 0.5
+            if cx_p < 0.40:
+                by_role["Meethanshu"] = p_out
+            elif by1 < 0.42:
+                by_role["Pari"] = p_out
+            else:
+                by_role["Mitali"] = p_out
+        assert set(by_role.keys()) == {"Meethanshu", "Pari", "Mitali"}, f"Missing people: {by_role}"
+        assert by_role["Meethanshu"]["on_phone"] is False and by_role["Meethanshu"]["activity_tag"] == "Laptop Work", f"Meethanshu wrong: {by_role['Meethanshu']}"
+        assert by_role["Mitali"]["on_phone"] is True and by_role["Mitali"]["activity_tag"] == "On Phone", f"Mitali wrong: {by_role['Mitali']}"
+        assert by_role["Pari"]["on_phone"] is True and by_role["Pari"]["activity_tag"] == "On Phone", f"Pari wrong: {by_role['Pari']}"
 
 
 
