@@ -1038,11 +1038,17 @@ class CameraZoneAnalyzer:
                         hx2 = max(xs_h) + pad_h
                         hy1 = min(by1, min(ys_h) - pad_h * 0.9)
                         hy2 = max(ys_h) + pad_h * 0.95
-                    for w_i in (9, 10):
+                    for w_i, e_i in ((9, 7), (10, 8)):
                         if float(kps[w_i, 2]) >= kp_conf_thresh:
                             wx = float(kps[w_i, 0]) / max(1, frame_w)
                             wy = float(kps[w_i, 1]) / max(1, frame_h)
-                            if math.hypot(wx - pcx, wy - pcy) <= max(0.045, eff_sh * 0.42):
+                            # Allow genuine ear-call phones when wrist is near head/ear OR forearm is clearly lifted toward head
+                            fa_lifted = (
+                                float(kps[e_i, 2]) >= kp_conf_thresh
+                                and (float(kps[e_i, 1]) - float(kps[w_i, 1])) / max(1, frame_h) >= 0.015
+                                and math.hypot(wx - pcx, wy - pcy) <= max(0.085, eff_sh * 0.95)
+                            )
+                            if fa_lifted or math.hypot(wx - pcx, wy - pcy) <= max(0.055, eff_sh * 0.60):
                                 wrist_near = True
                                 break
 
@@ -1164,7 +1170,11 @@ class CameraZoneAnalyzer:
             for pg in person_geom:
                 eff_sh = pg["eff_sh"]
                 eff_th = pg["eff_th"]
-                ws_typing = bool(pg["at_workstation"] and not pg["both_wrists_close"])
+                ws_typing = bool(
+                    pg["at_workstation"]
+                    and not pg["both_wrists_close"]
+                    and not pg["has_raised_forearm"]
+                )
                 # Distinguish motionless desk phones beside keyboards vs moving/raised phones held in palms above laptops
                 if is_stationary_desk and ws_typing:
                     pad_x = min(0.018, max(0.008, eff_sh * 0.14))
@@ -1183,6 +1193,9 @@ class CameraZoneAnalyzer:
                 matched_dist: Optional[float] = None
                 pts_src = pg["raw_wrists"] if (is_stationary_desk and ws_typing) else pg["hands"]
                 for hx, hy in pts_src:
+                    # Reject flat desk/notebook phones resting clearly BELOW the person's wrists when not cupped over them
+                    if float(po.get("conf", 0.0)) < 0.35 and not pg["both_wrists_close"] and pcy > (hy + 0.035):
+                        continue
                     if is_stationary_desk and ws_typing:
                         # A phone lying motionless on the desk beside a keyboard only counts if a wrist directly covers it
                         if (px1 - 0.006) <= hx <= (px2 + 0.006) and (py1 - 0.006) <= hy <= (py2 + 0.006):
@@ -1201,11 +1214,12 @@ class CameraZoneAnalyzer:
                         matched_dist = math.hypot((wx1 + wx2) * 0.5 - pcx, (wy1 + wy2) * 0.5 - pcy)
 
                 if matched_dist is None and pg["ear_pts"] and pg["raw_wrists"]:
-                    ear_pad = min(0.038, max(0.014, eff_sh * 0.30))
+                    ear_pad = min(0.045, max(0.016, eff_sh * 0.38))
                     for ex, ey in pg["ear_pts"]:
                         if (px1 - ear_pad) <= ex <= (px2 + ear_pad) and (py1 - ear_pad) <= ey <= (py2 + ear_pad):
-                            # Confirm wrist itself is raised beside that ear
-                            if any(math.hypot(wx - ex, wy - ey) <= max(0.05, eff_sh * 0.45) for wx, wy in pg["raw_wrists"]):
+                            # Confirm wrist is raised beside that ear (or forearm lifted on distant small person)
+                            ear_reach = max(0.085, eff_sh * 0.95) if pg["has_raised_forearm"] else max(0.055, eff_sh * 0.50)
+                            if any(math.hypot(wx - ex, wy - ey) <= ear_reach for wx, wy in pg["raw_wrists"]):
                                 matched_dist = math.hypot(ex - pcx, ey - pcy)
                                 break
 
@@ -1330,8 +1344,8 @@ class CameraZoneAnalyzer:
                     )
                 return items
 
-            kb_mouse_objs = self._dedup_object_list(
-                _extract_objs((64, 66), 0.22, "keyboard_mouse"),
+            raw_kb_mouse_objs = self._dedup_object_list(
+                _extract_objs((64, 66), 0.16, "keyboard_mouse"),
                 iou_thresh=0.35,
                 contain_thresh=0.65,
             )
@@ -1350,9 +1364,15 @@ class CameraZoneAnalyzer:
                     and ((lo["bbox_norm"][2] - lo["bbox_norm"][0]) * (lo["bbox_norm"][3] - lo["bbox_norm"][1])) <= 0.25
                     and not (
                         lo["conf"] < 0.60
-                        and any(self._norm_box_iou(lo["bbox_norm"], ko["bbox_norm"]) >= 0.45 for ko in kb_mouse_objs)
+                        and any(self._norm_box_iou(lo["bbox_norm"], ko["bbox_norm"]) >= 0.45 for ko in raw_kb_mouse_objs)
                     )
                 )
+            ]
+            # Keep only EXTERNAL keyboards/mice (drop built-in keyboards contained inside an already-detected laptop)
+            kb_mouse_objs = [
+                ko
+                for ko in raw_kb_mouse_objs
+                if not any(self._norm_box_containment(ko["bbox_norm"], lo["bbox_norm"]) >= 0.55 for lo in laptop_objs)
             ]
             raw_monitor_objs = self._dedup_object_list(
                 _extract_objs((62,), 0.30, "monitor"),
@@ -1401,10 +1421,16 @@ class CameraZoneAnalyzer:
                 ph_n = pb_n[3] - pb_n[1]
                 if pw_n > 0.14 or ph_n > 0.18 or (pw_n * ph_n) > 0.018:
                     continue
-                if po["conf"] < 0.50 and any(
-                    self._norm_box_iou(pb_n, ko["bbox_norm"]) >= 0.35
-                    or self._norm_box_containment(pb_n, ko["bbox_norm"]) >= 0.65
-                    for ko in kb_mouse_objs
+                if po["conf"] < 0.50 and (
+                    any(
+                        self._norm_box_iou(pb_n, ko["bbox_norm"]) >= 0.35
+                        or self._norm_box_containment(pb_n, ko["bbox_norm"]) >= 0.65
+                        for ko in kb_mouse_objs
+                    )
+                    or any(
+                        self._norm_box_iou(pb_n, rko["bbox_norm"]) >= 0.45
+                        for rko in raw_kb_mouse_objs
+                    )
                 ):
                     continue
                 if po["conf"] < 0.36 and any(
@@ -2005,6 +2031,89 @@ class CameraZoneAnalyzer:
             + bag_objs_live
         )
 
+        # Exclusive 1-to-1 Workstation Ownership: assign each laptop / keyboard-mouse / monitor ONLY to its
+        # single closest interacting person (prevents neighbor's laptop from bleeding onto someone on a beanbag!)
+        person_laptops: dict[int, list[tuple[float, float, float, float]]] = {}
+        person_kb_mouse: dict[int, list[tuple[float, float, float, float]]] = {}
+        person_monitors: dict[int, list[tuple[float, float, float, float]]] = {}
+
+        def _assign_device_1to1(
+            dev_boxes: list[tuple[float, float, float, float]],
+            target_map: dict[int, list[tuple[float, float, float, float]]],
+            max_anchor_dist: float,
+            hand_pad_mult: float = 0.35,
+            allow_facing_front: bool = False,
+            one_per_person: bool = False,
+        ) -> None:
+            kp_th_dev = min(0.25, thresholds.pose_confidence)
+            candidates: list[tuple[float, int, int]] = []
+            for d_idx, db in enumerate(dev_boxes):
+                dx1, dy1, dx2, dy2 = db
+                dcx, dcy = (dx1 + dx2) * 0.5, (dy1 + dy2) * 0.5
+                for tid_d, bbox_d, kps_d in tracked_persons:
+                    bw_d = max(0.04, float(bbox_d[2] - bbox_d[0]) / max(1, frame_w))
+                    bh_d = max(0.06, float(bbox_d[3] - bbox_d[1]) / max(1, frame_h))
+                    eff_sh_d = max(0.03, bw_d * 0.45)
+                    hands_d: list[tuple[float, float]] = []
+                    sh_anchor: Optional[tuple[float, float]] = None
+                    if kps_d is not None and len(kps_d) >= 11:
+                        if float(kps_d[5, 2]) >= kp_th_dev and float(kps_d[6, 2]) >= kp_th_dev:
+                            sh_anchor = (
+                                (float(kps_d[5, 0]) + float(kps_d[6, 0])) * 0.5 / max(1, frame_w),
+                                (float(kps_d[5, 1]) + float(kps_d[6, 1])) * 0.5 / max(1, frame_h),
+                            )
+                            eff_sh_d = max(
+                                eff_sh_d,
+                                math.hypot(
+                                    (float(kps_d[5, 0]) - float(kps_d[6, 0])) / max(1, frame_w),
+                                    (float(kps_d[5, 1]) - float(kps_d[6, 1])) / max(1, frame_h),
+                                ),
+                            )
+                        for wi_d, ei_d in ((9, 7), (10, 8)):
+                            if float(kps_d[wi_d, 2]) >= kp_th_dev:
+                                wx_d = float(kps_d[wi_d, 0]) / max(1, frame_w)
+                                wy_d = float(kps_d[wi_d, 1]) / max(1, frame_h)
+                                hands_d.append((wx_d, wy_d))
+                                if float(kps_d[ei_d, 2]) >= kp_th_dev:
+                                    ex_d = float(kps_d[ei_d, 0]) / max(1, frame_w)
+                                    ey_d = float(kps_d[ei_d, 1]) / max(1, frame_h)
+                                    hands_d.append((wx_d + 0.32 * (wx_d - ex_d), wy_d + 0.32 * (wy_d - ey_d)))
+                    pad_d = min(0.115, max(0.025, eff_sh_d * hand_pad_mult))
+                    # Measure hand-to-device box distance (0.0 if inside box)
+                    best_h_dist = float("inf")
+                    for hx_d, hy_d in hands_d:
+                        dx_box = max(0.0, dx1 - hx_d, hx_d - dx2)
+                        dy_box = max(0.0, dy1 - hy_d, hy_d - dy2)
+                        hd = math.hypot(dx_box, dy_box)
+                        if hd < best_h_dist:
+                            best_h_dist = hd
+                    if best_h_dist <= pad_d:
+                        # Active hand interaction gets highest priority (tie-broken by torso closeness;
+                        # a person actively holding a phone in hand shouldn't steal a neighbor's laptop!)
+                        sh_d = math.hypot(dcx - sh_anchor[0], dcy - sh_anchor[1]) if sh_anchor else 0.15
+                        sc_d = best_h_dist + 0.20 * sh_d + (0.12 if tid_d in person_phones_in_hand else 0.0)
+                        candidates.append((sc_d, d_idx, tid_d))
+                    elif (not hands_d or allow_facing_front) and sh_anchor is not None:
+                        sh_d = math.hypot(dcx - sh_anchor[0], dcy - sh_anchor[1])
+                        if sh_d <= max_anchor_dist and (allow_facing_front or (dcy - sh_anchor[1]) >= -0.04):
+                            sc_d = 0.25 + sh_d
+                            candidates.append((sc_d, d_idx, tid_d))
+            candidates.sort(key=lambda x: x[0])
+            used_devs: set[int] = set()
+            used_persons: set[int] = set()
+            for _, d_idx, tid_d in candidates:
+                if d_idx in used_devs:
+                    continue
+                if one_per_person and tid_d in used_persons:
+                    continue
+                used_devs.add(d_idx)
+                used_persons.add(tid_d)
+                target_map.setdefault(tid_d, []).append(dev_boxes[d_idx])
+
+        _assign_device_1to1(laptop_boxes_norm, person_laptops, max_anchor_dist=0.14, hand_pad_mult=1.15, allow_facing_front=False, one_per_person=True)
+        _assign_device_1to1(keyboard_mouse_boxes_norm, person_kb_mouse, max_anchor_dist=0.16, hand_pad_mult=0.45, allow_facing_front=False, one_per_person=False)
+        _assign_device_1to1(monitor_boxes_norm, person_monitors, max_anchor_dist=0.22, hand_pad_mult=0.55, allow_facing_front=True, one_per_person=True)
+
         # 3. Movement history, walkway exclusion, 5-class action eval & exclusive seat assignment
         person_hip_norm: dict[int, tuple[float, float]] = {}
         person_torso_norm: dict[int, tuple[float, float]] = {}
@@ -2078,6 +2187,9 @@ class CameraZoneAnalyzer:
             tid_phone_in_hand = bool(person_phones_in_hand.get(tid))
             tid_phone_boxes = person_phones_in_hand.get(tid) or []
             tid_phone_conf = float(person_phone_in_hand_conf.get(tid, 0.0))
+            tid_laptop_boxes = person_laptops.get(tid) or []
+            tid_kb_mouse_boxes = person_kb_mouse.get(tid) or []
+            tid_monitor_boxes = person_monitors.get(tid) or []
             if not in_walkway and kps is not None and len(kps) >= 13:
                 kps_norm_arr = np.column_stack(
                     [
@@ -2098,10 +2210,10 @@ class CameraZoneAnalyzer:
                     action_confidence_threshold=thresholds.action_confidence_threshold,
                     sequence_window_frames=thresholds.sequence_window_frames,
                     phone_boxes_norm=tid_phone_boxes,
-                    laptop_boxes_norm=laptop_boxes_norm,
-                    monitor_boxes_norm=monitor_boxes_norm,
+                    laptop_boxes_norm=tid_laptop_boxes,
+                    monitor_boxes_norm=tid_monitor_boxes,
                     book_boxes_norm=book_boxes_norm,
-                    keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
+                    keyboard_mouse_boxes_norm=tid_kb_mouse_boxes,
                     dishware_boxes_norm=dishware_boxes_norm,
                     phone_in_hand_confirmed=tid_phone_in_hand,
                     phone_in_hand_conf=tid_phone_conf,
@@ -2154,10 +2266,10 @@ class CameraZoneAnalyzer:
                     action_confidence_threshold=thresholds.action_confidence_threshold,
                     sequence_window_frames=thresholds.sequence_window_frames,
                     phone_boxes_norm=tid_phone_boxes,
-                    laptop_boxes_norm=laptop_boxes_norm,
-                    monitor_boxes_norm=monitor_boxes_norm,
+                    laptop_boxes_norm=tid_laptop_boxes,
+                    monitor_boxes_norm=tid_monitor_boxes,
                     book_boxes_norm=book_boxes_norm,
-                    keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
+                    keyboard_mouse_boxes_norm=tid_kb_mouse_boxes,
                     dishware_boxes_norm=dishware_boxes_norm,
                     phone_in_hand_confirmed=tid_phone_in_hand,
                     phone_in_hand_conf=tid_phone_conf,
@@ -2340,10 +2452,10 @@ class CameraZoneAnalyzer:
                             action_confidence_threshold=thresholds.action_confidence_threshold,
                             sequence_window_frames=thresholds.sequence_window_frames,
                             phone_boxes_norm=tid_phone_boxes,
-                            laptop_boxes_norm=laptop_boxes_norm,
-                            monitor_boxes_norm=monitor_boxes_norm,
+                            laptop_boxes_norm=tid_laptop_boxes,
+                            monitor_boxes_norm=tid_monitor_boxes,
                             book_boxes_norm=book_boxes_norm,
-                            keyboard_mouse_boxes_norm=keyboard_mouse_boxes_norm,
+                            keyboard_mouse_boxes_norm=tid_kb_mouse_boxes,
                             dishware_boxes_norm=dishware_boxes_norm,
                             phone_in_hand_confirmed=tid_phone_in_hand,
                             phone_in_hand_conf=tid_phone_conf,
@@ -2453,7 +2565,7 @@ class CameraZoneAnalyzer:
             ta = person_torso_norm[tid_a]
             for tid_b in idle_for_talk[idx_a + 1 :]:
                 tb = person_torso_norm[tid_b]
-                if math.hypot(ta[0] - tb[0], ta[1] - tb[1]) > 0.19:
+                if math.hypot(ta[0] - tb[0], ta[1] - tb[1]) > 0.26:
                     continue
                 # Orientation guard: reject two people facing opposite directions (nose pointing away from neighbor)
                 facing_away = False
@@ -2477,7 +2589,7 @@ class CameraZoneAnalyzer:
                 pair_key = (min(tid_a, tid_b), max(tid_a, tid_b))
                 active_talk_pairs.add(pair_key)
                 t_start = self._talking_pair_start.setdefault(pair_key, now)
-                if (now - t_start) >= 1.5:
+                if (now - t_start) >= 1.2:
                     person_activity_tag[tid_a] = "Talking"
                     person_activity_tag[tid_b] = "Talking"
                     person_action_label[tid_a] = "Talking"

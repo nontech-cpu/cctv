@@ -467,9 +467,17 @@ class ActionSequenceClassifier:
                         return True
             return False
 
-        laptop_pad = min(0.032, max(0.012, eff_sh_w * 0.25))
-        at_laptop = _wrists_near_boxes(laptop_boxes_norm, laptop_pad, use_projected=True)
-        at_kb_mouse = _wrists_near_boxes(keyboard_mouse_boxes_norm, laptop_pad, use_projected=True)
+        # Compute downward-hanging lap arms check so relaxed hanging hands beside a laptop corner never fake Laptop Work
+        fa_l_raw = (float(curr[7, 1]) - float(curr[9, 1])) / eff_torso_h if (curr[7, 2] >= conf_th and curr[9, 2] >= conf_th) else 0.0
+        fa_r_raw = (float(curr[8, 1]) - float(curr[10, 1])) / eff_torso_h if (curr[8, 2] >= conf_th and curr[10, 2] >= conf_th) else 0.0
+        arms_hanging_in_lap = bool(
+            curr[7, 2] >= conf_th and curr[9, 2] >= conf_th and curr[8, 2] >= conf_th and curr[10, 2] >= conf_th
+            and fa_l_raw < -0.28 and fa_r_raw < -0.28
+        )
+        laptop_pad = min(0.012, max(0.006, eff_sh_w * 0.10))
+        kb_pad = min(0.036, max(0.014, eff_sh_w * 0.28))
+        at_laptop = (not arms_hanging_in_lap) and _wrists_near_boxes(laptop_boxes_norm, laptop_pad, use_projected=False)
+        at_kb_mouse = (not arms_hanging_in_lap) and _wrists_near_boxes(keyboard_mouse_boxes_norm, kb_pad, use_projected=True)
         at_monitor_hands = _wrists_near_boxes(monitor_boxes_norm, min(0.065, max(0.025, eff_sh_w * 0.55)), use_projected=True)
         sh_cx = float((curr[5, 0] + curr[6, 0]) * 0.5)
         wrists_at_desk = any(
@@ -477,16 +485,36 @@ class ActionSequenceClassifier:
             for wi in (9, 10)
         )
         wrists_occluded = all(curr[wi, 2] < conf_th for wi in (9, 10))
-        # Detect sitting directly in front of a laptop (including external keyboard setups) even when wrists rest back or behind open screen
+        # Own-laptop fallback: (a) both wrists occluded behind screen, OR (b) external keyboard in front of owned laptop
+        # proven by BOTH forearms flat/down at desk height + hands spread at typing width + head facing laptop
         facing_laptop = False
-        if laptop_boxes_norm and (at_kb_mouse or wrists_at_desk or wrists_occluded):
-            max_lx = max(0.22, eff_sh_w * 2.25)
-            max_ly = max(0.26, eff_torso_h * 1.95)
+        if laptop_boxes_norm and not arms_hanging_in_lap:
+            ear_xs_f = [float(curr[i, 0]) for i in (3, 4) if curr[i, 2] >= 0.25]
+            head_dir_x = (float(curr[0, 0]) - (sum(ear_xs_f) / len(ear_xs_f))) if (curr[0, 2] >= 0.25 and ear_xs_f) else 0.0
+            both_wrists_vis = curr[9, 2] >= conf_th and curr[10, 2] >= conf_th
+            typing_spread = bool(
+                both_wrists_vis
+                and min(fa_l_raw, fa_r_raw) <= 0.02
+                and float(np.linalg.norm(curr[9, :2] - curr[10, :2])) >= 0.62 * eff_sh_w
+            )
             for lx1, ly1, lx2, ly2 in laptop_boxes_norm:
                 lcx, lcy = (lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5
-                if abs(lcx - sh_cx) <= max_lx and -0.05 <= (lcy - sh_mid_y) <= max_ly:
-                    facing_laptop = True
-                    break
+                if wrists_occluded:
+                    if abs(lcx - sh_cx) <= max(0.11, eff_sh_w * 1.15) and 0.0 <= (lcy - sh_mid_y) <= max(0.16, eff_torso_h * 1.15):
+                        facing_laptop = True
+                        break
+                elif typing_spread and wrists_at_desk:
+                    head_facing_lap = (abs(head_dir_x) < 0.008) or ((head_dir_x * (lcx - sh_cx)) >= 0.0)
+                    if head_facing_lap:
+                        any_between = any(
+                            max(0.0, lx1 - float(curr[wi_f, 0]), float(curr[wi_f, 0]) - lx2) <= 0.11
+                            and (min(sh_cx, lcx) - 0.03) <= float(curr[wi_f, 0]) <= (max(sh_cx, lcx) + 0.03)
+                            and (ly1 - 0.04) <= float(curr[wi_f, 1]) <= (ly2 + 0.10)
+                            for wi_f in (9, 10)
+                        )
+                        if any_between:
+                            facing_laptop = True
+                            break
         # Detect sitting directly in front of a desktop monitor even when keyboard/mouse is occluded by desk edge
         facing_monitor = False
         if monitor_boxes_norm and (at_kb_mouse or wrists_at_desk or wrists_occluded):
@@ -567,13 +595,17 @@ class ActionSequenceClassifier:
                     both_wrists_tight_cup = True
 
             # Elevated two-hand phone holding: BOTH forearms clearly angled UPWARD off the desk with converged palms
-            # in front of chest/upper-torso (unmistakably distinct from downward keyboard typing even in front of a laptop!)
+            # AND head pitched down/forward toward hands (blocks laughing/leaning-back & cross-legged talking false triggers)
+            head_pitched_toward_hands = True
+            if curr[0, 2] >= 0.25 and ear_ys:
+                head_pitched_toward_hands = float(curr[0, 1]) >= (float(np.mean(ear_ys)) - 0.05 * head_h)
             if (
                 not two_hands_elevated
                 and elbows_tucked
-                and fa_l_up >= 0.14
-                and fa_r_up >= 0.14
-                and (w_dist <= 0.44 * eff_sh_w or palm_dist <= 0.36 * eff_sh_w)
+                and head_pitched_toward_hands
+                and fa_l_up >= 0.16
+                and fa_r_up >= 0.16
+                and (w_dist <= 0.62 * eff_sh_w or palm_dist <= 0.48 * eff_sh_w)
                 and mean_wrist_y >= (sh_mid_y - 0.05 * eff_torso_h)
                 and mean_wrist_y <= (sh_mid_y + 0.78 * eff_torso_h)
                 and not near_book_or_notes
@@ -927,7 +959,8 @@ class ActionSequenceClassifier:
         raw_tag = eval_res.activity_tag or "Sitting"
         prev_confirmed = self._last_confirmed_activity.get(track_id, "")
         ws_prev = self._workstation_last.get(track_id)
-        recent_ws_tag = ws_prev[1] if (ws_prev is not None and (now - ws_prev[0]) <= 2.5) else None
+        # Keep workstation stickiness crisp (1.0s) so hands leaving laptop to talk/laugh switch to Talking promptly
+        recent_ws_tag = ws_prev[1] if (ws_prev is not None and (now - ws_prev[0]) <= 1.0) else None
 
         # Track active workstation stickiness (prevents brief wrist occlusion behind laptop screen from dropping Laptop Work)
         if raw_tag in {"Laptop Work", "Monitor Work"}:

@@ -648,42 +648,59 @@ class VisionEngineService:
                         )
                         dev_snap = self.model_manager.profile.device
                         half_snap = self.model_manager.profile.use_fp16
-                        # Snapshot tight wrist/palm crop coordinates on native 1080p frame for small in-hand phones
-                        wrist_crops_spec: list[tuple[int, int, int, int]] = []
+                        # Snapshot hands + upper-body ROI crop coordinates for ALL tracked people (up to 8) on raw 1080p frame
+                        wrist_crops_spec: list[tuple[int, int, int, int, float]] = []
                         raw_h_f, raw_w_f = frame.shape[:2]
                         if analyzer is not None and analyzer.last_overlay_persons:
-                            for op_p in analyzer.last_overlay_persons[:4]:
+                            for op_p in analyzer.last_overlay_persons[:8]:
                                 kpn = op_p.get("kps_norm")
                                 bn = op_p.get("bbox_norm")
-                                if not kpn or len(kpn) < 11 or not bn:
+                                if not bn:
                                     continue
+                                bx0_p = float(bn[0]) * raw_w_f
+                                by0_p = float(bn[1]) * raw_h_f
+                                bx1_p = float(bn[2]) * raw_w_f
+                                by1_p = float(bn[3]) * raw_h_f
+                                bw_px = max(40.0, bx1_p - bx0_p)
+                                bh_px = max(40.0, by1_p - by0_p)
                                 w_pts_px: list[tuple[float, float]] = []
-                                for wi, ei in ((9, 7), (10, 8)):
-                                    if float(kpn[wi][2]) >= 0.22:
-                                        wx_p = float(kpn[wi][0]) * raw_w_f
-                                        wy_p = float(kpn[wi][1]) * raw_h_f
-                                        w_pts_px.append((wx_p, wy_p))
-                                        if float(kpn[ei][2]) >= 0.22:
-                                            ex_p = float(kpn[ei][0]) * raw_w_f
-                                            ey_p = float(kpn[ei][1]) * raw_h_f
-                                            w_pts_px.append((wx_p + 0.35 * (wx_p - ex_p), wy_p + 0.35 * (wy_p - ey_p)))
-                                if not w_pts_px:
-                                    continue
-                                bw_px = max(40.0, (float(bn[2]) - float(bn[0])) * raw_w_f)
-                                bh_px = max(40.0, (float(bn[3]) - float(bn[1])) * raw_h_f)
-                                pad_px = max(48.0, min(110.0, 0.38 * max(bw_px, bh_px)))
-                                cx0 = max(0, int(min(p[0] for p in w_pts_px) - pad_px))
-                                cy0 = max(0, int(min(p[1] for p in w_pts_px) - pad_px))
-                                cx1 = min(raw_w_f, int(max(p[0] for p in w_pts_px) + pad_px))
-                                cy1 = min(raw_h_f, int(max(p[1] for p in w_pts_px) + pad_px))
-                                if (cx1 - cx0) >= 48 and (cy1 - cy0) >= 48:
-                                    wrist_crops_spec.append((cx0, cy0, cx1, cy1))
-                        raw_crops_data = [
-                            (cx0, cy0, cx1, cy1, frame[cy0:cy1, cx0:cx1].copy())
-                            for (cx0, cy0, cx1, cy1) in wrist_crops_spec
-                        ]
+                                if kpn and len(kpn) >= 11:
+                                    for wi, ei in ((9, 7), (10, 8)):
+                                        if float(kpn[wi][2]) >= 0.22:
+                                            wx_p = float(kpn[wi][0]) * raw_w_f
+                                            wy_p = float(kpn[wi][1]) * raw_h_f
+                                            w_pts_px.append((wx_p, wy_p))
+                                            if float(kpn[ei][2]) >= 0.22:
+                                                ex_p = float(kpn[ei][0]) * raw_w_f
+                                                ey_p = float(kpn[ei][1]) * raw_h_f
+                                                w_pts_px.append((wx_p + 0.35 * (wx_p - ex_p), wy_p + 0.35 * (wy_p - ey_p)))
+                                # Always prefer tight wrist+hand ROI crop so distant/small phones fill the crop; fall back to upper body only if wrists are occluded
+                                if w_pts_px:
+                                    pad_px = max(52.0, min(115.0, 0.40 * max(bw_px, bh_px)))
+                                    cx0 = max(0, int(min(p[0] for p in w_pts_px) - pad_px))
+                                    cy0 = max(0, int(min(p[1] for p in w_pts_px) - pad_px))
+                                    cx1 = min(raw_w_f, int(max(p[0] for p in w_pts_px) + pad_px))
+                                    cy1 = min(raw_h_f, int(max(p[1] for p in w_pts_px) + pad_px))
+                                else:
+                                    pad_b = max(24.0, 0.16 * max(bw_px, bh_px))
+                                    cx0 = max(0, int(bx0_p - pad_b))
+                                    cy0 = max(0, int(by0_p - pad_b))
+                                    cx1 = min(raw_w_f, int(bx1_p + pad_b))
+                                    cy1 = min(raw_h_f, int(by1_p + pad_b * 0.6))
+                                cw_c, ch_c = cx1 - cx0, cy1 - cy0
+                                if cw_c >= 40 and ch_c >= 40:
+                                    up_sc = 2.0 if min(cw_c, ch_c) < 220 else 1.0
+                                    wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc))
+                        raw_crops_data = []
+                        for (cx0, cy0, cx1, cy1, up_sc) in wrist_crops_spec:
+                            c_raw = frame[cy0:cy1, cx0:cx1]
+                            if up_sc > 1.0:
+                                c_raw = cv2.resize(c_raw, (0, 0), fx=up_sc, fy=up_sc, interpolation=cv2.INTER_CUBIC)
+                            else:
+                                c_raw = c_raw.copy()
+                            raw_crops_data.append((cx0, cy0, up_sc, c_raw))
                         obj_model_name_snap = str(thresholds.object_detect_model or "yolo11m")
-                        wrist_phone_conf_snap = max(0.18, float(thresholds.phone_confidence) - 0.04)
+                        wrist_phone_conf_snap = max(0.15, float(thresholds.phone_confidence) - 0.08)
 
                         def _run_obj_job(
                             dm=det_model_snap,
@@ -714,7 +731,7 @@ class VisionEngineService:
                                         model_name=mname,
                                         imgsz=320,
                                     )
-                                    for cx0, cy0, _cx1, _cy1, cimg in wcrops:
+                                    for cx0, cy0, up_sc, cimg in wcrops:
                                         with self._infer_lock:
                                             wr = roi_m.predict(
                                                 cimg,
@@ -729,15 +746,16 @@ class VisionEngineService:
                                             bxy = wr[0].boxes.xyxy.cpu().numpy()
                                             bcf = wr[0].boxes.conf.cpu().numpy()
                                             bcl = wr[0].boxes.cls.cpu().numpy().astype(int)
+                                            inv_sc = 1.0 / max(1.0, float(up_sc))
                                             for bp, cfv, clv in zip(bxy, bcf, bcl):
                                                 if clv != 67:
                                                     continue
                                                 wrist_phones.append(
                                                     (
-                                                        (cx0 + float(bp[0])) / max(1, rw_full),
-                                                        (cy0 + float(bp[1])) / max(1, rh_full),
-                                                        (cx0 + float(bp[2])) / max(1, rw_full),
-                                                        (cy0 + float(bp[3])) / max(1, rh_full),
+                                                        (cx0 + float(bp[0]) * inv_sc) / max(1, rw_full),
+                                                        (cy0 + float(bp[1]) * inv_sc) / max(1, rh_full),
+                                                        (cx0 + float(bp[2]) * inv_sc) / max(1, rw_full),
+                                                        (cy0 + float(bp[3]) * inv_sc) / max(1, rh_full),
                                                         float(cfv),
                                                     )
                                                 )

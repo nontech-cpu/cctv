@@ -3171,6 +3171,91 @@ def test_vid_400pm_phone_in_front_of_laptop_occluded_heads_and_zero_flicker():
         assert by_role["Pari"]["on_phone"] is True and by_role["Pari"]["activity_tag"] == "On Phone", f"Pari wrong: {by_role['Pari']}"
 
 
+def test_vid_420pm_strict_laptop_ownership_talking_and_phone_accuracy():
+    """Targeted regression on 4:20 PM video: Sunil on beanbag NEVER Laptop Work, chatting Mitali+Pari -> Talking/Sitting (not Laptop Work), Pari phone & Sunil ear-call -> On Phone."""
+    frames_dir = Path(r"C:\Users\neera\.gemini\antigravity\brain\18eacf1c-d270-4bad-8570-7a746fddb48c\scratch\vid_420pm")
+    yolo11m_pt = Path("vision-engine/models/yolo11m.pt")
+    pose_pt = Path("vision-engine/models/yolo11n-pose.pt")
+    if not (frames_dir.exists() and yolo11m_pt.exists() and pose_pt.exists()):
+        pytest.skip("4:20 PM video frames or local YOLO weights unavailable")
+
+    import cv2
+    from ultralytics import YOLO
+
+    m_det = YOLO(str(yolo11m_pt))
+    m_pose = YOLO(str(pose_pt))
+    th = DynamicThresholds()
+
+    def _run_frame_seq(fname: str, repeat_n: int = 3, dt: float = 0.7):
+        img_full = cv2.imread(str(frames_dir / fname))
+        img = img_full[12:630, 100:1210]
+        rh, rw = img.shape[:2]
+        r_pose = m_pose.predict(img, imgsz=480, conf=0.25, verbose=False)[0]
+        r_det = m_det.predict(img, imgsz=640, conf=0.22, verbose=False)[0]
+        extra: list[tuple[float, float, float, float, float]] = []
+        if r_pose.boxes is not None:
+            p_boxes = r_pose.boxes.xyxy.cpu().numpy()
+            p_kps = r_pose.keypoints.data.cpu().numpy() if r_pose.keypoints is not None else None
+            for pi, pb in enumerate(p_boxes[:8]):
+                bw_p, bh_p = max(40.0, float(pb[2] - pb[0])), max(40.0, float(pb[3] - pb[1]))
+                w_pts = []
+                if p_kps is not None and pi < len(p_kps):
+                    kp = p_kps[pi]
+                    for wi, ei in ((9, 7), (10, 8)):
+                        if kp[wi, 2] >= 0.22:
+                            wx, wy = float(kp[wi, 0]), float(kp[wi, 1])
+                            w_pts.append((wx, wy))
+                            if kp[ei, 2] >= 0.22:
+                                w_pts.append((wx + 0.35 * (wx - float(kp[ei, 0])), wy + 0.35 * (wy - float(kp[ei, 1]))))
+                if w_pts:
+                    pad_p = max(52.0, min(115.0, 0.40 * max(bw_p, bh_p)))
+                    cx0, cy0 = max(0, int(min(p[0] for p in w_pts) - pad_p)), max(0, int(min(p[1] for p in w_pts) - pad_p))
+                    cx1, cy1 = min(rw, int(max(p[0] for p in w_pts) + pad_p)), min(rh, int(max(p[1] for p in w_pts) + pad_p))
+                else:
+                    pad_b = max(24.0, 0.16 * max(bw_p, bh_p))
+                    cx0, cy0 = max(0, int(pb[0] - pad_b)), max(0, int(pb[1] - pad_b))
+                    cx1, cy1 = min(rw, int(pb[2] + pad_b)), min(rh, int(pb[3] + pad_b * 0.6))
+                if (cx1 - cx0) >= 40 and (cy1 - cy0) >= 40:
+                    up_sc = 2.0 if min(cx1 - cx0, cy1 - cy0) < 220 else 1.0
+                    c_img = cv2.resize(img[cy0:cy1, cx0:cx1], (0, 0), fx=up_sc, fy=up_sc, interpolation=cv2.INTER_CUBIC) if up_sc > 1.0 else img[cy0:cy1, cx0:cx1]
+                    wr = m_det.predict(c_img, imgsz=320, conf=0.15, classes=[67], verbose=False)[0]
+                    if wr.boxes is not None and len(wr.boxes) > 0:
+                        for rb, rcf in zip(wr.boxes.xyxy.cpu().numpy(), wr.boxes.conf.cpu().numpy()):
+                            extra.append(((cx0 + float(rb[0]) / up_sc) / rw, (cy0 + float(rb[1]) / up_sc) / rh, (cx0 + float(rb[2]) / up_sc) / rw, (cy0 + float(rb[3]) / up_sc) / rh, float(rcf)))
+        an_f = CameraZoneAnalyzer(camera_id=310)
+        for s_i in range(repeat_n):
+            an_f.process_frame((rh, rw), r_pose, r_det, th, now=9000.0 + s_i * dt, det_frame_shape=(rh, rw), extra_phone_boxes=extra)
+        by_who: dict[str, dict[str, Any]] = {}
+        for p_out in an_f.last_overlay_persons:
+            bx1, by1, bx2, by2 = p_out["bbox_norm"]
+            cx_p = (bx1 + bx2) * 0.5
+            if cx_p < 0.42:
+                who = "Sunil" if by1 < 0.25 else ("Parul" if by1 < 0.42 else "Meethanshu")
+            else:
+                who = "Pari" if by1 < 0.40 else "Mitali"
+            by_who[who] = p_out
+        return by_who
+
+    # f_0000: Sunil on beanbag (Sitting, NOT Laptop Work), Mitali hands off laptop (Sitting, NOT Laptop Work), Pari holding phone (On Phone!)
+    r0 = _run_frame_seq("f_0000.jpg", repeat_n=3, dt=0.6)
+    assert r0["Sunil"]["activity_tag"] != "Laptop Work" and r0["Sunil"]["on_phone"] is False, f"f_0000 Sunil wrong: {r0['Sunil']}"
+    assert r0["Mitali"]["activity_tag"] != "Laptop Work" and r0["Mitali"]["on_phone"] is False, f"f_0000 Mitali wrong: {r0['Mitali']}"
+    assert r0["Pari"]["on_phone"] is True and r0["Pari"]["activity_tag"] == "On Phone", f"f_0000 Pari wrong: {r0['Pari']}"
+
+    # f_0231: Sunil touching mouth (NOT On Phone, NOT Laptop Work!), Pari holding phone (On Phone!), Meethanshu typing (Laptop Work!)
+    r2 = _run_frame_seq("f_0231.jpg", repeat_n=3, dt=0.6)
+    assert r2["Sunil"]["activity_tag"] != "Laptop Work" and r2["Sunil"]["on_phone"] is False, f"f_0231 Sunil wrong: {r2['Sunil']}"
+    assert r2["Pari"]["on_phone"] is True and r2["Pari"]["activity_tag"] == "On Phone", f"f_0231 Pari wrong: {r2['Pari']}"
+    assert r2["Meethanshu"]["on_phone"] is False and r2["Meethanshu"]["activity_tag"] == "Laptop Work", f"f_0231 Meethanshu wrong: {r2['Meethanshu']}"
+    assert r2["Mitali"]["on_phone"] is False, f"f_0231 Mitali wrong: {r2['Mitali']}"
+
+    # f_0695: Pari & Mitali chatting/laughing with hands off laptops -> Talking (NOT Laptop Work, NOT On Phone!); Sunil ear-call -> On Phone!
+    r6 = _run_frame_seq("f_0695.jpg", repeat_n=3, dt=0.7)
+    assert r6["Mitali"]["activity_tag"] == "Talking" and r6["Mitali"]["on_phone"] is False, f"f_0695 Mitali wrong: {r6['Mitali']}"
+    assert r6["Pari"]["activity_tag"] == "Talking" and r6["Pari"]["on_phone"] is False, f"f_0695 Pari wrong: {r6['Pari']}"
+    assert r6["Sunil"]["on_phone"] is True and r6["Sunil"]["activity_tag"] == "On Phone", f"f_0695 Sunil wrong: {r6['Sunil']}"
+
+
 
 
 
