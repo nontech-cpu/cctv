@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import time
 import urllib.error
@@ -21,7 +22,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy import asc, or_
 from sqlalchemy.orm import Session, selectinload
 
-from app.config import get_settings
+from app.config import ROOT_ENV_PATH, get_settings
 from app.database import SessionLocal, get_db
 from app.models import (
     CustomGarment,
@@ -251,6 +252,27 @@ def _apply_worker_payload(
     return sess
 
 
+def _read_live_dispatch_url() -> str:
+    """Read MODAL_TRYON_DISPATCH_URL dynamically from .env so Colab tunnel refreshes work without backend restart."""
+    cfg = get_settings()
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return _normalize_dispatch_url(cfg.modal_tryon_dispatch_url)
+    try:
+        if ROOT_ENV_PATH.exists():
+            for line in ROOT_ENV_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k.strip() == "MODAL_TRYON_DISPATCH_URL":
+                    live_val = v.strip().strip('"').strip("'")
+                    if live_val:
+                        return _normalize_dispatch_url(live_val)
+    except Exception:
+        pass
+    return _normalize_dispatch_url(cfg.modal_tryon_dispatch_url)
+
+
 def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
     """Background task: dispatch TryOnSession onto Modal/Colab GPU worker without blocking HTTP."""
     cfg = get_settings()
@@ -261,7 +283,7 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
         if not sess:
             return
 
-        dispatch_url = _normalize_dispatch_url(cfg.modal_tryon_dispatch_url)
+        dispatch_url = _read_live_dispatch_url()
         if not dispatch_url:
             sess.status = "failed"
             sess.progress_percent = 0
@@ -397,10 +419,11 @@ def get_tryon_config():
     cfg = get_settings()
     storage = get_tryon_storage()
     categories = [c.strip() for c in cfg.tryon_allowed_categories.split(",") if c.strip()]
+    has_dispatch = bool(_read_live_dispatch_url())
     return TryOnConfigOut(
         storage_mode="s3" if storage.is_s3_enabled() else "local",
-        modal_configured=bool(cfg.modal_tryon_dispatch_url.strip()),
-        modal_dispatch_url_set=bool(cfg.modal_tryon_dispatch_url.strip()),
+        modal_configured=has_dispatch,
+        modal_dispatch_url_set=has_dispatch,
         max_upload_mb=int(cfg.tryon_max_upload_mb),
         supported_categories=categories,
         inference_steps=int(cfg.tryon_inference_steps),
