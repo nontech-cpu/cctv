@@ -54,6 +54,7 @@ from app.tryon_schemas import (
     StoreOut,
     TryOnConfigOut,
     TryOnConfigUpdate,
+    TryOnHealthOut,
     TryOnSessionCreate,
     TryOnSessionOut,
     UploadAssetOut,
@@ -292,6 +293,98 @@ def _read_live_dispatch_url(db: Optional[Session] = None) -> str:
     return _normalize_dispatch_url(cfg.modal_tryon_dispatch_url)
 
 
+def _probe_gpu_health(dispatch_url: str, timeout: float = 3.0) -> dict[str, Any]:
+    """Verify whether the configured Colab/Modal GPU endpoint is actively reachable."""
+    clean = _normalize_dispatch_url(dispatch_url)
+    if not clean:
+        return {
+            "gpu_dispatch_url": "",
+            "gpu_configured": False,
+            "gpu_online": False,
+            "gpu_device": "",
+            "gpu_health_error": "No GPU worker link saved yet. Start Google Colab T4 or Modal and save its link.",
+        }
+
+    parsed = urllib.parse.urlparse(clean)
+    if not parsed.scheme or not parsed.netloc:
+        return {
+            "gpu_dispatch_url": clean,
+            "gpu_configured": True,
+            "gpu_online": False,
+            "gpu_device": "",
+            "gpu_health_error": "Invalid GPU URL format. Expected https://...trycloudflare.com/dispatch_tryon or ngrok URL.",
+        }
+
+    # Skip network probe for modal.run serverless scale-to-zero dispatch URLs unless `/health` exists;
+    # for Colab quick-tunnels (`trycloudflare.com` / `ngrok`), query `/health` directly.
+    base_root = f"{parsed.scheme}://{parsed.netloc}"
+    if "modal.run" in (parsed.hostname or "").lower():
+        return {
+            "gpu_dispatch_url": clean,
+            "gpu_configured": True,
+            "gpu_online": True,
+            "gpu_device": "Modal Serverless GPU",
+            "gpu_health_error": "",
+        }
+
+    health_url = f"{base_root}/health"
+    try:
+        req = urllib.request.Request(
+            health_url,
+            headers={
+                "User-Agent": "VisionOps-Backend/1.0",
+                "ngrok-skip-browser-warning": "1",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw.strip() else {}
+        if data.get("status") == "ok":
+            dev = str(data.get("device") or ("CUDA GPU" if data.get("cuda") else "CPU"))
+            return {
+                "gpu_dispatch_url": clean,
+                "gpu_configured": True,
+                "gpu_online": True,
+                "gpu_device": dev,
+                "gpu_health_error": "",
+            }
+        return {
+            "gpu_dispatch_url": clean,
+            "gpu_configured": True,
+            "gpu_online": False,
+            "gpu_device": "",
+            "gpu_health_error": "GPU endpoint responded unexpectedly. Re-run Colab Cell 2 and save the fresh link.",
+        }
+    except urllib.error.HTTPError as exc:
+        if exc.code == 530:
+            msg = "Colab tunnel offline (Cloudflare 530). Open Google Colab, Run all, and save the active link."
+        else:
+            msg = f"GPU endpoint returned HTTP {exc.code}. Verify the active Colab / Modal link."
+        return {
+            "gpu_dispatch_url": clean,
+            "gpu_configured": True,
+            "gpu_online": False,
+            "gpu_device": "",
+            "gpu_health_error": msg,
+        }
+    except Exception as exc:
+        raw_err = str(exc)
+        if "getaddrinfo failed" in raw_err or "NameResolutionError" in raw_err or "11001" in raw_err:
+            msg = "Saved Colab quick-tunnel link expired (DNS gone after Colab closed). Start Colab and paste the active link."
+        elif "timed out" in raw_err.lower():
+            msg = "GPU worker timed out responding to health check. Ensure Colab tab is open and running."
+        else:
+            msg = f"GPU worker unreachable: {raw_err}"
+        return {
+            "gpu_dispatch_url": clean,
+            "gpu_configured": True,
+            "gpu_online": False,
+            "gpu_device": "",
+            "gpu_health_error": msg,
+        }
+
+
 def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
     """Background task: dispatch TryOnSession onto Modal/Colab GPU worker without blocking HTTP."""
     cfg = get_settings()
@@ -308,10 +401,20 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
             sess.progress_percent = 0
             sess.status_message = "GPU Worker URL not configured"
             sess.error_message = (
-                "MODAL_TRYON_DISPATCH_URL is not configured in .env. "
-                "Start the free Google Colab T4 notebook (`ai-worker/VisionOps_TryOn_Colab.ipynb`) "
-                "or deploy `ai-worker/modal_app.py`, then paste its URL into `.env`."
+                "No GPU Worker link saved yet. Open Google Colab T4 (`Open Colab T4`), run all cells, "
+                "and save the link in the box above."
             )
+            sess.updated_at = utcnow()
+            db.commit()
+            return
+
+        # Fast pre-flight health check so expired yesterday tunnels fail cleanly with guidance
+        health = _probe_gpu_health(dispatch_url, timeout=3.0)
+        if not health["gpu_online"]:
+            sess.status = "failed"
+            sess.progress_percent = 0
+            sess.status_message = "GPU Worker Offline or Expired"
+            sess.error_message = str(health["gpu_health_error"])
             sess.updated_at = utcnow()
             db.commit()
             return
@@ -349,7 +452,11 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
                 "" if is_local_backend else f"{webhook_base_url.rstrip('/')}/api/tryon/uploads/presign"
             ),
         }
-        headers = {"Content-Type": "application/json", "User-Agent": "VisionOps-Backend/1.0"}
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "VisionOps-Backend/1.0",
+            "ngrok-skip-browser-warning": "1",
+        }
         if cfg.modal_auth_token.strip():
             headers["Authorization"] = f"Bearer {cfg.modal_auth_token.strip()}"
 
@@ -381,7 +488,10 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
                 try:
                     poll_req = urllib.request.Request(
                         status_url,
-                        headers={"User-Agent": "VisionOps-Backend/1.0"},
+                        headers={
+                            "User-Agent": "VisionOps-Backend/1.0",
+                            "ngrok-skip-browser-warning": "1",
+                        },
                         method="GET",
                     )
                     with urllib.request.urlopen(poll_req, timeout=20.0) as poll_resp:
@@ -434,17 +544,29 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
 
 
 @router.get("/config", response_model=TryOnConfigOut)
-def get_tryon_config(db: Session = Depends(get_db)):
+def get_tryon_config(
+    check_health: bool = Query(default=False),
+    db: Session = Depends(get_db),
+):
     cfg = get_settings()
     storage = get_tryon_storage()
     categories = [c.strip() for c in cfg.tryon_allowed_categories.split(",") if c.strip()]
     resolved_url = _read_live_dispatch_url(db)
     has_dispatch = bool(resolved_url)
+    health = _probe_gpu_health(resolved_url, timeout=3.0) if (check_health and has_dispatch) else {
+        "gpu_online": False,
+        "gpu_device": "",
+        "gpu_health_error": "",
+    }
     return TryOnConfigOut(
         storage_mode="s3" if storage.is_s3_enabled() else "local",
         modal_configured=has_dispatch,
         modal_dispatch_url_set=has_dispatch,
         gpu_dispatch_url=resolved_url,
+        gpu_online=bool(health["gpu_online"]),
+        gpu_device=str(health["gpu_device"]),
+        gpu_health_error=str(health["gpu_health_error"]),
+        colab_notebook_url=str(cfg.tryon_colab_notebook_url),
         max_upload_mb=int(cfg.tryon_max_upload_mb),
         supported_categories=categories,
         inference_steps=int(cfg.tryon_inference_steps),
@@ -454,6 +576,12 @@ def get_tryon_config(db: Session = Depends(get_db)):
             "Upload unlimited cloth photos or screenshots (front, back, side, close-up prints) for exact design & texture refinement."
         ),
     )
+
+
+@router.get("/config/health", response_model=TryOnHealthOut)
+def check_tryon_gpu_health(db: Session = Depends(get_db)):
+    resolved_url = _read_live_dispatch_url(db)
+    return TryOnHealthOut(**_probe_gpu_health(resolved_url, timeout=3.0))
 
 
 @router.put("/config", response_model=TryOnConfigOut)
@@ -466,7 +594,7 @@ def update_tryon_config(payload: TryOnConfigUpdate, db: Session = Depends(get_db
     row.tryon_gpu_dispatch_url = cleaned
     row.updated_at = utcnow()
     db.commit()
-    return get_tryon_config(db=db)
+    return get_tryon_config(check_health=True, db=db)
 
 
 @router.get("/stores", response_model=list[StoreOut])

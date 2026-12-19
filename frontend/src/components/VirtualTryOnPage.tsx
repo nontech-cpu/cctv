@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CheckCircle2,
   ClipboardPaste,
+  ExternalLink,
   Layers,
   Loader2,
   Plus,
@@ -22,6 +23,7 @@ import type {
   TryOnCatalogFilters,
   TryOnCatalogItem,
   TryOnConfig,
+  TryOnGpuHealth,
   TryOnSession,
   TryOnSourceMode,
   TryOnStore,
@@ -153,9 +155,23 @@ export function VirtualTryOnPage() {
   const [gpuUrlInput, setGpuUrlInput] = useState("");
   const [savingGpuUrl, setSavingGpuUrl] = useState(false);
   const [gpuSavedOk, setGpuSavedOk] = useState(false);
+  const [gpuHealth, setGpuHealth] = useState<TryOnGpuHealth | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
 
   const clothInputRef = useRef<HTMLInputElement | null>(null);
   const personInputRef = useRef<HTMLInputElement | null>(null);
+
+  const refreshGpuHealth = useCallback(async () => {
+    setCheckingHealth(true);
+    try {
+      const h = await api.checkTryOnHealth();
+      setGpuHealth(h);
+    } catch {
+      // Keep last known health if backend temporarily unreachable
+    } finally {
+      setCheckingHealth(false);
+    }
+  }, []);
 
   const loadBootstrap = useCallback(async () => {
     try {
@@ -166,6 +182,17 @@ export function VirtualTryOnPage() {
       ]);
       setConfig(cfg);
       setGpuUrlInput(cfg.gpu_dispatch_url || "");
+      if (cfg.modal_configured) {
+        void refreshGpuHealth();
+      } else {
+        setGpuHealth({
+          gpu_dispatch_url: "",
+          gpu_configured: false,
+          gpu_online: false,
+          gpu_device: "",
+          gpu_health_error: "No GPU link saved yet.",
+        });
+      }
       if (cfg.supported_categories.length > 0) {
         setGarmentCategory((prev) =>
           cfg.supported_categories.includes(prev) ? prev : cfg.supported_categories[0]
@@ -496,54 +523,116 @@ export function VirtualTryOnPage() {
         </div>
       </div>
 
-      {/* Direct GPU Worker URL Bar (Zero .env Editing Required!) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/90 p-3 text-xs">
-        <div className="flex items-center gap-2 text-slate-300">
-          <span
-            className={`h-2.5 w-2.5 rounded-full ${
-              config?.modal_configured ? "bg-emerald-400" : "bg-amber-400"
-            }`}
-          />
-          <span className="font-semibold text-white">Colab / Modal GPU Link:</span>
-          <span className="hidden text-slate-400 sm:inline">
-            Paste your Colab URL directly here (no `.env` editor needed)
-          </span>
-        </div>
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            setSavingGpuUrl(true);
-            setGpuSavedOk(false);
-            setErrorMsg(null);
-            try {
-              const updated = await api.updateTryOnConfig(gpuUrlInput);
-              setConfig(updated);
-              setGpuUrlInput(updated.gpu_dispatch_url || "");
-              setGpuSavedOk(true);
-              window.setTimeout(() => setGpuSavedOk(false), 3000);
-            } catch (err) {
-              setErrorMsg(err instanceof Error ? err.message : "Failed to save GPU URL.");
-            } finally {
-              setSavingGpuUrl(false);
-            }
-          }}
-          className="flex flex-1 flex-wrap items-center gap-2 sm:max-w-xl"
-        >
-          <input
-            type="text"
-            value={gpuUrlInput}
-            onChange={(e) => setGpuUrlInput(e.target.value)}
-            placeholder="https://xxxx.trycloudflare.com/dispatch_tryon"
-            className="min-w-[220px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
-          />
-          <button
-            type="submit"
-            disabled={savingGpuUrl}
-            className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+      {/* Live 3-State GPU Worker Bar (Zero .env Editing Required!) */}
+      <div
+        className={`space-y-2.5 rounded-xl border p-3.5 text-xs ${
+          gpuHealth?.gpu_online
+            ? "border-emerald-500/35 bg-slate-900/90"
+            : config?.modal_configured
+            ? "border-rose-500/45 bg-rose-950/20"
+            : "border-amber-500/40 bg-amber-950/20"
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-slate-300">
+            <span
+              className={`h-2.5 w-2.5 rounded-full ${
+                gpuHealth?.gpu_online
+                  ? "bg-emerald-400"
+                  : config?.modal_configured
+                  ? "bg-rose-500"
+                  : "bg-amber-400"
+              }`}
+            />
+            <span className="font-semibold text-white">Colab / Modal GPU Link:</span>
+            {gpuHealth?.gpu_online ? (
+              <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+                Online · {gpuHealth.gpu_device || "GPU Ready"}
+              </span>
+            ) : config?.modal_configured ? (
+              <span className="rounded-full bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-300">
+                {checkingHealth ? "Checking..." : "Offline / Expired Link"}
+              </span>
+            ) : (
+              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
+                Not Configured
+              </span>
+            )}
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingGpuUrl(true);
+              setGpuSavedOk(false);
+              setErrorMsg(null);
+              try {
+                const updated = await api.updateTryOnConfig(gpuUrlInput);
+                setConfig(updated);
+                setGpuUrlInput(updated.gpu_dispatch_url || "");
+                setGpuHealth({
+                  gpu_dispatch_url: updated.gpu_dispatch_url || "",
+                  gpu_configured: updated.modal_configured,
+                  gpu_online: Boolean(updated.gpu_online),
+                  gpu_device: updated.gpu_device || "",
+                  gpu_health_error: updated.gpu_health_error || "",
+                });
+                setGpuSavedOk(true);
+                window.setTimeout(() => setGpuSavedOk(false), 3000);
+              } catch (err) {
+                setErrorMsg(err instanceof Error ? err.message : "Failed to save GPU URL.");
+              } finally {
+                setSavingGpuUrl(false);
+              }
+            }}
+            className="flex flex-1 flex-wrap items-center gap-2 sm:max-w-2xl"
           >
-            {savingGpuUrl ? "Saving..." : gpuSavedOk ? "Saved!" : "Save GPU URL"}
-          </button>
-        </form>
+            <input
+              type="text"
+              value={gpuUrlInput}
+              onChange={(e) => setGpuUrlInput(e.target.value)}
+              placeholder="Paste live Colab / ngrok / Modal URL here..."
+              className="min-w-[220px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
+            />
+            <button
+              type="submit"
+              disabled={savingGpuUrl}
+              className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {savingGpuUrl ? "Checking..." : gpuSavedOk ? "Saved!" : "Save GPU URL"}
+            </button>
+            <button
+              type="button"
+              disabled={checkingHealth || !config?.modal_configured}
+              onClick={() => void refreshGpuHealth()}
+              className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-45"
+              title="Re-test GPU connection"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${checkingHealth ? "animate-spin" : ""}`} />
+              Test Link
+            </button>
+            {config?.colab_notebook_url && (
+              <a
+                href={config.colab_notebook_url}
+                target="_blank"
+                rel="noreferrer"
+                className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Open Colab T4
+              </a>
+            )}
+          </form>
+        </div>
+
+        {!gpuHealth?.gpu_online && gpuHealth?.gpu_health_error && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-rose-200">
+            <span>{gpuHealth.gpu_health_error}</span>
+            <span className="text-slate-400">
+              Tip: Add free NGROK_AUTHTOKEN + NGROK_DOMAIN in Colab Secrets so your URL stays permanent every day.
+            </span>
+          </div>
+        )}
       </div>
 
       {errorMsg && (

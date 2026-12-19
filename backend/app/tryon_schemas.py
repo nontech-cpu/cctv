@@ -13,12 +13,24 @@ class TryOnConfigOut(BaseModel):
     modal_configured: bool
     modal_dispatch_url_set: bool
     gpu_dispatch_url: str = ""
+    gpu_online: bool = False
+    gpu_device: str = ""
+    gpu_health_error: str = ""
+    colab_notebook_url: str = ""
     max_upload_mb: int
     supported_categories: list[str]
     inference_steps: int
     guidance_scale: float
     angles: list[str]
     accepted_upload_hint: str
+
+
+class TryOnHealthOut(BaseModel):
+    gpu_dispatch_url: str = ""
+    gpu_configured: bool = False
+    gpu_online: bool = False
+    gpu_device: str = ""
+    gpu_health_error: str = ""
 
 
 class TryOnConfigUpdate(BaseModel):

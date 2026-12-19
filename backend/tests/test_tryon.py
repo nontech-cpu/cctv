@@ -81,10 +81,18 @@ def test_dynamic_catalog_inventory_filtering_and_cart():
         # 1b. Updating GPU URL from UI stores cleanly (auto-stripping prefix & appending /dispatch_tryon)
         up_cfg = client.put(
             "/api/tryon/config",
-            json={"gpu_dispatch_url": "MODAL_TRYON_DISPATCH_URL=https://sample-colab.trycloudflare.com"},
+            json={"gpu_dispatch_url": "MODAL_TRYON_DISPATCH_URL=https://dead-yesterday-tunnel.invalid"},
         )
         assert up_cfg.status_code == 200
-        assert up_cfg.json()["gpu_dispatch_url"] == "https://sample-colab.trycloudflare.com/dispatch_tryon"
+        up_data = up_cfg.json()
+        assert up_data["gpu_dispatch_url"] == "https://dead-yesterday-tunnel.invalid/dispatch_tryon"
+        assert up_data["gpu_online"] is False
+        assert "expired" in up_data["gpu_health_error"].lower() or "unreachable" in up_data["gpu_health_error"].lower()
+        assert up_data["colab_notebook_url"].startswith("https://colab.research.google.com/")
+
+        h_dead = client.get("/api/tryon/config/health")
+        assert h_dead.status_code == 200 and h_dead.json()["gpu_online"] is False
+
         # Reset back to empty so subsequent local tests stay isolated
         client.put("/api/tryon/config", json={"gpu_dispatch_url": ""})
 
@@ -324,22 +332,25 @@ def test_colab_zero_tunnel_inline_base64_and_polling_bridge():
             self.wfile.write(resp)
 
         def do_GET(self):
-            job_id = self.path.rsplit("/", 1)[-1]
-            resp = json.dumps(
-                {
-                    "job_id": job_id,
-                    "status": "completed",
-                    "progress_percent": 100,
-                    "status_message": "Done on mock Colab T4",
-                    "views_base64": {
-                        "front": sample_b64,
-                        "right": sample_b64,
-                        "back": sample_b64,
-                        "left": sample_b64,
-                    },
-                    "metadata": {"gpu": "Mock T4"},
-                }
-            ).encode("utf-8")
+            if self.path.startswith("/health"):
+                resp = json.dumps({"status": "ok", "cuda": True, "device": "Mock T4"}).encode("utf-8")
+            else:
+                job_id = self.path.rsplit("/", 1)[-1]
+                resp = json.dumps(
+                    {
+                        "job_id": job_id,
+                        "status": "completed",
+                        "progress_percent": 100,
+                        "status_message": "Done on mock Colab T4",
+                        "views_base64": {
+                            "front": sample_b64,
+                            "right": sample_b64,
+                            "back": sample_b64,
+                            "left": sample_b64,
+                        },
+                        "metadata": {"gpu": "Mock T4"},
+                    }
+                ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -355,6 +366,10 @@ def test_colab_zero_tunnel_inline_base64_and_polling_bridge():
         get_settings.cache_clear()
 
         with TestClient(app) as client:
+            h_live = client.get("/api/tryon/config/health").json()
+            assert h_live["gpu_online"] is True
+            assert h_live["gpu_device"] == "Mock T4"
+
             c_up = client.post(
                 "/api/tryon/uploads/direct",
                 json={

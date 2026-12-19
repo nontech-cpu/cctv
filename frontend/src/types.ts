@@ -311,12 +311,24 @@ export interface TryOnConfig {
   modal_configured: boolean;
   modal_dispatch_url_set: boolean;
   gpu_dispatch_url?: string;
+  gpu_online?: boolean;
+  gpu_device?: string;
+  gpu_health_error?: string;
+  colab_notebook_url?: string;
   max_upload_mb: number;
   supported_categories: string[];
   inference_steps: number;
   guidance_scale: number;
   angles: string[];
   accepted_upload_hint: string;
+}
+
+export interface TryOnGpuHealth {
+  gpu_dispatch_url: string;
+  gpu_configured: boolean;
+  gpu_online: boolean;
+  gpu_device: string;
+  gpu_health_error: string;
 }
 
 export interface TryOnStore {

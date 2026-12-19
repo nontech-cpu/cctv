@@ -16,6 +16,7 @@ import type {
   TryOnCatalogFilters,
   TryOnCatalogItem,
   TryOnConfig,
+  TryOnGpuHealth,
   TryOnSession,
   TryOnSourceMode,
   TryOnStore,
@@ -286,6 +287,7 @@ export const api = {
 
   // Virtual Try-On & Dynamic B2B Catalog APIs
   getTryOnConfig: () => request<TryOnConfig>("/api/tryon/config"),
+  checkTryOnHealth: () => request<TryOnGpuHealth>("/api/tryon/config/health"),
   updateTryOnConfig: (gpuDispatchUrl: string) =>
     request<TryOnConfig>("/api/tryon/config", {
       method: "PUT",
