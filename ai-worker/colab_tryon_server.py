@@ -256,9 +256,18 @@ class _PureOnnxFaceEngine:
         swap_inputs = self.swap_sess.get_inputs()
         self.swap_in_target = swap_inputs[0].name
         self.swap_in_source = swap_inputs[1].name
-        onnx_proto = onnx.load(swap_path)
-        self.emap = numpy_helper.to_array(onnx_proto.graph.initializer[-1]).astype(np.float32)
-        del onnx_proto
+        emap_cache = Path(swap_path).with_suffix(".emap.npy")
+        if emap_cache.is_file():
+            self.emap = np.load(str(emap_cache)).astype(np.float32)
+        else:
+            onnx_proto = onnx.load(swap_path)
+            self.emap = numpy_helper.to_array(onnx_proto.graph.initializer[-1]).astype(np.float32)
+            del onnx_proto
+            gc.collect()
+            try:
+                np.save(str(emap_cache), self.emap)
+            except Exception:
+                pass
 
         self.gfp_sess = None
         self.gfp_in = ""
@@ -1024,6 +1033,11 @@ def _run_mvadapter_4views(
         use_safetensors=True,
         low_cpu_mem_usage=True,
     )
+    # Move base SDXL weights to CUDA VRAM *BEFORE* loading 1.7 GB MV-Adapter so CPU RAM stays < 6 GB!
+    if device == "cuda":
+        pipe.to(device="cuda", dtype=dtype)
+        gc.collect()
+
     # Explicit SDXL scaled_linear DDPMScheduler avoids any custom DEIS config collisions
     clean_ddpm = DDPMScheduler(
         num_train_timesteps=1000,
@@ -1039,10 +1053,16 @@ def _run_mvadapter_4views(
         scheduler_class=DDPMScheduler,
     )
     pipe.init_custom_adapter(num_views=num_views)
+    if device == "cuda":
+        pipe.unet.to(device="cuda", dtype=dtype)
+        pipe.cond_encoder.to(device="cuda", dtype=dtype)
+        gc.collect()
+
     adapter_file = hf_hub_download("huanngzh/MV-Adapter", "mvadapter_i2mv_sdxl.safetensors")
-    adapter_sd = load_file(adapter_file, device="cpu")
+    adapter_sd = load_file(adapter_file, device="cuda" if device == "cuda" else "cpu")
     pipe.load_custom_adapter(adapter_sd, weight_name="mvadapter_i2mv_sdxl.safetensors")
     del adapter_sd
+    gc.collect()
 
     pipe.to(device=device, dtype=dtype)
     pipe.cond_encoder.to(device=device, dtype=dtype)
@@ -1127,16 +1147,17 @@ def load_t4_pipelines() -> dict[str, Any]:
         MODELS["gender_proc"] = None
         MODELS["gender_model"] = None
 
-    print("[Colab Worker] Loading Pure-ONNX Biometric Face Engine (SCRFD + ArcFace + InSwapper-128 + GFPGAN-1.4)...")
+    print("[Colab Worker] Pre-caching Pure-ONNX FaceID weights to disk (loaded lazily to keep CPU RAM < 6 GB)...")
     try:
-        det_p = hf_hub_download("Aitrepreneur/insightface", "models/buffalo_l/det_10g.onnx")
-        rec_p = hf_hub_download("Aitrepreneur/insightface", "models/buffalo_l/w600k_r50.onnx")
-        swp_p = hf_hub_download("Aitrepreneur/insightface", "inswapper_128.onnx")
-        gfp_p = hf_hub_download("facefusion/models-3.0.0", "gfpgan_1.4.onnx")
-        MODELS["face_engine"] = _PureOnnxFaceEngine(det_p, rec_p, swp_p, gfp_p)
+        MODELS["face_paths"] = {
+            "det": hf_hub_download("Aitrepreneur/insightface", "models/buffalo_l/det_10g.onnx"),
+            "rec": hf_hub_download("Aitrepreneur/insightface", "models/buffalo_l/w600k_r50.onnx"),
+            "swap": hf_hub_download("Aitrepreneur/insightface", "inswapper_128.onnx"),
+            "gfp": hf_hub_download("facefusion/models-3.0.0", "gfpgan_1.4.onnx"),
+        }
     except Exception as exc:
-        print(f"[Colab Worker] Warning — ONNX Face Engine failed to initialize: {exc}")
-        MODELS["face_engine"] = None
+        print(f"[Colab Worker] Warning — ONNX FaceID weights failed to cache: {exc}")
+        MODELS["face_paths"] = None
 
     _ensure_catvton_repo()
     _ensure_mvadapter_repo()
@@ -1242,7 +1263,7 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
             load_t4_pipelines()
             device = MODELS["device"]
             dtype = MODELS["dtype"]
-            face_engine: Optional[_PureOnnxFaceEngine] = MODELS.get("face_engine")
+            face_paths = MODELS.get("face_paths")
 
             _update_job(
                 job_id,
@@ -1256,7 +1277,17 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
             )
             photo_type = str(payload.get("user_photo_type") or "auto").lower()
             profile = _analyze_person_profile(person_raw)
-            src_face_latent = face_engine.extract_source_latent(person_raw) if face_engine else None
+
+            # Extract 512-D ArcFace latent lazily and immediately free ONNX sessions (~1.8 GB RAM saved!)
+            src_face_latent = None
+            if face_paths:
+                fe_tmp = _PureOnnxFaceEngine(
+                    face_paths["det"], face_paths["rec"], face_paths["swap"], None
+                )
+                try:
+                    src_face_latent = fe_tmp.extract_source_latent(person_raw)
+                finally:
+                    _release_cuda(fe_tmp)
 
             cloth_refs = payload.get("cloth_reference_images") or []
             if not cloth_refs:
@@ -1337,16 +1368,22 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
 
             # Seamless biometric face lock + GFPGAN 512x512 HD restoration on Front (0 deg)
             face_swapped = False
-            if face_engine is not None and needs_studio_body:
+            if face_paths and needs_studio_body and src_face_latent is not None:
                 _update_job(
                     job_id,
                     status="processing_front",
                     progress_percent=58,
                     status_message="Locking exact biometric facial identity (ONNX ArcFace + InSwapper + GFPGAN)...",
                 )
-                front_tryon_rgb, face_swapped = face_engine.swap_and_restore(
-                    front_tryon_rgb, src_face_latent, min_det_score=0.45
+                fe_front = _PureOnnxFaceEngine(
+                    face_paths["det"], face_paths["rec"], face_paths["swap"], face_paths["gfp"]
                 )
+                try:
+                    front_tryon_rgb, face_swapped = fe_front.swap_and_restore(
+                        front_tryon_rgb, src_face_latent, min_det_score=0.45
+                    )
+                finally:
+                    _release_cuda(fe_front)
 
             front_master_rgb, front_alpha_u8 = _purify_studio_background(front_tryon_rgb)
 
@@ -1409,13 +1446,19 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                     _release_cuda(catvton_back)
 
             # Optional Stage 3C: Biometric face polish on Right/Left profiles whenever landmarks are cleanly visible
-            if face_engine is not None and src_face_latent is not None:
-                for side_key in ("right", "left"):
-                    polished, ok = face_engine.swap_and_restore(
-                        rotated[side_key], src_face_latent, min_det_score=0.58
-                    )
-                    if ok:
-                        rotated[side_key] = polished
+            if face_paths and src_face_latent is not None:
+                fe_side = _PureOnnxFaceEngine(
+                    face_paths["det"], face_paths["rec"], face_paths["swap"], face_paths["gfp"]
+                )
+                try:
+                    for side_key in ("right", "left"):
+                        polished, ok = fe_side.swap_and_restore(
+                            rotated[side_key], src_face_latent, min_det_score=0.58
+                        )
+                        if ok:
+                            rotated[side_key] = polished
+                finally:
+                    _release_cuda(fe_side)
 
             views_rgb = {
                 "front": front_master_rgb,
