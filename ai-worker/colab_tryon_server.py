@@ -284,25 +284,9 @@ def _analyze_person_profile(person_rgb: np.ndarray) -> dict[str, Any]:
     gender = "man"
     face_bbox = None
 
-    # 1. Try InsightFace buffalo_l (free open weights) for accurate gender + face detection
-    face_app = MODELS.get("face_app")
-    if face_app is not None:
-        try:
-            bgr = cv2.cvtColor(person_rgb, cv2.COLOR_RGB2BGR)
-            faces = face_app.get(bgr)
-            if faces:
-                best = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
-                x1, y1, x2, y2 = [int(round(v)) for v in best.bbox]
-                face_bbox = (max(0, x1), max(0, y1), min(w, x2), min(h, y2))
-                raw_g = getattr(best, "gender", None)
-                if raw_g is not None:
-                    gender = "man" if int(raw_g) == 1 else "woman"
-        except Exception as exc:
-            print(f"[Colab Worker] InsightFace fallback note: {exc}")
-
-    # 2. SegFormer Face/Hair geometry fallback & attribute extraction
+    # 1. SegFormer Face/Hair geometry extraction (works cleanly at any resolution with zero Cython deps)
     face_ys, face_xs = np.where(seg == 11)
-    if face_bbox is None and len(face_xs) > 40:
+    if len(face_xs) > 40:
         face_bbox = (
             int(np.min(face_xs)),
             int(np.min(face_ys)),
@@ -315,6 +299,37 @@ def _analyze_person_profile(person_rgb: np.ndarray) -> dict[str, Any]:
     fx1, fy1, fx2, fy2 = face_bbox
     fw = max(24, fx2 - fx1)
     fh = max(24, fy2 - fy1)
+
+    # High-res square face+hair crop for gender classification & IP-Adapter-Plus-Face
+    pad_fx = int(fw * 0.42)
+    pad_fy_top = int(fh * 0.55)
+    pad_fy_bot = int(fh * 0.30)
+    cx1, cy1 = max(0, fx1 - pad_fx), max(0, fy1 - pad_fy_top)
+    cx2, cy2 = min(w, fx2 + pad_fx), min(h, fy2 + pad_fy_bot)
+    face_crop_rgb = person_rgb[cy1:cy2, cx1:cx2]
+    if face_crop_rgb.size == 0:
+        face_crop_rgb = person_rgb
+
+    # 2. Pure-PyTorch ViT gender classifier (free open weights, zero Cython build on Python 3.13)
+    gender_proc = MODELS.get("gender_proc")
+    gender_model = MODELS.get("gender_model")
+    gender_resolved = False
+    if gender_proc is not None and gender_model is not None:
+        try:
+            g_inputs = gender_proc(images=Image.fromarray(face_crop_rgb), return_tensors="pt")
+            g_inputs = {k: v.to(MODELS["device"]) for k, v in g_inputs.items()}
+            with torch.no_grad():
+                g_logits = gender_model(**g_inputs).logits
+            pred_id = int(g_logits.argmax(dim=-1).item())
+            raw_lbl = str(gender_model.config.id2label.get(pred_id, "")).lower()
+            if "female" in raw_lbl or "woman" in raw_lbl:
+                gender = "woman"
+                gender_resolved = True
+            elif "male" in raw_lbl or "man" in raw_lbl:
+                gender = "man"
+                gender_resolved = True
+        except Exception as exc:
+            print(f"[Colab Worker] Gender ViT fallback note: {exc}")
 
     hair_mask = seg == 2
     hair_ys, hair_xs = np.where(hair_mask)
@@ -331,8 +346,7 @@ def _analyze_person_profile(person_rgb: np.ndarray) -> dict[str, Any]:
     else:
         hair_length = "short neat"
 
-    # If InsightFace wasn't installed, infer rough gender only from obvious long hair if needed
-    if face_app is None and hair_length == "long":
+    if not gender_resolved and hair_length == "long":
         gender = "woman"
 
     skin_mask = seg == 11
@@ -363,16 +377,6 @@ def _analyze_person_profile(person_rgb: np.ndarray) -> dict[str, Any]:
     head_h_ratio = float(hy2 - hy1) / max(1, h)
     torso_below_chin_ratio = float(h - fy2) / max(1, h)
     clothes_ratio = float(np.sum(np.isin(seg, [4, 5, 6, 7]))) / max(1, h * w)
-
-    # High-res square face+hair crop for IP-Adapter-Plus-Face
-    pad_fx = int(fw * 0.42)
-    pad_fy_top = int(fh * 0.55)
-    pad_fy_bot = int(fh * 0.30)
-    cx1, cy1 = max(0, fx1 - pad_fx), max(0, fy1 - pad_fy_top)
-    cx2, cy2 = min(w, fx2 + pad_fx), min(h, fy2 + pad_fy_bot)
-    face_crop_rgb = person_rgb[cy1:cy2, cx1:cx2]
-    if face_crop_rgb.size == 0:
-        face_crop_rgb = person_rgb
 
     return {
         "gender": gender,
@@ -764,17 +768,18 @@ def load_t4_pipelines() -> dict[str, Any]:
     MODELS["seg_proc"] = AutoImageProcessor.from_pretrained(parser_id)
     MODELS["seg_model"] = AutoModelForSemanticSegmentation.from_pretrained(parser_id).to(device).eval()
 
-    # Optional InsightFace CPU analyzer for exact gender + face bbox (0 VRAM)
+    # Lightweight ViT gender classifier via transformers (zero Cython build, instant on Python 3.13)
     try:
-        from insightface.app import FaceAnalysis
+        from transformers import AutoModelForImageClassification
 
-        print("[Colab Worker] Loading InsightFace buffalo_l (CPU gender/face analyzer)...")
-        fa = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
-        fa.prepare(ctx_id=-1, det_size=(320, 320))
-        MODELS["face_app"] = fa
+        g_id = "rizvandwiki/gender-classification-2"
+        print("[Colab Worker] Loading lightweight ViT gender analyzer...")
+        MODELS["gender_proc"] = AutoImageProcessor.from_pretrained(g_id)
+        MODELS["gender_model"] = AutoModelForImageClassification.from_pretrained(g_id).to(device).eval()
     except Exception as exc:
-        print(f"[Colab Worker] InsightFace unavailable (using SegFormer fallback): {exc}")
-        MODELS["face_app"] = None
+        print(f"[Colab Worker] Gender ViT unavailable (using SegFormer fallback): {exc}")
+        MODELS["gender_proc"] = None
+        MODELS["gender_model"] = None
 
     _ensure_catvton_repo()
 
