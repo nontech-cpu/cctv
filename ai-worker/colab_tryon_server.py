@@ -139,17 +139,36 @@ def _release_cuda(*objs: Any) -> None:
         torch.cuda.empty_cache()
 
 
+def _load_fp16_image_encoder(device: str, dtype: torch.dtype):
+    from transformers import CLIPVisionModelWithProjection
+
+    enc = CLIPVisionModelWithProjection.from_pretrained(
+        "h94/IP-Adapter",
+        subfolder="models/image_encoder",
+        torch_dtype=dtype,
+        low_cpu_mem_usage=True,
+    )
+    if device == "cuda":
+        enc = enc.to("cuda", dtype=dtype)
+    return enc
+
+
 def _build_inpaint_pipe(device: str, dtype: torch.dtype):
     from diffusers import StableDiffusionInpaintPipeline
 
+    img_enc = _load_fp16_image_encoder(device, dtype)
     pipe = StableDiffusionInpaintPipeline.from_pretrained(
         "stable-diffusion-v1-5/stable-diffusion-inpainting",
+        image_encoder=img_enc,
         torch_dtype=dtype,
         low_cpu_mem_usage=True,
         safety_checker=None,
     )
     pipe.load_ip_adapter(
-        "h94/IP-Adapter", subfolder="models", weight_name="ip-adapter-plus_sd15.safetensors"
+        "h94/IP-Adapter",
+        subfolder="models",
+        weight_name="ip-adapter-plus_sd15.safetensors",
+        image_encoder_folder=None,
     )
     if device == "cuda":
         pipe = pipe.to("cuda", dtype=dtype)
@@ -160,6 +179,7 @@ def _build_inpaint_pipe(device: str, dtype: torch.dtype):
 def _build_mv_pipe(device: str, dtype: torch.dtype):
     from diffusers import ControlNetModel, StableDiffusionControlNetPipeline
 
+    img_enc = _load_fp16_image_encoder(device, dtype)
     controlnet = ControlNetModel.from_pretrained(
         "lllyasviel/control_v11p_sd15_openpose",
         torch_dtype=dtype,
@@ -168,12 +188,16 @@ def _build_mv_pipe(device: str, dtype: torch.dtype):
     pipe = StableDiffusionControlNetPipeline.from_pretrained(
         "SG161222/Realistic_Vision_V5.1_noVAE",
         controlnet=controlnet,
+        image_encoder=img_enc,
         torch_dtype=dtype,
         low_cpu_mem_usage=True,
         safety_checker=None,
     )
     pipe.load_ip_adapter(
-        "h94/IP-Adapter", subfolder="models", weight_name="ip-adapter-plus_sd15.safetensors"
+        "h94/IP-Adapter",
+        subfolder="models",
+        weight_name="ip-adapter-plus_sd15.safetensors",
+        image_encoder_folder=None,
     )
     if device == "cuda":
         pipe = pipe.to("cuda", dtype=dtype)
@@ -209,6 +233,7 @@ def load_t4_pipelines() -> dict[str, Any]:
     MODELS["device"] = device
     MODELS["dtype"] = dtype
     gc.collect()
+    print("[Colab Worker] Version: OOM-SAFE-V2 (FP16 single-stage CUDA loader)")
     print("[Colab Worker] SegFormer loaded & diffusion weights cached (OOM-safe mode ready).")
     return MODELS
 
@@ -262,7 +287,7 @@ def _parse_clothes_mask(person_rgb: np.ndarray, category: str) -> tuple[np.ndarr
 def _run_tryon_job(payload: dict[str, Any]) -> None:
     job_id = str(payload["job_id"])
     category = str(payload.get("garment_category") or "upper_body")
-    steps = max(16, min(26, int(payload.get("inference_steps") or 22)))
+    steps = max(16, min(22, int(payload.get("inference_steps") or 20)))
     # Multiples of 32 for clean SD1.5 / ControlNet UNet feature alignment
     target_w, target_h = 512, 672
 
@@ -480,6 +505,7 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
 def health():
     return {
         "status": "ok",
+        "version": "oom-safe-v2",
         "cuda": torch.cuda.is_available(),
         "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
     }
