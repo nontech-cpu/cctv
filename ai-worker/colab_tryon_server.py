@@ -8,6 +8,7 @@ Supports inline base64 images & polling (`/jobs/{job_id}`) so zero tunnel is nee
 from __future__ import annotations
 
 import base64
+import gc
 import hashlib
 import hmac
 import io
@@ -127,15 +128,65 @@ def _canonical_pose_canvas(angle: str, width: int = 512, height: int = 680) -> n
     return canvas
 
 
+def _release_cuda(*objs: Any) -> None:
+    for obj in objs:
+        try:
+            del obj
+        except Exception:
+            pass
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _build_inpaint_pipe(device: str, dtype: torch.dtype):
+    from diffusers import StableDiffusionInpaintPipeline
+
+    pipe = StableDiffusionInpaintPipeline.from_pretrained(
+        "stable-diffusion-v1-5/stable-diffusion-inpainting",
+        torch_dtype=dtype,
+        low_cpu_mem_usage=True,
+        safety_checker=None,
+    )
+    pipe.load_ip_adapter(
+        "h94/IP-Adapter", subfolder="models", weight_name="ip-adapter-plus_sd15.safetensors"
+    )
+    if device == "cuda":
+        pipe = pipe.to("cuda", dtype=dtype)
+        pipe.enable_attention_slicing()
+    return pipe
+
+
+def _build_mv_pipe(device: str, dtype: torch.dtype):
+    from diffusers import ControlNetModel, StableDiffusionControlNetPipeline
+
+    controlnet = ControlNetModel.from_pretrained(
+        "lllyasviel/control_v11p_sd15_openpose",
+        torch_dtype=dtype,
+        low_cpu_mem_usage=True,
+    )
+    pipe = StableDiffusionControlNetPipeline.from_pretrained(
+        "SG161222/Realistic_Vision_V5.1_noVAE",
+        controlnet=controlnet,
+        torch_dtype=dtype,
+        low_cpu_mem_usage=True,
+        safety_checker=None,
+    )
+    pipe.load_ip_adapter(
+        "h94/IP-Adapter", subfolder="models", weight_name="ip-adapter-plus_sd15.safetensors"
+    )
+    if device == "cuda":
+        pipe = pipe.to("cuda", dtype=dtype)
+        pipe.enable_attention_slicing()
+    return pipe
+
+
 def load_t4_pipelines() -> dict[str, Any]:
+    """Load lightweight parser permanently and pre-cache diffusion weights on disk (prevents 12.7 GB CPU RAM OOM)."""
     if MODELS:
         return MODELS
 
-    from diffusers import (
-        ControlNetModel,
-        StableDiffusionControlNetPipeline,
-        StableDiffusionInpaintPipeline,
-    )
+    from huggingface_hub import snapshot_download
     from transformers import AutoImageProcessor, AutoModelForSemanticSegmentation
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -146,40 +197,19 @@ def load_t4_pipelines() -> dict[str, Any]:
     MODELS["seg_proc"] = AutoImageProcessor.from_pretrained(parser_id)
     MODELS["seg_model"] = AutoModelForSemanticSegmentation.from_pretrained(parser_id).to(device).eval()
 
-    print("[Colab Worker] Loading SD1.5 Inpainting + IP-Adapter (exact cloth lock)...")
-    inpaint_pipe = StableDiffusionInpaintPipeline.from_pretrained(
-        "stable-diffusion-v1-5/stable-diffusion-inpainting",
-        torch_dtype=dtype,
-        safety_checker=None,
+    print("[Colab Worker] Pre-caching Try-On diffusion weights cleanly to disk...")
+    snapshot_download("stable-diffusion-v1-5/stable-diffusion-inpainting", ignore_patterns=["*.ckpt"])
+    snapshot_download("lllyasviel/control_v11p_sd15_openpose", ignore_patterns=["*.ckpt"])
+    snapshot_download("SG161222/Realistic_Vision_V5.1_noVAE", ignore_patterns=["*.ckpt", "*vae*"])
+    snapshot_download(
+        "h94/IP-Adapter",
+        allow_patterns=["models/ip-adapter-plus_sd15.safetensors", "models/image_encoder/*"],
     )
-    inpaint_pipe.load_ip_adapter(
-        "h94/IP-Adapter", subfolder="models", weight_name="ip-adapter-plus_sd15.safetensors"
-    )
-    inpaint_pipe.set_ip_adapter_scale(0.82)
-    if device == "cuda":
-        inpaint_pipe.enable_model_cpu_offload()
-    MODELS["inpaint_pipe"] = inpaint_pipe
 
-    print("[Colab Worker] Loading OpenPose ControlNet + RealisticVision for 360 views...")
-    controlnet = ControlNetModel.from_pretrained(
-        "lllyasviel/control_v11p_sd15_openpose",
-        torch_dtype=dtype,
-    )
-    mv_pipe = StableDiffusionControlNetPipeline.from_pretrained(
-        "SG161222/Realistic_Vision_V5.1_noVAE",
-        controlnet=controlnet,
-        torch_dtype=dtype,
-        safety_checker=None,
-    )
-    mv_pipe.load_ip_adapter(
-        "h94/IP-Adapter", subfolder="models", weight_name="ip-adapter-plus_sd15.safetensors"
-    )
-    mv_pipe.set_ip_adapter_scale(0.76)
-    if device == "cuda":
-        mv_pipe.enable_model_cpu_offload()
-    MODELS["mv_pipe"] = mv_pipe
     MODELS["device"] = device
-    print("[Colab Worker] All T4 GPU models loaded and ready.")
+    MODELS["dtype"] = dtype
+    gc.collect()
+    print("[Colab Worker] SegFormer loaded & diffusion weights cached (OOM-safe mode ready).")
     return MODELS
 
 
@@ -232,13 +262,15 @@ def _parse_clothes_mask(person_rgb: np.ndarray, category: str) -> tuple[np.ndarr
 def _run_tryon_job(payload: dict[str, Any]) -> None:
     job_id = str(payload["job_id"])
     category = str(payload.get("garment_category") or "upper_body")
-    steps = max(18, min(40, int(payload.get("inference_steps") or 28)))
+    steps = max(16, min(26, int(payload.get("inference_steps") or 22)))
     # Multiples of 32 for clean SD1.5 / ControlNet UNet feature alignment
     target_w, target_h = 512, 672
 
     try:
         with GPU_LOCK:
             load_t4_pipelines()
+            device = MODELS["device"]
+            dtype = MODELS["dtype"]
             _update_job(
                 job_id,
                 status="validating",
@@ -284,21 +316,25 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 sc = min((target_w * 0.40) / max(1, pw), (target_h * 0.28) / max(1, ph))
                 nw, nh = max(64, int(pw * sc)), max(64, int(ph * sc))
                 face_crop = cv2.resize(person_raw, (nw, nh), interpolation=cv2.INTER_LANCZOS4)
-                mv_pipe = MODELS["mv_pipe"]
-                mv_pipe.set_ip_adapter_scale(0.65)
-                pose_front = Image.fromarray(_canonical_pose_canvas("front", target_w, target_h))
-                person_canvas = np.array(
-                    mv_pipe(
-                        prompt="studio full upper body portrait of person standing facing camera, plain neutral gray background, neutral t-shirt and jeans, photorealistic",
-                        negative_prompt="blurry, distorted face, extra limbs, low quality",
-                        image=pose_front,
-                        ip_adapter_image=Image.fromarray(face_crop),
-                        width=target_w,
-                        height=target_h,
-                        num_inference_steps=steps,
-                        controlnet_conditioning_scale=0.65,
-                    ).images[0]
-                )
+                mv_pipe = _build_mv_pipe(device, dtype)
+                try:
+                    mv_pipe.set_ip_adapter_scale(0.65)
+                    pose_front = Image.fromarray(_canonical_pose_canvas("front", target_w, target_h))
+                    with torch.inference_mode():
+                        person_canvas = np.array(
+                            mv_pipe(
+                                prompt="studio full upper body portrait of person standing facing camera, plain neutral gray background, neutral t-shirt and jeans, photorealistic",
+                                negative_prompt="blurry, distorted face, extra limbs, low quality",
+                                image=pose_front,
+                                ip_adapter_image=Image.fromarray(face_crop),
+                                width=target_w,
+                                height=target_h,
+                                num_inference_steps=steps,
+                                controlnet_conditioning_scale=0.65,
+                            ).images[0]
+                        )
+                finally:
+                    _release_cuda(mv_pipe)
                 if person_canvas.shape[:2] != (target_h, target_w):
                     person_canvas = cv2.resize(person_canvas, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
             else:
@@ -329,25 +365,29 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                     255,
                 ).astype(np.uint8)
 
-            inpaint_pipe = MODELS["inpaint_pipe"]
-            inpaint_pipe.set_ip_adapter_scale(min(0.92, 0.72 + 0.05 * len(cleaned_cloths)))
-            # Multiple cloth photos tighten strength slightly so exact logo/pattern survives faithfully
-            denoise_strength = max(0.38, 0.58 - 0.04 * min(4, len(cleaned_cloths)))
-            front_pil = inpaint_pipe(
-                prompt=(
-                    f"photorealistic studio e-commerce virtual try-on, person wearing exact {category.replace('_', ' ')}, "
-                    "sharp garment logo, exact pattern and fabric folds, natural shadows"
-                ),
-                negative_prompt="deformed face, altered design, blurry logo, extra fingers, lowres",
-                image=Image.fromarray(guided),
-                mask_image=Image.fromarray(garment_mask),
-                ip_adapter_image=Image.fromarray(primary_front),
-                width=target_w,
-                height=target_h,
-                num_inference_steps=steps,
-                strength=denoise_strength,
-                guidance_scale=7.0,
-            ).images[0]
+            inpaint_pipe = _build_inpaint_pipe(device, dtype)
+            try:
+                inpaint_pipe.set_ip_adapter_scale(min(0.92, 0.72 + 0.05 * len(cleaned_cloths)))
+                denoise_strength = max(0.38, 0.58 - 0.04 * min(4, len(cleaned_cloths)))
+                with torch.inference_mode():
+                    front_pil = inpaint_pipe(
+                        prompt=(
+                            f"photorealistic studio e-commerce virtual try-on, person wearing exact {category.replace('_', ' ')}, "
+                            "sharp garment logo, exact pattern and fabric folds, natural shadows"
+                        ),
+                        negative_prompt="deformed face, altered design, blurry logo, extra fingers, lowres",
+                        image=Image.fromarray(guided),
+                        mask_image=Image.fromarray(garment_mask),
+                        ip_adapter_image=Image.fromarray(primary_front),
+                        width=target_w,
+                        height=target_h,
+                        num_inference_steps=steps,
+                        strength=denoise_strength,
+                        guidance_scale=7.0,
+                    ).images[0]
+            finally:
+                _release_cuda(inpaint_pipe)
+
             front_rgb = np.array(front_pil)
             if front_rgb.shape[:2] != (target_h, target_w):
                 front_rgb = cv2.resize(front_rgb, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
@@ -365,31 +405,35 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 status_message="Synthesizing consistent 360 Right, Back & Left views...",
             )
 
-            mv_pipe = MODELS["mv_pipe"]
-            mv_pipe.set_ip_adapter_scale(0.76)
+            mv_pipe = _build_mv_pipe(device, dtype)
             views_rgb: dict[str, np.ndarray] = {"front": front_rgb}
-            angle_specs = {
-                "right": ("side profile facing right (90 degrees), full outfit consistent with front", front_rgb if side_cloth is primary_front else side_cloth),
-                "back": ("rear back view facing away from camera (180 degrees), exact matching back outfit design", back_cloth),
-                "left": ("side profile facing left (270 degrees), full outfit consistent with front", front_rgb if side_cloth is primary_front else side_cloth),
-            }
-            for angle, (desc, ip_ref) in angle_specs.items():
-                pose_cn = Image.fromarray(_canonical_pose_canvas(angle, target_w, target_h))
-                out_pil = mv_pipe(
-                    prompt=f"photorealistic studio fashion model photo, {desc}, natural posture, crisp textile",
-                    negative_prompt="blurry, distorted limbs, extra arms, low quality",
-                    image=pose_cn,
-                    ip_adapter_image=Image.fromarray(ip_ref),
-                    width=target_w,
-                    height=target_h,
-                    num_inference_steps=steps,
-                    controlnet_conditioning_scale=0.68,
-                    guidance_scale=7.0,
-                ).images[0]
-                ang_rgb = np.array(out_pil)
-                if ang_rgb.shape[:2] != (target_h, target_w):
-                    ang_rgb = cv2.resize(ang_rgb, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
-                views_rgb[angle] = ang_rgb
+            try:
+                mv_pipe.set_ip_adapter_scale(0.76)
+                angle_specs = {
+                    "right": ("side profile facing right (90 degrees), full outfit consistent with front", front_rgb if side_cloth is primary_front else side_cloth),
+                    "back": ("rear back view facing away from camera (180 degrees), exact matching back outfit design", back_cloth),
+                    "left": ("side profile facing left (270 degrees), full outfit consistent with front", front_rgb if side_cloth is primary_front else side_cloth),
+                }
+                for angle, (desc, ip_ref) in angle_specs.items():
+                    pose_cn = Image.fromarray(_canonical_pose_canvas(angle, target_w, target_h))
+                    with torch.inference_mode():
+                        out_pil = mv_pipe(
+                            prompt=f"photorealistic studio fashion model photo, {desc}, natural posture, crisp textile",
+                            negative_prompt="blurry, distorted limbs, extra arms, low quality",
+                            image=pose_cn,
+                            ip_adapter_image=Image.fromarray(ip_ref),
+                            width=target_w,
+                            height=target_h,
+                            num_inference_steps=steps,
+                            controlnet_conditioning_scale=0.68,
+                            guidance_scale=7.0,
+                        ).images[0]
+                    ang_rgb = np.array(out_pil)
+                    if ang_rgb.shape[:2] != (target_h, target_w):
+                        ang_rgb = cv2.resize(ang_rgb, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+                    views_rgb[angle] = ang_rgb
+            finally:
+                _release_cuda(mv_pipe)
 
             views_b64 = {ang: _encode_webp_b64(rgb, quality=92) for ang, rgb in views_rgb.items()}
             refinement_score = round(min(1.0, 0.55 + 0.15 * math.log2(len(cleaned_cloths) + 1)), 3)
