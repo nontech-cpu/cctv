@@ -233,7 +233,8 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
     job_id = str(payload["job_id"])
     category = str(payload.get("garment_category") or "upper_body")
     steps = max(18, min(40, int(payload.get("inference_steps") or 28)))
-    target_w, target_h = 512, 680
+    # Multiples of 32 for clean SD1.5 / ControlNet UNet feature alignment
+    target_w, target_h = 512, 672
 
     try:
         with GPU_LOCK:
@@ -250,8 +251,6 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
             )
             ph, pw = person_raw.shape[:2]
             photo_type = str(payload.get("user_photo_type") or "auto").lower()
-            if photo_type == "auto":
-                photo_type = "face_portrait" if (ph / max(1, pw)) < 1.05 and max(ph, pw) <= 1200 else "full_or_half_body"
 
             cloth_refs = payload.get("cloth_reference_images") or []
             cleaned_cloths: list[tuple[np.ndarray, str]] = []
@@ -267,32 +266,41 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 (c for c, h_tag in cleaned_cloths if h_tag == "front"),
                 cleaned_cloths[0][0],
             )
-            back_cloth = next((c for c, h_tag in cleaned_cloths if h_tag == "back"), primary_front)
+            back_fallback = cleaned_cloths[1][0] if len(cleaned_cloths) >= 2 else primary_front
+            back_cloth = next((c for c, h_tag in cleaned_cloths if h_tag == "back"), back_fallback)
             side_cloth = next((c for c, h_tag in cleaned_cloths if h_tag == "side"), primary_front)
+
+            # Auto-detect close-up face/headshot vs full/half body via SegFormer body coverage
+            if photo_type == "auto":
+                _, raw_seg = _parse_clothes_mask(cv2.resize(person_raw, (target_w, target_h)), category)
+                face_px = int(np.sum(raw_seg == 11))
+                clothes_px = int(np.sum(np.isin(raw_seg, [4, 5, 6, 7])))
+                total_px = max(1, raw_seg.size)
+                is_closeup = (clothes_px / total_px) < 0.08 or (face_px / total_px) > 0.14
+                photo_type = "face_portrait" if is_closeup else "full_or_half_body"
 
             # Build person studio canvas (extend close-up portrait face into 3/4 body when needed)
             if photo_type == "face_portrait":
-                canvas = np.full((target_h, target_w, 3), 240, dtype=np.uint8)
-                sc = min((target_w * 0.42) / max(1, pw), (target_h * 0.28) / max(1, ph))
+                sc = min((target_w * 0.40) / max(1, pw), (target_h * 0.28) / max(1, ph))
                 nw, nh = max(64, int(pw * sc)), max(64, int(ph * sc))
                 face_crop = cv2.resize(person_raw, (nw, nh), interpolation=cv2.INTER_LANCZOS4)
-                ox, oy = (target_w - nw) // 2, int(target_h * 0.05)
-                canvas[oy : oy + nh, ox : ox + nw] = face_crop
                 mv_pipe = MODELS["mv_pipe"]
-                mv_pipe.set_ip_adapter_scale(0.62)
+                mv_pipe.set_ip_adapter_scale(0.65)
                 pose_front = Image.fromarray(_canonical_pose_canvas("front", target_w, target_h))
                 person_canvas = np.array(
                     mv_pipe(
-                        prompt="studio full body portrait of person standing facing camera, plain neutral gray background, neutral t-shirt and jeans, photorealistic",
+                        prompt="studio full upper body portrait of person standing facing camera, plain neutral gray background, neutral t-shirt and jeans, photorealistic",
                         negative_prompt="blurry, distorted face, extra limbs, low quality",
                         image=pose_front,
                         ip_adapter_image=Image.fromarray(face_crop),
+                        width=target_w,
+                        height=target_h,
                         num_inference_steps=steps,
                         controlnet_conditioning_scale=0.65,
                     ).images[0]
                 )
-                # Lock exact original face onto head top
-                person_canvas[oy : oy + nh, ox : ox + nw] = face_crop
+                if person_canvas.shape[:2] != (target_h, target_w):
+                    person_canvas = cv2.resize(person_canvas, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
             else:
                 person_canvas = cv2.resize(person_raw, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
 
@@ -334,11 +342,15 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 image=Image.fromarray(guided),
                 mask_image=Image.fromarray(garment_mask),
                 ip_adapter_image=Image.fromarray(primary_front),
+                width=target_w,
+                height=target_h,
                 num_inference_steps=steps,
                 strength=denoise_strength,
                 guidance_scale=7.0,
             ).images[0]
             front_rgb = np.array(front_pil)
+            if front_rgb.shape[:2] != (target_h, target_w):
+                front_rgb = cv2.resize(front_rgb, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
             # Pixel-exact identity & background lock outside garment mask
             front_rgb = np.where(garment_mask[:, :, None] == 0, person_canvas, front_rgb)
             # Force-restore Face(11), Hair(2), Background(0) if front photo was body shot
@@ -368,11 +380,16 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                     negative_prompt="blurry, distorted limbs, extra arms, low quality",
                     image=pose_cn,
                     ip_adapter_image=Image.fromarray(ip_ref),
+                    width=target_w,
+                    height=target_h,
                     num_inference_steps=steps,
                     controlnet_conditioning_scale=0.68,
                     guidance_scale=7.0,
                 ).images[0]
-                views_rgb[angle] = np.array(out_pil)
+                ang_rgb = np.array(out_pil)
+                if ang_rgb.shape[:2] != (target_h, target_w):
+                    ang_rgb = cv2.resize(ang_rgb, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+                views_rgb[angle] = ang_rgb
 
             views_b64 = {ang: _encode_webp_b64(rgb, quality=92) for ang, rgb in views_rgb.items()}
             refinement_score = round(min(1.0, 0.55 + 0.15 * math.log2(len(cleaned_cloths) + 1)), 3)

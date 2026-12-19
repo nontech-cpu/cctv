@@ -337,6 +337,8 @@ class TryOnInferenceService:
                 guidance_scale=guidance + 3.0,
             ).images[0]
             front_out_rgb = np.array(front_out_pil)
+            if front_out_rgb.shape[:2] != (target_h, target_w):
+                front_out_rgb = cv2.resize(front_out_rgb, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
             # Strictly restore unmasked face/hair/background pixels from person_canvas
             keep = agnostic_mask[:, :, None] == 0
             front_out_rgb = np.where(keep, person_canvas, front_out_rgb)
@@ -365,11 +367,16 @@ class TryOnInferenceService:
                 out_angle = self.multiview_pipe(
                     prompt=f"photorealistic fashion model photo, {angle_desc}{ref_hint}, crisp textile detail, studio lighting",
                     image=pose_cn,
+                    width=target_w,
+                    height=target_h,
                     num_inference_steps=steps,
                     controlnet_conditioning_scale=0.65,
                     guidance_scale=6.0,
                 ).images[0]
-                views_rgb[angle] = np.array(out_angle)
+                ang_arr = np.array(out_angle)
+                if ang_arr.shape[:2] != (target_h, target_w):
+                    ang_arr = cv2.resize(ang_arr, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+                views_rgb[angle] = ang_arr
 
             # Stage 4: Upload to S3/R2 (if configured) or send inline WebP over signed webhook
             result_urls: dict[str, str | None] = {}
