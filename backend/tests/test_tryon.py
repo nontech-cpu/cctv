@@ -520,3 +520,91 @@ def test_glb_3d_garment_upload_and_openweight_catvton_helpers():
     except ModuleNotFoundError as exc:
         # Local dev venv may omit torch; py_compile still verifies full worker syntax
         assert exc.name in {"torch", "diffusers", "transformers"}
+
+
+def test_mvadapter_streaming_fp16_loader_and_cleanup(tmp_path, monkeypatch):
+    """Verify key-by-key FP32->FP16 streaming loader matches 100% of weights with zero missing keys."""
+    import importlib.util
+    import types
+
+    spec = importlib.util.spec_from_file_location("colab_tryon_server", AI_WORKER_DIR / "colab_tryon_server.py")
+    assert spec and spec.loader
+    try:
+        import torch
+    except ModuleNotFoundError:
+        return
+
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class _DummyUnet(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.to_k_mv = torch.nn.Linear(8, 8, bias=False)
+            self.to_k_ref = torch.nn.Linear(8, 8, bias=False)
+
+    class _DummyCond(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv_in = torch.nn.Conv2d(3, 4, 1)
+
+    unet = _DummyUnet().to(dtype=torch.float16)
+    cond = _DummyCond().to(dtype=torch.float16)
+
+    # Full FP32 tensors (matching Hugging Face mvadapter_i2mv_sdxl.safetensors)
+    src_mv = torch.full((8, 8), 0.25, dtype=torch.float32)
+    src_ref = torch.full((8, 8), -0.5, dtype=torch.float32)
+    src_cw = torch.full((4, 3, 1, 1), 0.75, dtype=torch.float32)
+    src_cb = torch.full((4,), 0.125, dtype=torch.float32)
+    store = {
+        "to_k_mv.weight": src_mv,
+        "to_k_ref.weight": src_ref,
+        "conv_in.weight": src_cw,
+        "conv_in.bias": src_cb,
+    }
+    sf_path = tmp_path / "mock_mvadapter.safetensors"
+
+    try:
+        from safetensors.torch import save_file
+
+        save_file(store, str(sf_path))
+    except ModuleNotFoundError:
+        # Stub safetensors.safe_open so exact FP32->FP16 streaming logic executes on real torch tensors
+        class _MockSafeOpen:
+            def __init__(self, path, framework="pt", device="cpu"):
+                assert framework == "pt" and device == "cpu"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def keys(self):
+                return list(store.keys())
+
+            def get_tensor(self, k):
+                return store[k]
+
+        fake_st = types.ModuleType("safetensors")
+        fake_st.safe_open = _MockSafeOpen  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "safetensors", fake_st)
+
+    stats = mod.stream_load_mvadapter_fp16(unet, cond, sf_path, device="cpu", dtype=torch.float16)
+    assert stats["total_keys"] == 4
+    assert stats["loaded_unet"] == 2
+    assert stats["loaded_cond"] == 2
+    assert stats["missing_keys"] == []
+    assert unet.to_k_mv.weight.dtype == torch.float16
+    assert torch.allclose(unet.to_k_mv.weight.float(), src_mv, atol=1e-3)
+    assert torch.allclose(unet.to_k_ref.weight.float(), src_ref, atol=1e-3)
+    assert torch.allclose(cond.conv_in.weight.float(), src_cw, atol=1e-3)
+    assert torch.allclose(cond.conv_in.bias.float(), src_cb, atol=1e-3)
+
+    # Also confirm missing key is reported accurately (never silently ignored)
+    store["nonexistent.weight"] = torch.zeros(2, dtype=torch.float32)
+    stats_miss = mod.stream_load_mvadapter_fp16(unet, cond, sf_path, device="cpu", dtype=torch.float16)
+    assert stats_miss["missing_keys"] == ["nonexistent.weight"]
+
+    # Verify _release_cuda executes cleanly with no errors
+    mod._release_cuda(unet, cond)

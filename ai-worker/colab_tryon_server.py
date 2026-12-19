@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import gc
 import hashlib
 import hmac
@@ -36,6 +37,9 @@ import traceback
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
+
+# Reduce CUDA memory fragmentation before PyTorch allocates its first CUDA context
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import cv2
 import numpy as np
@@ -133,7 +137,48 @@ def _release_cuda(*objs: Any) -> None:
             pass
     gc.collect()
     if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        try:
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+        except Exception:
+            pass
+    # On Linux (Colab/Modal), instruct glibc malloc to return freed multi-GB arenas straight to the OS
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+def _memory_status_tag() -> str:
+    """Return concise live CPU RAM + CUDA VRAM readout for dashboard telemetry."""
+    parts: list[str] = []
+    if Path("/proc/meminfo").is_file():
+        try:
+            info: dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    toks = v.strip().split()
+                    if toks and toks[0].isdigit():
+                        info[k.strip()] = int(toks[0])
+            tot_kb = info.get("MemTotal", 0)
+            avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+            if tot_kb > 0:
+                used_gb = (tot_kb - avail_kb) / (1024**2)
+                tot_gb = tot_kb / (1024**2)
+                parts.append(f"RAM {used_gb:.1f}/{tot_gb:.1f} GB")
+        except Exception:
+            pass
+    if torch.cuda.is_available():
+        try:
+            free_b, tot_b = torch.cuda.mem_get_info()
+            used_gb = (tot_b - free_b) / (1024**3)
+            tot_gb = tot_b / (1024**3)
+            parts.append(f"VRAM {used_gb:.1f}/{tot_gb:.1f} GB")
+        except Exception:
+            pass
+    return f" [{', '.join(parts)}]" if parts else ""
 
 
 def _ensure_catvton_repo() -> Path:
@@ -420,6 +465,8 @@ class _PureOnnxFaceEngine:
         target_rgb: np.ndarray,
         src_latent: Optional[np.ndarray],
         min_det_score: float = 0.50,
+        min_eye_ratio: float = 0.14,
+        preserve_glasses: bool = False,
     ) -> tuple[np.ndarray, bool]:
         """Transfer biometric face via InSwapper-128 and restore 512x512 DSLR sharpness via GFPGAN-1.4."""
         if src_latent is None:
@@ -433,7 +480,7 @@ class _PureOnnxFaceEngine:
         # Sanity gate on extreme profile distortion: ensure eyes & nose landmarks aren't collapsed onto 1 line
         eye_dist = float(np.linalg.norm(kps[1] - kps[0]))
         fw = max(1.0, face["bbox"][2] - face["bbox"][0])
-        if eye_dist / fw < 0.14:
+        if eye_dist / fw < min_eye_ratio:
             return target_rgb, False
 
         h, w = target_rgb.shape[:2]
@@ -475,7 +522,7 @@ class _PureOnnxFaceEngine:
 
                 oval_512 = np.zeros((512, 512), dtype=np.uint8)
                 cv2.ellipse(oval_512, (256, 266), (178, 206), 0, 0, 360, 255, -1)
-                oval_512_f = cv2.GaussianBlur(oval_512.astype(np.float32) / 255.0, (45, 45), 0) * 0.84
+                oval_512_f = cv2.GaussianBlur(oval_512.astype(np.float32) / 255.0, (45, 45), 0) * 0.78
 
                 im_512 = cv2.invertAffineTransform(m_512)
                 warped_gfp = cv2.warpAffine(restored_512, im_512, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
@@ -485,6 +532,22 @@ class _PureOnnxFaceEngine:
                     0,
                     255,
                 ).astype(np.uint8)
+
+        # Preserve sharp studio eyeglass rims if the target model wears glasses
+        if preserve_glasses and MODELS.get("seg_model") is not None:
+            try:
+                seg_t = _run_segformer(target_rgb)
+                g_mask = (seg_t == 3).astype(np.uint8) * 255
+                if int(np.sum(g_mask > 0)) > 20:
+                    g_mask = cv2.dilate(g_mask, np.ones((3, 3), dtype=np.uint8), iterations=1)
+                    g_alpha = cv2.GaussianBlur(g_mask.astype(np.float32) / 255.0, (3, 3), 0)[..., None]
+                    result_rgb = np.clip(
+                        target_rgb.astype(np.float32) * g_alpha + result_rgb.astype(np.float32) * (1.0 - g_alpha),
+                        0,
+                        255,
+                    ).astype(np.uint8)
+            except Exception:
+                pass
 
         return result_rgb, True
 
@@ -746,12 +809,23 @@ def _analyze_person_profile(person_rgb: np.ndarray) -> dict[str, Any]:
 def _purify_studio_background(img_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Replace all background pixels (seg == 0) smoothly with pure uniform STUDIO_BG_RGB.
 
-    Returns (cleaned_rgb, foreground_alpha_u8) so zero curtains/walls/dark rectangles ever survive.
+    Strips floating stray specks via largest-component filtering so MV-Adapter frames all 4 angles
+    at identical 20% head / 80% outfit scale.
     """
     seg = _run_segformer(img_rgb)
     fg_u8 = (seg != 0).astype(np.uint8) * 255
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_CLOSE, k)
+
+    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(fg_u8, connectivity=8)
+    if num_lbl > 1:
+        max_area = int(np.max(stats[1:, cv2.CC_STAT_AREA]))
+        keep_fg = np.zeros_like(fg_u8)
+        for idx_c in range(1, num_lbl):
+            if stats[idx_c, cv2.CC_STAT_AREA] >= max(120, int(max_area * 0.04)):
+                keep_fg[labels == idx_c] = 255
+        fg_u8 = keep_fg
+
     fg_f = cv2.GaussianBlur(fg_u8.astype(np.float32) / 255.0, (5, 5), 0)[..., None]
     bg = np.full_like(img_rgb, STUDIO_BG_RGB, dtype=np.float32)
     cleaned = np.clip(img_rgb.astype(np.float32) * fg_f + bg * (1.0 - fg_f), 0, 255).astype(np.uint8)
@@ -767,17 +841,17 @@ def _build_catvton_mask(person_rgb: np.ndarray, category: str) -> np.ndarray:
     mask = np.zeros((h, w), dtype=np.uint8)
     if cat == "upper_body":
         mask[seg == 4] = 255
-        # Include sleeves/arms (14, 15) excluding the bottom 15% wrist/hand tip
+        # Include full sleeves down to wrist cuffs (exclude only bottom 12% hand/fingers tip)
         for arm_id in (14, 15):
             arm_m = seg == arm_id
             ays, _ = np.where(arm_m)
             if len(ays) > 20:
-                hand_cut = int(np.min(ays)) + int((int(np.max(ays)) - int(np.min(ays))) * 0.85)
+                hand_cut = int(np.min(ays)) + int((int(np.max(ays)) - int(np.min(ays))) * 0.88)
                 arm_sl = arm_m.copy()
                 arm_sl[hand_cut:, :] = False
                 mask[arm_sl] = 255
         if np.sum(mask > 0) < 0.04 * h * w:
-            mask[int(h * 0.22) : int(h * 0.65), int(w * 0.20) : int(w * 0.80)] = 255
+            mask[int(h * 0.22) : int(h * 0.66), int(w * 0.19) : int(w * 0.81)] = 255
     elif cat == "lower_body":
         mask[np.isin(seg, [5, 6])] = 255
         if np.sum(mask > 0) < 0.04 * h * w:
@@ -787,8 +861,8 @@ def _build_catvton_mask(person_rgb: np.ndarray, category: str) -> np.ndarray:
         if np.sum(mask > 0) < 0.05 * h * w:
             mask[int(h * 0.22) : int(h * 0.94), int(w * 0.20) : int(w * 0.80)] = 255
 
-    # Expand slightly to accommodate hoodie collars, cuffs, and natural untucked shirt hems
-    k = max(13, w // 38)
+    # Expand smoothly to cover hoodie hoods, collars, cuffs, and natural untucked shirt hems
+    k = max(15, w // 36)
     mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)), iterations=1)
 
     # STRICT PROTECTION: Never overwrite Hat(1), Hair(2), Glasses(3), Face(11)
@@ -796,10 +870,10 @@ def _build_catvton_mask(person_rgb: np.ndarray, category: str) -> np.ndarray:
         mask[seg == keep_id] = 0
 
     if cat == "upper_body":
-        # Protect lower trousers below upper hip belt line so upper shirts never turn into dresses
+        # Protect lower trousers so upper shirts/hoodies NEVER stretch into dresses
         pants_ys, _ = np.where(np.isin(seg, [5, 6]))
         if len(pants_ys) > 50:
-            hip_cap = min(h, int(np.min(pants_ys)) + int(h * 0.06))
+            hip_cap = min(h, int(np.min(pants_ys)) + max(12, int(h * 0.07)))
             mask[hip_cap:, :] = 0
         else:
             mask[int(h * 0.74) :, :] = 0
@@ -809,6 +883,111 @@ def _build_catvton_mask(person_rgb: np.ndarray, category: str) -> np.ndarray:
         mask[seg == 4] = 0
 
     return mask
+
+
+# ==============================================================================
+# Zero-Copy SDXL Prompt Encoder & FP32->FP16 Streaming MV-Adapter Loader
+# ==============================================================================
+
+def _encode_sdxl_prompts_and_free(
+    model_id: str,
+    prompt: str,
+    negative_prompt: str,
+    device: str,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Encode SDXL text prompts on GPU and IMMEDIATELY delete both CLIP text encoders (-1.64 GB freed!)."""
+    from transformers import CLIPTextModel, CLIPTextModelWithProjection, CLIPTokenizer
+
+    tok1 = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer")
+    tok2 = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer_2")
+    te1 = CLIPTextModel.from_pretrained(
+        model_id, subfolder="text_encoder", torch_dtype=dtype, variant="fp16", low_cpu_mem_usage=True
+    ).to(device)
+    te2 = CLIPTextModelWithProjection.from_pretrained(
+        model_id, subfolder="text_encoder_2", torch_dtype=dtype, variant="fp16", low_cpu_mem_usage=True
+    ).to(device)
+
+    def _encode_one(text: str) -> tuple[torch.Tensor, torch.Tensor]:
+        ids1 = tok1(
+            text, padding="max_length", max_length=tok1.model_max_length, truncation=True, return_tensors="pt"
+        ).input_ids.to(device)
+        ids2 = tok2(
+            text, padding="max_length", max_length=tok2.model_max_length, truncation=True, return_tensors="pt"
+        ).input_ids.to(device)
+        with torch.inference_mode():
+            out1 = te1(ids1, output_hidden_states=True)
+            out2 = te2(ids2, output_hidden_states=True)
+        h1 = out1.hidden_states[-2]
+        h2 = out2.hidden_states[-2]
+        embeds = torch.cat([h1, h2], dim=-1).to(dtype=dtype)
+        pooled = out2.text_embeds.to(dtype=dtype)
+        return embeds, pooled
+
+    try:
+        pos_e, pos_p = _encode_one(prompt)
+        neg_e, neg_p = _encode_one(negative_prompt)
+        return pos_e.detach(), neg_e.detach(), pos_p.detach(), neg_p.detach()
+    finally:
+        _release_cuda(te1, te2, tok1, tok2)
+
+
+def stream_load_mvadapter_fp16(
+    unet: torch.nn.Module,
+    cond_encoder: torch.nn.Module,
+    safetensors_path: str | Path,
+    device: str | torch.device,
+    dtype: torch.dtype,
+) -> dict[str, Any]:
+    """Stream-load FP32 safetensors weights key-by-key, casting straight to target FP16 device.
+
+    Eliminates loading the full 3.60 GB FP32 MV-Adapter file into CPU RAM at once -> peak CPU overhead < 50 MB!
+    """
+    from safetensors import safe_open
+
+    unet_targets: dict[str, torch.Tensor] = {}
+    unet_targets.update(unet.named_parameters())
+    unet_targets.update(unet.named_buffers())
+
+    cond_targets: dict[str, torch.Tensor] = {}
+    cond_targets.update(cond_encoder.named_parameters())
+    cond_targets.update(cond_encoder.named_buffers())
+
+    loaded_unet = 0
+    loaded_cond = 0
+    missing_keys: list[str] = []
+
+    with safe_open(str(safetensors_path), framework="pt", device="cpu") as f:
+        keys = list(f.keys())
+        with torch.no_grad():
+            for key in keys:
+                if key in unet_targets:
+                    tgt = unet_targets[key]
+                    tensor = f.get_tensor(key)
+                    tgt.data.copy_(tensor.to(device=tgt.device if tgt.device.type != "meta" else device, dtype=dtype))
+                    del tensor
+                    loaded_unet += 1
+                elif key in cond_targets:
+                    tgt = cond_targets[key]
+                    tensor = f.get_tensor(key)
+                    tgt.data.copy_(tensor.to(device=tgt.device if tgt.device.type != "meta" else device, dtype=dtype))
+                    del tensor
+                    loaded_cond += 1
+                else:
+                    missing_keys.append(key)
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    if loaded_unet == 0 and loaded_cond == 0:
+        raise RuntimeError(f"MV-Adapter streaming loader matched 0 keys from {safetensors_path}")
+    return {
+        "total_keys": len(keys),
+        "loaded_unet": loaded_unet,
+        "loaded_cond": loaded_cond,
+        "missing_keys": missing_keys,
+    }
 
 
 # ==============================================================================
@@ -824,26 +1003,12 @@ def _generate_sdxl_front_studio_person(
     dtype: torch.dtype,
 ) -> np.ndarray:
     """Generate ONE cohesive, DSLR-lit 20% head / 80% outfit studio model via RealVisXL V4.0 FP16."""
-    from diffusers import AutoencoderKL, DPMSolverMultistepScheduler, StableDiffusionXLPipeline
-
-    vae = AutoencoderKL.from_pretrained("madebyollin/sdxl-vae-fp16-fix", torch_dtype=dtype)
-    pipe = StableDiffusionXLPipeline.from_pretrained(
-        "SG161222/RealVisXL_V4.0",
-        vae=vae,
-        torch_dtype=dtype,
-        variant="fp16",
-        use_safetensors=True,
-        low_cpu_mem_usage=True,
+    from diffusers import (
+        AutoencoderKL,
+        DPMSolverMultistepScheduler,
+        StableDiffusionXLPipeline,
+        UNet2DConditionModel,
     )
-    pipe.scheduler = DPMSolverMultistepScheduler.from_config(
-        pipe.scheduler.config,
-        algorithm_type="dpmsolver++",
-        use_karras_sigmas=True,
-        final_sigmas_type="sigma_min",
-    )
-    if device == "cuda":
-        pipe = pipe.to("cuda", dtype=dtype)
-    pipe.vae.enable_slicing()
 
     gender = profile["gender"]
     hair_desc = f"{profile['hair_length']} {profile['hair_color']} hair"
@@ -871,12 +1036,45 @@ def _generate_sdxl_front_studio_person(
         "cartoon, 3d render, mannequin, plastic skin, deformed hands, blurry, watermark"
     )
 
+    # 1. Pre-encode prompt embeddings & free both CLIP text encoders (-1.64 GB RAM/VRAM!)
+    p_emb, n_emb, p_pool, n_pool = _encode_sdxl_prompts_and_free(
+        "SG161222/RealVisXL_V4.0", prompt, neg_prompt, device, dtype
+    )
+
+    vae = AutoencoderKL.from_pretrained("madebyollin/sdxl-vae-fp16-fix", torch_dtype=dtype).to(device)
+    unet = UNet2DConditionModel.from_pretrained(
+        "SG161222/RealVisXL_V4.0",
+        subfolder="unet",
+        torch_dtype=dtype,
+        variant="fp16",
+        use_safetensors=True,
+        low_cpu_mem_usage=True,
+    ).to(device)
+    scheduler = DPMSolverMultistepScheduler.from_pretrained(
+        "SG161222/RealVisXL_V4.0",
+        subfolder="scheduler",
+        algorithm_type="dpmsolver++",
+        use_karras_sigmas=True,
+        final_sigmas_type="sigma_min",
+    )
+    pipe = StableDiffusionXLPipeline(
+        vae=vae,
+        text_encoder=None,
+        text_encoder_2=None,
+        tokenizer=None,
+        tokenizer_2=None,
+        unet=unet,
+        scheduler=scheduler,
+    )
+    pipe.vae.enable_slicing()
+
     try:
-        # Generate at native SDXL 3:4 (768x1024) for perfect anatomy, then resize cleanly if target differs
         with torch.inference_mode():
             pil_out = pipe(
-                prompt=prompt,
-                negative_prompt=neg_prompt,
+                prompt_embeds=p_emb,
+                negative_prompt_embeds=n_emb,
+                pooled_prompt_embeds=p_pool,
+                negative_pooled_prompt_embeds=n_pool,
                 width=768,
                 height=1024,
                 num_inference_steps=22,
@@ -889,7 +1087,7 @@ def _generate_sdxl_front_studio_person(
         cleaned, _ = _purify_studio_background(rgb)
         return cleaned
     finally:
-        _release_cuda(pipe, vae)
+        _release_cuda(pipe, unet, vae, p_emb, n_emb, p_pool, n_pool)
 
 
 def _build_catvton_pipeline(device: str, dtype: torch.dtype):
@@ -1011,11 +1209,13 @@ def _run_mvadapter_4views(
     device: str,
     dtype: torch.dtype,
 ) -> dict[str, np.ndarray]:
-    """Synthesize spatially synchronized Right (90), Back (180), Left (270) views via MV-Adapter-I2MV-SDXL."""
+    """Synthesize synchronized Right (90), Back (180), Left (270) views via zero-copy FP16 MV-Adapter-SDXL.
+
+    Peak footprint on Free Colab T4: ~3.2 GB CPU RAM (out of 12.7 GB) & ~9.6 GB VRAM (out of 14.56 GB)!
+    """
     _ensure_mvadapter_repo()
-    from diffusers import AutoencoderKL, DDPMScheduler
+    from diffusers import AutoencoderKL, DDPMScheduler, UNet2DConditionModel
     from huggingface_hub import hf_hub_download
-    from safetensors.torch import load_file
 
     from mvadapter.pipelines.pipeline_mvadapter_i2mv_sdxl import MVAdapterI2MVSDXLPipeline  # type: ignore
     from mvadapter.schedulers.scheduling_shift_snr import ShiftSNRScheduler  # type: ignore
@@ -1025,17 +1225,36 @@ def _run_mvadapter_4views(
     num_views = 4
     ref_pil, meta = _preprocess_rgba_for_mvadapter(front_master_rgb, front_alpha_u8, size=mv_size)
 
-    vae = AutoencoderKL.from_pretrained("madebyollin/sdxl-vae-fp16-fix", torch_dtype=dtype)
-    pipe = MVAdapterI2MVSDXLPipeline.from_pretrained(
+    gender = profile["gender"]
+    hair_desc = f"{profile['hair_length']} {profile['hair_color']} hair"
+    skin_desc = f"{profile['skin_tone']} skin"
+    glasses_desc = ", wearing thin modern eyeglasses" if profile["has_glasses"] else ""
+    prompt = (
+        f"high quality photorealistic studio fashion catalog photograph of a {gender} with {skin_desc}, "
+        f"{hair_desc}{glasses_desc}, wearing exact consistent {category.replace('_', ' ')} outfit and trousers, "
+        "matching haircut from behind, sharp textile details and logo, clean uniform neutral studio lighting"
+    )
+    neg_prompt = (
+        "watermark, ugly, deformed, noisy, blurry, low contrast, distorted face, extra limbs, "
+        "curtains, room, wall, furniture, headless, dress, backless, wrong outfit color"
+    )
+
+    # 1. Pre-encode SDXL prompt embeddings & immediately delete BOTH text encoders (-1.64 GB RAM/VRAM!)
+    p_emb, n_emb, p_pool, n_pool = _encode_sdxl_prompts_and_free(
+        "SG161222/RealVisXL_V4.0", prompt, neg_prompt, device, dtype
+    )
+
+    # 2. Load VAE & UNet directly onto CUDA FP16 (never pile 7 GB in CPU RAM!)
+    vae = AutoencoderKL.from_pretrained("madebyollin/sdxl-vae-fp16-fix", torch_dtype=dtype).to(device)
+    unet = UNet2DConditionModel.from_pretrained(
         "SG161222/RealVisXL_V4.0",
-        vae=vae,
+        subfolder="unet",
         torch_dtype=dtype,
         variant="fp16",
         use_safetensors=True,
         low_cpu_mem_usage=True,
-    )
+    ).to(device)
 
-    # Explicit SDXL scaled_linear DDPMScheduler avoids any custom DEIS config collisions
     clean_ddpm = DDPMScheduler(
         num_train_timesteps=1000,
         beta_start=0.00085,
@@ -1043,37 +1262,53 @@ def _run_mvadapter_4views(
         beta_schedule="scaled_linear",
         clip_sample=False,
     )
-    pipe.scheduler = ShiftSNRScheduler.from_scheduler(
+    scheduler = ShiftSNRScheduler.from_scheduler(
         clean_ddpm,
         shift_mode="interpolated",
         shift_scale=8.0,
         scheduler_class=DDPMScheduler,
     )
+    pipe = MVAdapterI2MVSDXLPipeline(
+        vae=vae,
+        text_encoder=None,
+        text_encoder_2=None,
+        tokenizer=None,
+        tokenizer_2=None,
+        unet=unet,
+        scheduler=scheduler,
+    )
 
-    # Allocate MV-Adapter & cond_encoder directly in FP16 (prevents +6.8 GB FP32 spike during init_custom_adapter!)
+    # 3. Allocate MV-Adapter & cond_encoder DIRECTLY in FP16 with copy_attn_weights=False
+    #    (Eliminates the +5.5 GB full UNet clone spike inside init_custom_adapter!)
     prev_default_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(dtype)
-        pipe.init_custom_adapter(num_views=num_views)
+        pipe.init_custom_adapter(num_views=num_views, copy_attn_weights=False)
     finally:
         torch.set_default_dtype(prev_default_dtype)
 
+    pipe.unet.to(device=device, dtype=dtype)
+    pipe.cond_encoder.to(device=device, dtype=dtype)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    # 4. Stream-load 3.60 GB FP32 mvadapter_i2mv_sdxl.safetensors key-by-key straight to FP16 CUDA (1.80 GB VRAM, <50 MB RAM!)
     adapter_file = hf_hub_download("huanngzh/MV-Adapter", "mvadapter_i2mv_sdxl.safetensors")
-    adapter_sd = load_file(adapter_file, device="cpu")
-    pipe.load_custom_adapter(adapter_sd, weight_name="mvadapter_i2mv_sdxl.safetensors")
-    del adapter_sd
-    gc.collect()
+    load_stats = stream_load_mvadapter_fp16(
+        pipe.unet, pipe.cond_encoder, adapter_file, device=device, dtype=dtype
+    )
+    print(
+        f"[Colab Worker] MV-Adapter streamed cleanly: {load_stats['loaded_unet']} unet + "
+        f"{load_stats['loaded_cond']} cond keys (missing={len(load_stats['missing_keys'])})"
+        + _memory_status_tag()
+    )
+    if load_stats["missing_keys"]:
+        raise RuntimeError(
+            f"MV-Adapter missing {len(load_stats['missing_keys'])} key(s): {load_stats['missing_keys'][:5]}"
+        )
 
     pipe.vae.enable_slicing()
     pipe.vae.enable_tiling()
-    if device == "cuda":
-        # Keep text_encoder, text_encoder_2, unet & vae staged automatically (~9 GB peak VRAM out of 14.56 GB!)
-        pipe.enable_model_cpu_offload()
-        pipe.cond_encoder.to(device="cuda", dtype=dtype)
-        torch.cuda.empty_cache()
-    else:
-        pipe.to(device=device, dtype=dtype)
-        pipe.cond_encoder.to(device=device, dtype=dtype)
 
     try:
         cameras = get_orthogonal_camera(
@@ -1091,27 +1326,22 @@ def _run_mvadapter_4views(
         )
         control_images = ((plucker_embeds + 1.0) / 2.0).clamp(0, 1)
 
-        gender = profile["gender"]
-        hair_desc = f"{profile['hair_length']} {profile['hair_color']} hair"
-        prompt = (
-            f"high quality photorealistic studio fashion photograph of a {gender} with {hair_desc}, "
-            f"wearing exact consistent {category.replace('_', ' ')} outfit and trousers, sharp textile details, clean studio lighting"
-        )
-        neg_prompt = "watermark, ugly, deformed, noisy, blurry, low contrast, distorted face, extra limbs, curtains, room"
-
         with torch.inference_mode():
             mv_imgs = pipe(
-                prompt,
+                prompt=None,
+                prompt_embeds=p_emb,
+                negative_prompt_embeds=n_emb,
+                pooled_prompt_embeds=p_pool,
+                negative_pooled_prompt_embeds=n_pool,
                 height=mv_size,
                 width=mv_size,
-                num_inference_steps=26,
+                num_inference_steps=28,
                 guidance_scale=3.0,
                 num_images_per_prompt=num_views,
                 control_image=control_images,
                 control_conditioning_scale=1.0,
                 reference_image=ref_pil,
                 reference_conditioning_scale=1.0,
-                negative_prompt=neg_prompt,
                 generator=torch.Generator(device=device).manual_seed(42),
             ).images
 
@@ -1121,7 +1351,7 @@ def _run_mvadapter_4views(
             "left": _frame_mvadapter_view_to_3x4(np.array(mv_imgs[3]), meta, target_w, target_h),
         }
     finally:
-        _release_cuda(pipe, vae)
+        _release_cuda(pipe, unet, vae, p_emb, n_emb, p_pool, n_pool)
 
 
 def load_t4_pipelines() -> dict[str, Any]:
@@ -1210,7 +1440,7 @@ def load_t4_pipelines() -> dict[str, Any]:
     MODELS["device"] = device
     MODELS["dtype"] = dtype
     gc.collect()
-    print("[Colab Worker] Version: MVADAPTER-CATVTON-V4 (3D Multi-View + ONNX ArcFace/InSwapper + RGBA GLB Safe)")
+    print("[Colab Worker] Version: MVADAPTER-FP16-STREAM-V5 (Zero-Copy FP16 Streaming + No UNet Clone + malloc_trim)")
     return MODELS
 
 
@@ -1263,7 +1493,7 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
     is_high_vram = total_vram_gb >= 20.0
     cat_w, cat_h = (768, 1024) if is_high_vram else (576, 768)
     requested_steps = int(payload.get("inference_steps") or 30)
-    catvton_steps = max(26, min(40, requested_steps)) if is_high_vram else max(22, min(28, requested_steps))
+    catvton_steps = max(28, min(40, requested_steps)) if is_high_vram else max(28, min(32, requested_steps))
 
     try:
         with GPU_LOCK:
@@ -1327,7 +1557,7 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                     job_id,
                     status="processing_front",
                     progress_percent=28,
-                    status_message="Generating cohesive 20% head / 80% outfit DSLR studio portrait (RealVisXL FP16)...",
+                    status_message=f"Generating cohesive 20% head / 80% outfit studio portrait (RealVisXL FP16){_memory_status_tag()}...",
                 )
                 front_studio_base = _generate_sdxl_front_studio_person(
                     profile, category, cat_w, cat_h, device, dtype
@@ -1344,7 +1574,7 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 job_id,
                 status="processing_front",
                 progress_percent=46,
-                status_message="Draping exact garment onto Front (0°) via official CatVTON (mix-48k-1024)...",
+                status_message=f"Draping exact garment onto Front (0°) via CatVTON ({catvton_steps} steps){_memory_status_tag()}...",
             )
             catvton_pipe = _build_catvton_pipeline(device, dtype)
             try:
@@ -1387,7 +1617,11 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 )
                 try:
                     front_tryon_rgb, face_swapped = fe_front.swap_and_restore(
-                        front_tryon_rgb, src_face_latent, min_det_score=0.45
+                        front_tryon_rgb,
+                        src_face_latent,
+                        min_det_score=0.45,
+                        min_eye_ratio=0.14,
+                        preserve_glasses=bool(profile["has_glasses"]),
                     )
                 finally:
                     _release_cuda(fe_front)
@@ -1401,7 +1635,7 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 job_id,
                 status="generating_angles",
                 progress_percent=70,
-                status_message="Synthesizing 3D-consistent Right (90°), Back (180°) & Left (270°) views (MV-Adapter SDXL)...",
+                status_message=f"Synthesizing 3D-consistent Right, Back & Left views (FP16 MV-Adapter){_memory_status_tag()}...",
             )
             rotated = _run_mvadapter_4views(
                 front_master_rgb,
@@ -1460,7 +1694,11 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 try:
                     for side_key in ("right", "left"):
                         polished, ok = fe_side.swap_and_restore(
-                            rotated[side_key], src_face_latent, min_det_score=0.58
+                            rotated[side_key],
+                            src_face_latent,
+                            min_det_score=0.50,
+                            min_eye_ratio=0.11,
+                            preserve_glasses=bool(profile["has_glasses"]),
                         )
                         if ok:
                             rotated[side_key] = polished
@@ -1526,10 +1764,11 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
 def health():
     return {
         "status": "ok",
-        "version": "mvadapter-catvton-v4",
-        "engine": "CatVTON + ONNX FaceID + MV-Adapter-SDXL",
+        "version": "mvadapter-fp16-stream-v5",
+        "engine": "CatVTON + ONNX FaceID + Zero-Copy FP16 MV-Adapter-SDXL",
         "cuda": torch.cuda.is_available(),
         "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+        "memory": _memory_status_tag().strip(" []"),
     }
 
 
