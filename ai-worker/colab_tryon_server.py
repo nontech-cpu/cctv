@@ -715,7 +715,10 @@ def _build_studio_base_pipelines(device: str, dtype: torch.dtype):
         safety_checker=None,
     )
     mv_pipe.scheduler = DPMSolverMultistepScheduler.from_config(
-        mv_pipe.scheduler.config, use_karras_sigmas=True
+        mv_pipe.scheduler.config,
+        algorithm_type="dpmsolver++",
+        use_karras_sigmas=True,
+        final_sigmas_type="sigma_min",
     )
     if device == "cuda":
         mv_pipe = mv_pipe.to("cuda", dtype=dtype)
