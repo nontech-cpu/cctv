@@ -99,14 +99,28 @@ def _release_cuda(*objs: Any) -> None:
 
 
 def _ensure_catvton_repo() -> Path:
-    """Ensure official Zheng-Chong/CatVTON repository is cloned & importable."""
-    if not (CATVTON_REPO_DIR / "model" / "pipeline.py").is_file():
-        print(f"[Colab Worker] Cloning official Zheng-Chong/CatVTON into {CATVTON_REPO_DIR}...")
-        CATVTON_REPO_DIR.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["git", "clone", "--depth", "1", "https://github.com/Zheng-Chong/CatVTON.git", str(CATVTON_REPO_DIR)],
-            check=True,
-        )
+    """Download the 4 official CatVTON pipeline Python files from Hugging Face Space (<1s, zero git LFS)."""
+    base_raw = "https://huggingface.co/spaces/zhengchong/CatVTON/raw/main"
+    needed = [
+        "model/pipeline.py",
+        "model/attn_processor.py",
+        "model/utils.py",
+        "utils.py",
+    ]
+    (CATVTON_REPO_DIR / "model").mkdir(parents=True, exist_ok=True)
+    init_py = CATVTON_REPO_DIR / "model" / "__init__.py"
+    if not init_py.exists():
+        init_py.write_text("", encoding="utf-8")
+
+    for rel in needed:
+        dest = CATVTON_REPO_DIR / rel
+        if not dest.is_file() or dest.stat().st_size < 100:
+            url = f"{base_raw}/{rel}"
+            print(f"[Colab Worker] Fetching official CatVTON module: {rel}...")
+            req = urllib.request.Request(url, headers={"User-Agent": "VisionOps-Colab-Worker/3.0"})
+            with urllib.request.urlopen(req, timeout=30.0) as resp:
+                dest.write_bytes(resp.read())
+
     repo_str = str(CATVTON_REPO_DIR)
     if repo_str not in sys.path:
         sys.path.insert(0, repo_str)
