@@ -478,11 +478,13 @@ def test_glb_3d_garment_upload_and_openweight_catvton_helpers():
         rgba_alpha[40:280, 45:195] = 255
         rgba_rgb[95:125, 130:155] = (20, 22, 26)    # Dark "X" chest logo
 
-        isolated_rgba = mod.isolate_garment_rgba_safe(
+        isolated_rgba, rgba_photo_type = mod.isolate_garment_rgba_safe(
             rgba_rgb, rgba_alpha, "upper_body", target_size=(240, 320), seg_fn=lambda x: np.zeros(x.shape[:2], dtype=np.uint8)
         )
+        assert rgba_photo_type == "flat-lay"
         assert isolated_rgba.shape == (320, 240, 3)
-        # Hoodie interior must stay bright white (> 244), distinct from GARMENT_CARD_RGB (236,239,244), and dark logo (< 45) preserved!
+        assert mod.GARMENT_CARD_RGB == (255, 255, 255)
+        # Hoodie interior must stay bright white (> 245) on pure #FFFFFF canvas and dark logo (< 45) preserved!
         assert float(np.percentile(isolated_rgba, 90)) >= 245.0
         assert float(np.min(isolated_rgba)) <= 45.0
 
@@ -490,11 +492,38 @@ def test_glb_3d_garment_upload_and_openweight_catvton_helpers():
         opaque_white = np.full((320, 240, 3), 255, dtype=np.uint8)
         opaque_white[45:275, 50:190] = (248, 248, 250)
         opaque_white[100:120, 130:150] = (25, 25, 25)
-        isolated_opaque = mod.isolate_garment_rgba_safe(
+        isolated_opaque, opaque_photo_type = mod.isolate_garment_rgba_safe(
             opaque_white, None, "upper_body", target_size=(240, 320), seg_fn=lambda x: np.zeros(x.shape[:2], dtype=np.uint8)
         )
+        assert opaque_photo_type == "flat-lay"
         assert float(np.percentile(isolated_opaque, 85)) >= 246.0
         assert float(np.min(isolated_opaque)) <= 45.0
+
+        # 2B2. Verify FASHN VTON v1.5 garment_photo_type="model" detection when worn by a person
+        worn_rgb = np.full((320, 240, 3), 230, dtype=np.uint8)
+        worn_rgb[100:260, 60:180] = (245, 245, 247)
+        def _worn_seg(x):
+            s = np.zeros(x.shape[:2], dtype=np.uint8)
+            s[100:260, 60:180] = 4   # Upper clothes
+            s[30:95, 95:145] = 11    # Face
+            s[110:210, 35:60] = 14   # Left arm
+            return s
+        _, worn_photo_type = mod.isolate_garment_rgba_safe(worn_rgb, None, "upper_body", target_size=(240, 320), seg_fn=_worn_seg)
+        assert worn_photo_type == "model"
+
+        # 2B3. Verify FASHN category mapping & exposed-forehead hairline detection
+        assert mod._map_fashn_category("upper_body") == "tops"
+        assert mod._map_fashn_category("lower_body") == "bottoms"
+        assert mod._map_fashn_category("full_body") == "one-pieces"
+        assert mod._map_fashn_category("overall") == "one-pieces"
+
+        seg_exposed = np.zeros((200, 200), dtype=np.uint8)
+        seg_exposed[40:140, 60:140] = 11  # Clear forehead skin across top band
+        assert mod._detect_exposed_forehead(seg_exposed, (60, 40, 140, 140)) is True
+
+        seg_bangs = seg_exposed.copy()
+        seg_bangs[40:75, 60:140] = 2      # Hair bangs covering forehead band
+        assert mod._detect_exposed_forehead(seg_bangs, (60, 40, 140, 140)) is False
 
         # 2C. Verify 3D GLB auto-extracted 4-angle routing & single-image back-ref flag
         f_img = np.full((16, 16, 3), 10, dtype=np.uint8)

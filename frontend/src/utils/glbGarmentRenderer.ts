@@ -228,21 +228,22 @@ export async function renderGlbGarmentFourAngles(
   renderer.setClearColor(0x000000, 0);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.88;
+  // Balanced 1.06 exposure renders white shirts at true catalog white (~228-242 RGB) while keeping 3D folds crisp
+  renderer.toneMappingExposure = 1.06;
 
   const scene = new THREE.Scene();
   scene.background = null;
 
-  // Balanced 3-point fashion studio lighting preserving crisp 3D folds on white & dark garments
-  scene.add(new THREE.AmbientLight(0xffffff, 0.72));
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x94a3b8, 0.65));
+  // Crisp 3-point fashion catalog studio lighting (no dark slate wash on white fabrics!)
+  scene.add(new THREE.AmbientLight(0xffffff, 0.95));
+  scene.add(new THREE.HemisphereLight(0xffffff, 0xdbe2ea, 0.82));
 
-  const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
+  const keyLight = new THREE.DirectionalLight(0xffffff, 1.25);
   keyLight.position.set(2.4, 3.2, 3.8);
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0xe2e8f0, 0.45);
-  fillLight.position.set(-2.8, 1.0, 2.2);
+  const fillLight = new THREE.DirectionalLight(0xf8fafc, 0.62);
+  fillLight.position.set(-2.8, 1.2, 2.4);
   scene.add(fillLight);
 
   const rimLight = new THREE.DirectionalLight(0xffffff, 0.55);

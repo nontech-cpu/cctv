@@ -3,21 +3,24 @@
 100% FREE Open-Weight 3-Stage Production Pipeline (Zero Per-Image API Fees):
   - Stage 0 (Garment Isolation):
     * Preserves true RGBA alpha silhouettes from 3D `.glb` / `.gltf` renders & transparent PNGs
-      so pure white hoodies, dark garments, 3D folds, and chest/back logos stay 100% intact.
+      onto a pure `#FFFFFF` catalog flat-lay canvas so white hoodies, dark garments, 3D folds,
+      and chest/back logos stay 100% intact, returning `(rgb, "flat-lay" | "model")`.
     * Uses SegFormer (`mattmdjaga/segformer_b2_clothes`) to strip arms/office backgrounds when
       users upload photos of clothes worn by another person.
-  - Stage 1 & 2 (Single Cohesive Front 0 deg Studio Master + Real CatVTON + Pure-ONNX FaceID):
-    * Builds ONE cohesive, DSLR-lit `20% head / 80% outfit` studio portrait via `SG161222/RealVisXL_V4.0`
-      (FP16) on a pure `#ECEEF2` seamless studio backdrop (or cleans background on full-body uploads).
-    * Applies official `Zheng-Chong/CatVTON (mix-48k-1024)` ONCE on Front (0 deg) where VTON accuracy is 99%.
+  - Stage 1 & 2 (Single Cohesive Front 0 deg Studio Master + FASHN VTON v1.5 + Pure-ONNX FaceID):
+    * Builds ONE cohesive, DSLR-lit waist-up studio portrait via `SG161222/RealVisXL_V4.0`
+      (FP16) on a clean `#EEF0F3` seamless studio backdrop with exposed-forehead hairline fidelity.
+    * Applies Apache-2.0 `fashn-ai/fashn-vton-1.5` (pixel-space MMDiT, NO VAE color shift,
+      maskless `segmentation_free=True`, native `576x864`, DWPose forced to CPUExecutionProvider)
+      ONCE on Front (0 deg) so garment colors, textures, and small chest logos remain razor-sharp.
     * Locks the user's 100% REAL biometric face seamlessly into studio lighting via pure-ONNX
-      `SCRFD det_10g` + `ArcFace w600k_r50` + `InSwapper-128` + `GFPGAN-1.4` (zero sticker cutout seam!).
+      `SCRFD det_10g` + `ArcFace w600k_r50` + `InSwapper-128` + `GFPGAN-1.4`.
   - Stage 3 (True 3D Multi-View Synthesis via `VAST-AI / huanngzh MV-Adapter-I2MV-SDXL`):
     * Rotates the finished, face-locked, outfit-locked Front (0 deg) Master into spatially synchronized
       `Right (90 deg)`, `Back (180 deg)`, and `Left (270 deg)` views in ONE multi-view cross-attention pass,
-      preserving exact garment color/hood/sleeves/hem, exact trousers, and matching haircut from behind.
-    * Optionally refines `Back (180 deg)` via `CatVTON` when an explicit Back garment / 3D `.glb` Back view
-      is provided, and polishes visible side-profile faces via ONNX `InSwapper + GFPGAN`.
+      preserving exact garment color/collar/sleeves/hem, matching haircut from behind, and NO broken
+      back-VTON pass (eliminating spotted cartoon blobs).
+    * Polishes visible side-profile faces via ONNX `InSwapper + GFPGAN`.
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
 
-app = FastAPI(title="VisionOps Open-Weight 3D Try-On Worker (CatVTON + FaceID + MV-Adapter)")
+app = FastAPI(title="VisionOps Open-Weight 3D Try-On Worker (FASHN VTON v1.5 + FaceID + MV-Adapter)")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -61,11 +64,11 @@ JOBS_LOCK = threading.Lock()
 GPU_LOCK = threading.Lock()
 MODELS: dict[str, Any] = {}
 PUBLIC_BASE_URL = os.environ.get("COLAB_PUBLIC_URL", "").strip().rstrip("/")
-CATVTON_REPO_DIR = Path(os.environ.get("CATVTON_REPO_DIR", "/content/CatVTON"))
+FASHN_WEIGHTS_DIR = Path(os.environ.get("FASHN_WEIGHTS_DIR", "/content/fashn_weights"))
 MVADAPTER_REPO_DIR = Path(os.environ.get("MVADAPTER_REPO_DIR", "/content/MVAdapter"))
 
-STUDIO_BG_RGB = (236, 238, 242)   # Seamless studio portrait backdrop (#ECEEF2)
-GARMENT_CARD_RGB = (236, 239, 244)  # Neutral flat-lay card so pure #FFFFFF white clothes keep edge contrast
+STUDIO_BG_RGB = (238, 240, 243)     # Seamless studio portrait backdrop (#EEF0F3)
+GARMENT_CARD_RGB = (255, 255, 255)  # Pure #FFFFFF catalog flat-lay canvas expected by FASHN VTON v1.5
 
 # Canonical 5-point landmarks for ArcFace (112x112), InSwapper (128x128), and GFPGAN (512x512)
 ARCFACE_DST_112 = np.array(
@@ -181,33 +184,59 @@ def _memory_status_tag() -> str:
     return f" [{', '.join(parts)}]" if parts else ""
 
 
-def _ensure_catvton_repo() -> Path:
-    """Download the 4 official CatVTON Python modules directly from Hugging Face Space (<1s)."""
-    base_raw = "https://huggingface.co/spaces/zhengchong/CatVTON/raw/main"
-    needed = [
-        "model/pipeline.py",
-        "model/attn_processor.py",
-        "model/utils.py",
-        "utils.py",
-    ]
-    (CATVTON_REPO_DIR / "model").mkdir(parents=True, exist_ok=True)
-    init_py = CATVTON_REPO_DIR / "model" / "__init__.py"
-    if not init_py.exists():
-        init_py.write_text("", encoding="utf-8")
+def _map_fashn_category(category: str) -> str:
+    cat = (category or "upper_body").strip().lower()
+    if cat == "lower_body":
+        return "bottoms"
+    if cat in {"full_body", "overall"}:
+        return "one-pieces"
+    return "tops"
 
-    for rel in needed:
-        dest = CATVTON_REPO_DIR / rel
-        if not dest.is_file() or dest.stat().st_size < 100:
-            url = f"{base_raw}/{rel}"
-            print(f"[Colab Worker] Fetching official CatVTON module: {rel}...")
-            req = urllib.request.Request(url, headers={"User-Agent": "VisionOps-Colab-Worker/4.0"})
-            with urllib.request.urlopen(req, timeout=30.0) as resp:
-                dest.write_bytes(resp.read())
 
-    repo_str = str(CATVTON_REPO_DIR)
-    if repo_str not in sys.path:
-        sys.path.insert(0, repo_str)
-    return CATVTON_REPO_DIR
+def _detect_exposed_forehead(seg: np.ndarray, face_bbox: tuple[int, int, int, int]) -> bool:
+    """Detect exposed/receding forehead hairline so studio generator avoids fake bowl-cut bangs."""
+    fx1, fy1, fx2, fy2 = face_bbox
+    fw = max(16, fx2 - fx1)
+    fh = max(16, fy2 - fy1)
+    band_y1 = max(0, fy1 + int(fh * 0.04))
+    band_y2 = min(seg.shape[0], fy1 + int(fh * 0.28))
+    band_x1 = max(0, fx1 + int(fw * 0.18))
+    band_x2 = min(seg.shape[1], fx2 - int(fw * 0.18))
+    if band_y2 <= band_y1 or band_x2 <= band_x1:
+        return False
+    band = seg[band_y1:band_y2, band_x1:band_x2]
+    skin_frac = float(np.mean(band == 11))
+    hair_frac = float(np.mean(band == 2))
+    return skin_frac >= 0.55 and hair_frac <= 0.25
+
+
+def _ensure_fashn_vton_weights() -> Path:
+    """Ensure Apache-2.0 FASHN VTON v1.5 weights (~1.94 GB) + DWPose ONNX models exist locally."""
+    from huggingface_hub import hf_hub_download
+
+    FASHN_WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
+    dw_dir = FASHN_WEIGHTS_DIR / "dwpose"
+    dw_dir.mkdir(parents=True, exist_ok=True)
+
+    model_file = FASHN_WEIGHTS_DIR / "model.safetensors"
+    if not model_file.is_file() or model_file.stat().st_size < 1_000_000_000:
+        print("[Colab Worker] Downloading FASHN VTON v1.5 pixel-space MMDiT weights (1.94 GB)...")
+        hf_hub_download(
+            repo_id="fashn-ai/fashn-vton-1.5",
+            filename="model.safetensors",
+            local_dir=str(FASHN_WEIGHTS_DIR),
+        )
+
+    for fn in ("yolox_l.onnx", "dw-ll_ucoco_384.onnx"):
+        target = dw_dir / fn
+        if not target.is_file() or target.stat().st_size < 1_000_000:
+            print(f"[Colab Worker] Downloading DWPose/{fn}...")
+            hf_hub_download(
+                repo_id="fashn-ai/DWPose",
+                filename=fn,
+                local_dir=str(dw_dir),
+            )
+    return FASHN_WEIGHTS_DIR
 
 
 def _ensure_mvadapter_repo() -> Path:
@@ -577,25 +606,27 @@ def isolate_garment_rgba_safe(
     img_rgb: np.ndarray,
     alpha_u8: Optional[np.ndarray],
     category: str,
-    target_size: tuple[int, int] = (576, 768),
+    target_size: tuple[int, int] = (576, 864),
     seg_fn=None,
-) -> np.ndarray:
-    """Isolate target garment onto a calibrated flat-lay studio card without EVER erasing white clothes.
+) -> tuple[np.ndarray, str]:
+    """Isolate target garment onto a pure #FFFFFF studio flat-lay card & detect photo type.
 
-    1. True RGBA input (e.g., 3D `.glb` render or transparent PNG): uses exact alpha channel directly!
-    2. Opaque photo of clothes worn by a person (face/hair/arms detected): extracts ONLY target garment class.
-    3. Opaque flat-lay / screenshot / legacy `.glb` render: crops foreground gently without erasing white cloth.
+    Returns (isolated_rgb_uint8, garment_photo_type) where garment_photo_type is:
+      - `"flat-lay"` for transparent RGBA 3D `.glb` renders & clean product shots
+      - `"model"` when worn by a person in a real photo (arms/office stripped via SegFormer).
     """
     h, w = img_rgb.shape[:2]
     tw, th = target_size
     cat = (category or "upper_body").strip().lower()
     card_color = np.array(GARMENT_CARD_RGB, dtype=np.float32)
+    garment_photo_type = "flat-lay"
 
     if alpha_u8 is not None and np.any(alpha_u8 < 250) and np.any(alpha_u8 > 12):
         # PATH 1: Exact alpha channel available (3D .GLB render or transparent e-commerce PNG)
         a_f = (alpha_u8.astype(np.float32) / 255.0)[..., None]
         isolated = np.clip(img_rgb.astype(np.float32) * a_f + card_color * (1.0 - a_f), 0, 255).astype(np.uint8)
         ys, xs = np.where(alpha_u8 > 12)
+        garment_photo_type = "flat-lay"
     else:
         seg = (seg_fn or _run_segformer)(img_rgb) if (seg_fn or MODELS.get("seg_model") is not None) else np.zeros((h, w), dtype=np.uint8)
         if cat == "upper_body":
@@ -608,13 +639,13 @@ def isolate_garment_rgba_safe(
             garment_mask = np.isin(seg, [4, 5, 6, 7]).astype(np.uint8) * 255
 
         garment_ratio = float(np.sum(garment_mask > 0)) / max(1, h * w)
-        # Only strip with SegFormer when a real person's skin/hair/limbs/other clothes are actually present!
         person_parts_ratio = float(
             np.sum(np.isin(seg, [2, 11, 12, 13, 14, 15, 6 if cat == "upper_body" else 4]))
         ) / max(1, h * w)
 
         if garment_ratio >= 0.045 and person_parts_ratio >= 0.015:
-            # PATH 2: Cloth worn by a person in a real photo -> strip person & background cleanly
+            # PATH 2: Cloth worn by a person -> pass full clean frame & let FASHN VTON handle model-mode parsing
+            garment_photo_type = "model"
             k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(7, w // 45), max(7, w // 45)))
             clean_mask = cv2.morphologyEx(garment_mask, cv2.MORPH_CLOSE, k_close)
             exclude_ids = [1, 2, 3, 11, 12, 13, 14, 15, 16]
@@ -648,25 +679,23 @@ def isolate_garment_rgba_safe(
                 axis=0,
             )
             bg_med = np.median(border_rgb, axis=0).astype(np.float32)
-            # Sensitive 3.5 RGB Euclidean diff catches #F9F9F9 white hoodies on #FFFFFF without erasing a single pixel!
             diff = np.linalg.norm(img_rgb.astype(np.float32) - bg_med[None, None, :], axis=-1)
             fg_mask = diff > 3.5
             top_trim = int(h * 0.06) if (h / max(1, w)) > 1.65 else 0
             bot_trim = int(h * 0.94) if (h / max(1, w)) > 1.65 else h
             isolated = img_rgb.copy()
-            # Only tint exterior flood-filled background border to GARMENT_CARD_RGB so interior white hoodie stays untouched
-            if float(np.mean(bg_med)) > 244.0:
+            if float(np.mean(bg_med)) > 240.0:
                 ext_bg = (~fg_mask).astype(np.uint8) * 255
                 flood = ext_bg.copy()
                 ff_mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
                 for seed_pt in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
                     if flood[seed_pt[1], seed_pt[0]] == 255:
                         cv2.floodFill(flood, ff_mask, seed_pt, 128)
-                true_exterior = flood == 128
-                isolated[true_exterior] = GARMENT_CARD_RGB
+                isolated[flood == 128] = GARMENT_CARD_RGB
             ys, xs = np.where(fg_mask[top_trim:bot_trim, :])
             if len(ys) > 0:
                 ys = ys + top_trim
+            garment_photo_type = "flat-lay"
 
     if len(xs) > 0 and len(ys) > 0:
         pad_x = max(8, int((np.max(xs) - np.min(xs)) * 0.04))
@@ -684,7 +713,7 @@ def isolate_garment_rgba_safe(
         cropped = isolated
 
     ch, cw = cropped.shape[:2]
-    max_w, max_h = int(tw * 0.84), int(th * 0.82)
+    max_w, max_h = int(tw * 0.86), int(th * 0.84)
     scale = min(max_w / max(1, cw), max_h / max(1, ch))
     nw, nh = max(16, int(round(cw * scale))), max(16, int(round(ch * scale)))
     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4
@@ -693,7 +722,7 @@ def isolate_garment_rgba_safe(
     canvas = np.full((th, tw, 3), GARMENT_CARD_RGB, dtype=np.uint8)
     ox, oy = (tw - nw) // 2, (th - nh) // 2
     canvas[oy : oy + nh, ox : ox + nw] = resized
-    return canvas
+    return canvas, garment_photo_type
 
 
 def _describe_hair_color(rgb_pixels: np.ndarray) -> str:
@@ -799,6 +828,8 @@ def _analyze_person_profile(person_rgb: np.ndarray) -> dict[str, Any]:
         if float(np.mean(teeth_like)) > 0.04:
             is_smiling = True
 
+    exposed_forehead = _detect_exposed_forehead(seg, face_bbox)
+
     head_mask = np.isin(seg, [1, 2, 3, 11])
     hy_s, hx_s = np.where(head_mask)
     head_h_ratio = float(np.max(hy_s) - np.min(hy_s)) / max(1, h) if len(hx_s) > 60 else float(fh) / max(1, h)
@@ -812,6 +843,7 @@ def _analyze_person_profile(person_rgb: np.ndarray) -> dict[str, Any]:
         "skin_tone": skin_tone,
         "has_glasses": has_glasses,
         "is_smiling": is_smiling,
+        "exposed_forehead": exposed_forehead,
         "head_h_ratio": head_h_ratio,
         "torso_below_chin_ratio": torso_below_chin_ratio,
         "clothes_ratio": clothes_ratio,
@@ -889,59 +921,6 @@ def _purify_studio_background(img_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarr
     bg = np.full_like(img_rgb, STUDIO_BG_RGB, dtype=np.float32)
     cleaned = np.clip(img_rgb.astype(np.float32) * fg_f + bg * (1.0 - fg_f), 0, 255).astype(np.uint8)
     return cleaned, (fg_f[..., 0] * 255.0).clip(0, 255).astype(np.uint8)
-
-
-def _build_catvton_mask(person_rgb: np.ndarray, category: str) -> np.ndarray:
-    """Build strictly category-locked garment mask for real CatVTON (protects face/hair/trousers)."""
-    h, w = person_rgb.shape[:2]
-    seg = _run_segformer(person_rgb)
-    cat = (category or "upper_body").strip().lower()
-
-    mask = np.zeros((h, w), dtype=np.uint8)
-    if cat == "upper_body":
-        mask[seg == 4] = 255
-        # Include full sleeves down to wrist cuffs (exclude only bottom 12% hand/fingers tip)
-        for arm_id in (14, 15):
-            arm_m = seg == arm_id
-            ays, _ = np.where(arm_m)
-            if len(ays) > 20:
-                hand_cut = int(np.min(ays)) + int((int(np.max(ays)) - int(np.min(ays))) * 0.88)
-                arm_sl = arm_m.copy()
-                arm_sl[hand_cut:, :] = False
-                mask[arm_sl] = 255
-        if np.sum(mask > 0) < 0.04 * h * w:
-            mask[int(h * 0.22) : int(h * 0.66), int(w * 0.19) : int(w * 0.81)] = 255
-    elif cat == "lower_body":
-        mask[np.isin(seg, [5, 6])] = 255
-        if np.sum(mask > 0) < 0.04 * h * w:
-            mask[int(h * 0.56) : int(h * 0.96), int(w * 0.24) : int(w * 0.76)] = 255
-    else:
-        mask[np.isin(seg, [4, 5, 6, 7, 14, 15])] = 255
-        if np.sum(mask > 0) < 0.05 * h * w:
-            mask[int(h * 0.22) : int(h * 0.94), int(w * 0.20) : int(w * 0.80)] = 255
-
-    # Expand smoothly to cover hoodie hoods, collars, cuffs, and natural untucked shirt hems
-    k = max(15, w // 36)
-    mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)), iterations=1)
-
-    # STRICT PROTECTION: Never overwrite Hat(1), Hair(2), Glasses(3), Face(11)
-    for keep_id in (1, 2, 3, 11):
-        mask[seg == keep_id] = 0
-
-    if cat == "upper_body":
-        # Protect lower trousers so upper shirts/hoodies NEVER stretch into dresses
-        pants_ys, _ = np.where(np.isin(seg, [5, 6]))
-        if len(pants_ys) > 50:
-            hip_cap = min(h, int(np.min(pants_ys)) + max(12, int(h * 0.07)))
-            mask[hip_cap:, :] = 0
-        else:
-            mask[int(h * 0.74) :, :] = 0
-        for shoe_id in (9, 10, 12, 13):
-            mask[seg == shoe_id] = 0
-    elif cat == "lower_body":
-        mask[seg == 4] = 0
-
-    return mask
 
 
 # ==============================================================================
@@ -1070,7 +1049,12 @@ def _generate_sdxl_front_studio_person(
     )
 
     gender = profile["gender"]
-    hair_desc = f"straight {profile['hair_length']} {profile['hair_color']} hair"
+    if profile.get("exposed_forehead"):
+        hair_desc = f"short neatly trimmed side-parted {profile['hair_color']} hair combed neatly off forehead with open visible forehead hairline"
+        bangs_neg = "bangs, fringe, bowl cut, hair covering forehead, messy hair, "
+    else:
+        hair_desc = f"straight {profile['hair_length']} {profile['hair_color']} hair"
+        bangs_neg = ""
     skin_desc = f"{profile['skin_tone']} skin"
     glasses_desc = ", wearing thin modern eyeglasses" if profile["has_glasses"] else ""
     smile_desc = ", warm natural friendly smile" if profile.get("is_smiling") else ", calm natural expression"
@@ -1093,7 +1077,8 @@ def _generate_sdxl_front_studio_person(
         "even soft studio lighting, 85mm DSLR lens, sharp photorealistic"
     )
     neg_prompt = (
-        "shirtless, bare chest, bare torso, abs, muscular bodybuilder, underwear, swimwear, "
+        bangs_neg
+        + "shirtless, bare chest, bare torso, abs, muscular bodybuilder, underwear, swimwear, "
         "full body, legs, knees, feet, shoes, walking, hip tilt, leaning, runway pose, fashion pose, "
         "close-up headshot, passport crop, hands in pockets, crossed arms, side angle, turned head, "
         "dark backdrop rectangle, curtains, wall corner, room, office, furniture, jacket, layered clothes, dress, gown, "
@@ -1156,20 +1141,48 @@ def _generate_sdxl_front_studio_person(
         _release_cuda(pipe, unet, vae, p_emb, n_emb, p_pool, n_pool)
 
 
-def _build_catvton_pipeline(device: str, dtype: torch.dtype):
-    """Load official Zheng-Chong/CatVTON (`mix-48k-1024`, FP16, <7 GB VRAM)."""
-    _ensure_catvton_repo()
-    from model.pipeline import CatVTONPipeline  # type: ignore
+def _run_fashn_vton_front(
+    person_rgb: np.ndarray,
+    garment_rgb: np.ndarray,
+    category: str,
+    garment_photo_type: str = "flat-lay",
+    num_timesteps: int = 28,
+) -> np.ndarray:
+    """Run Apache-2.0 FASHN VTON v1.5 (pixel-space MMDiT — ZERO VAE color shift, crisp logos!).
 
-    return CatVTONPipeline(
-        base_ckpt="stable-diffusion-v1-5/stable-diffusion-inpainting",
-        attn_ckpt="zhengchong/CatVTON",
-        attn_ckpt_version="mix",
-        weight_dtype=dtype,
-        device=device,
-        skip_safety_check=True,
-        use_tf32=False,
-    )
+    Forces DWPose onto CPUExecutionProvider so zero ONNX CUDA arena lingers before MV-Adapter Stage 3.
+    """
+    from fashn_vton import TryOnPipeline  # type: ignore
+    from fashn_vton.dwpose import DWposeDetector  # type: ignore
+
+    class _CpuSafeFashnPipeline(TryOnPipeline):
+        def _setup_pose_model(self):
+            dwpose_dir = os.path.join(self.weights_dir, "dwpose")
+            self.pose_model = DWposeDetector(checkpoints_dir=dwpose_dir, device="cpu")
+
+    weights_dir = str(_ensure_fashn_vton_weights())
+    pipe = _CpuSafeFashnPipeline(weights_dir=weights_dir)
+    try:
+        out = pipe(
+            person_image=Image.fromarray(person_rgb).convert("RGB"),
+            garment_image=Image.fromarray(garment_rgb).convert("RGB"),
+            category=_map_fashn_category(category),
+            garment_photo_type="flat-lay" if garment_photo_type != "model" else "model",
+            num_samples=1,
+            num_timesteps=num_timesteps,
+            guidance_scale=1.5,
+            skip_cfg_last_n_steps=1,
+            seed=42,
+            segmentation_free=True,
+        )
+        return np.array(out.images[0].convert("RGB"))
+    finally:
+        _release_cuda(
+            getattr(pipe, "tryon_model", None),
+            getattr(pipe, "pose_model", None),
+            getattr(pipe, "hp_model", None),
+            pipe,
+        )
 
 
 def _preprocess_rgba_for_mvadapter(rgb: np.ndarray, alpha_u8: np.ndarray, size: int = 768) -> tuple[Image.Image, dict[str, int]]:
@@ -1292,7 +1305,12 @@ def _run_mvadapter_4views(
     ref_pil, meta = _preprocess_rgba_for_mvadapter(front_master_rgb, front_alpha_u8, size=mv_size)
 
     gender = profile["gender"]
-    hair_desc = f"straight {profile['hair_length']} {profile['hair_color']} hair"
+    if profile.get("exposed_forehead"):
+        hair_desc = f"short neatly trimmed side-parted {profile['hair_color']} hair combed off forehead"
+        bangs_neg = "bangs, fringe, bowl cut, "
+    else:
+        hair_desc = f"straight {profile['hair_length']} {profile['hair_color']} hair"
+        bangs_neg = ""
     skin_desc = f"{profile['skin_tone']} skin"
     glasses_desc = ", wearing thin modern eyeglasses" if profile["has_glasses"] else ""
     smile_desc = ", warm natural smile" if profile.get("is_smiling") else ""
@@ -1300,10 +1318,11 @@ def _run_mvadapter_4views(
     prompt = (
         f"high quality photorealistic studio {waist_hint} of an everyday normal {gender} with {skin_desc}, "
         f"{hair_desc}{smile_desc}{glasses_desc}, fully clothed wearing exact consistent {category.replace('_', ' ')} garment, "
-        "matching haircut from behind, sharp textile details and logo, clean uniform neutral studio lighting"
+        "exact same garment color and fabric on front, sides, and back, matching haircut from behind, sharp textile details and logo, clean uniform neutral studio lighting"
     )
     neg_prompt = (
-        "shirtless, bare chest, muscular bodybuilder, runway pose, legs, shoes, watermark, ugly, deformed, noisy, blurry, "
+        bangs_neg
+        + "shirtless, bare chest, muscular bodybuilder, runway pose, legs, shoes, brown spots, blotches, watermark, ugly, deformed, noisy, blurry, "
         "low contrast, distorted face, extra limbs, curtains, room, wall, furniture, headless, dress, backless, wrong outfit color"
     )
 
@@ -1464,26 +1483,10 @@ def load_t4_pipelines() -> dict[str, Any]:
         print(f"[Colab Worker] Warning — ONNX FaceID weights failed to cache: {exc}")
         MODELS["face_paths"] = None
 
-    _ensure_catvton_repo()
+    _ensure_fashn_vton_weights()
     _ensure_mvadapter_repo()
 
-    print("[Colab Worker] Pre-caching lean FP16 open-weight checkpoints (CatVTON + RealVisXL FP16 + MV-Adapter)...")
-    snapshot_download("zhengchong/CatVTON", allow_patterns=["mix-48k-1024/*"])
-    snapshot_download(
-        "stable-diffusion-v1-5/stable-diffusion-inpainting",
-        allow_patterns=[
-            "model_index.json",
-            "scheduler/*",
-            "unet/config.json",
-            "unet/diffusion_pytorch_model.safetensors",
-            "unet/diffusion_pytorch_model.bin",
-        ],
-        ignore_patterns=["*fp16*", "*.ckpt"],
-    )
-    snapshot_download(
-        "stabilityai/sd-vae-ft-mse",
-        allow_patterns=["config.json", "diffusion_pytorch_model.safetensors"],
-    )
+    print("[Colab Worker] Pre-caching lean FP16 open-weight checkpoints (FASHN VTON v1.5 + RealVisXL FP16 + MV-Adapter)...")
     snapshot_download(
         "madebyollin/sdxl-vae-fp16-fix",
         allow_patterns=["config.json", "diffusion_pytorch_model.safetensors"],
@@ -1508,7 +1511,7 @@ def load_t4_pipelines() -> dict[str, Any]:
     MODELS["device"] = device
     MODELS["dtype"] = dtype
     gc.collect()
-    print("[Colab Worker] Version: MVADAPTER-FP16-STREAM-V5 (Zero-Copy FP16 Streaming + No UNet Clone + malloc_trim)")
+    print("[Colab Worker] Version: FASHNVTON-1.5-MVADAPTER-V6 (Pixel-Space MMDiT + Zero VAE Shift + No catvton_back)")
     return MODELS
 
 
@@ -1577,9 +1580,9 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
         else 0.0
     )
     is_high_vram = total_vram_gb >= 20.0
-    cat_w, cat_h = (768, 1024) if is_high_vram else (576, 768)
+    cat_w, cat_h = (576, 864)  # Native FASHN VTON v1.5 2:3 / studio portrait resolution
     requested_steps = int(payload.get("inference_steps") or 30)
-    catvton_steps = max(28, min(40, requested_steps)) if is_high_vram else max(28, min(32, requested_steps))
+    fashn_steps = max(28, min(40, requested_steps)) if is_high_vram else max(24, min(30, requested_steps))
 
     try:
         with GPU_LOCK:
@@ -1592,7 +1595,7 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 job_id,
                 status="validating",
                 progress_percent=15,
-                status_message="Extracting biometric ArcFace identity & isolating garment (RGBA-safe)...",
+                status_message="Extracting biometric ArcFace identity & preparing pure-white garment (FASHN VTON v1.5)...",
             )
 
             person_raw, _ = _decode_image_raw(
@@ -1601,7 +1604,7 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
             photo_type = str(payload.get("user_photo_type") or "auto").lower()
             profile = _analyze_person_profile(person_raw)
 
-            # Extract 512-D ArcFace latent lazily and immediately free ONNX sessions (~1.8 GB RAM saved!)
+            # Extract 512-D ArcFace latent lazily and immediately free ONNX sessions
             src_face_latent = None
             if face_paths:
                 fe_tmp = _PureOnnxFaceEngine(
@@ -1619,15 +1622,20 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
             cleaned_cloths: list[dict[str, Any]] = []
             for item in cloth_refs:
                 c_rgb, c_alpha = _decode_image_raw(item.get("url"), item.get("data_base64"))
-                isolated = isolate_garment_rgba_safe(c_rgb, c_alpha, category, (cat_w, cat_h))
+                isolated, g_photo_type = isolate_garment_rgba_safe(c_rgb, c_alpha, category, (cat_w, cat_h))
                 cleaned_cloths.append(
                     {
                         "rgb": isolated,
                         "angle_hint": str(item.get("angle_hint") or "auto"),
                         "label": str(item.get("label") or ""),
+                        "photo_type": g_photo_type,
                     }
                 )
-            angle_cloths, has_explicit_back = _select_angle_cloths(cleaned_cloths)
+            angle_cloths, _ = _select_angle_cloths(cleaned_cloths)
+            front_photo_type = next(
+                (c["photo_type"] for c in cleaned_cloths if c["rgb"] is angle_cloths["front"]),
+                "flat-lay",
+            )
 
             # ------------------------------------------------------------------
             # STAGE 1: Cohesive 20% Head / 80% Outfit Front (0 deg) Studio Subject
@@ -1643,59 +1651,46 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                     job_id,
                     status="processing_front",
                     progress_percent=28,
-                    status_message=f"Generating cohesive 20% head / 80% outfit studio portrait (RealVisXL FP16){_memory_status_tag()}...",
+                    status_message=f"Generating normal waist-up 20/80 studio portrait (RealVisXL FP16){_memory_status_tag()}...",
                 )
                 front_studio_base = _generate_sdxl_front_studio_person(
                     profile, category, cat_w, cat_h, device, dtype
                 )
             else:
-                front_studio_base, _ = _purify_studio_background(
-                    cv2.resize(person_raw, (cat_w, cat_h), interpolation=cv2.INTER_LANCZOS4)
+                # Full/waist-up photo uploaded -> keep 100% REAL hair, face & body untouched!
+                front_raw = (
+                    _enforce_upper_body_waist_crop(person_raw, cat_w, cat_h)
+                    if category == "upper_body"
+                    else cv2.resize(person_raw, (cat_w, cat_h), interpolation=cv2.INTER_LANCZOS4)
                 )
+                front_studio_base, _ = _purify_studio_background(front_raw)
 
             # ------------------------------------------------------------------
-            # STAGE 2: Real Official CatVTON Front (0 deg) + Pure-ONNX Face Lock
+            # STAGE 2: FASHN VTON v1.5 Pixel-Space MMDiT (Zero VAE Color Shift!)
             # ------------------------------------------------------------------
             _update_job(
                 job_id,
                 status="processing_front",
                 progress_percent=46,
-                status_message=f"Draping exact garment onto Front (0°) via CatVTON ({catvton_steps} steps){_memory_status_tag()}...",
+                status_message=f"Draping exact garment via FASHN VTON v1.5 ({front_photo_type}, {fashn_steps} steps){_memory_status_tag()}...",
             )
-            catvton_pipe = _build_catvton_pipeline(device, dtype)
-            try:
-                front_mask_u8 = _build_catvton_mask(front_studio_base, category)
-                with torch.inference_mode():
-                    out_list = catvton_pipe(
-                        image=Image.fromarray(front_studio_base),
-                        condition_image=Image.fromarray(angle_cloths["front"]),
-                        mask=Image.fromarray(front_mask_u8, mode="L"),
-                        num_inference_steps=catvton_steps,
-                        guidance_scale=guidance,
-                        height=cat_h,
-                        width=cat_w,
-                        generator=torch.Generator(device=device).manual_seed(101),
-                    )
-                front_cat_pil = out_list[0] if isinstance(out_list, (list, tuple)) else out_list
-                front_cat_rgb = np.array(front_cat_pil)
-                if front_cat_rgb.shape[:2] != (cat_h, cat_w):
-                    front_cat_rgb = cv2.resize(front_cat_rgb, (cat_w, cat_h), interpolation=cv2.INTER_LANCZOS4)
-                blend_f = cv2.GaussianBlur(front_mask_u8.astype(np.float32) / 255.0, (7, 7), 0)[..., None]
-                front_tryon_rgb = np.clip(
-                    front_cat_rgb.astype(np.float32) * blend_f + front_studio_base.astype(np.float32) * (1.0 - blend_f),
-                    0,
-                    255,
-                ).astype(np.uint8)
-            finally:
-                _release_cuda(catvton_pipe)
+            front_tryon_rgb = _run_fashn_vton_front(
+                front_studio_base,
+                angle_cloths["front"],
+                category=category,
+                garment_photo_type=front_photo_type,
+                num_timesteps=fashn_steps,
+            )
+            if front_tryon_rgb.shape[:2] != (cat_h, cat_w):
+                front_tryon_rgb = cv2.resize(front_tryon_rgb, (cat_w, cat_h), interpolation=cv2.INTER_LANCZOS4)
 
-            # Seamless biometric face lock + GFPGAN 512x512 HD restoration on Front (0 deg)
+            # Seamless biometric face lock + GFPGAN 512x512 HD restoration on Front (0 deg) ONLY when studio body generated
             face_swapped = False
             if face_paths and needs_studio_body and src_face_latent is not None:
                 _update_job(
                     job_id,
                     status="processing_front",
-                    progress_percent=58,
+                    progress_percent=60,
                     status_message="Locking exact biometric facial identity (ONNX ArcFace + InSwapper + GFPGAN)...",
                 )
                 fe_front = _PureOnnxFaceEngine(
@@ -1716,11 +1711,12 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
 
             # ------------------------------------------------------------------
             # STAGE 3: True 3D Multi-View Synthesis via MV-Adapter-I2MV-SDXL
+            # (NO broken catvton_back pass — eliminates spotted cartoon back blobs!)
             # ------------------------------------------------------------------
             _update_job(
                 job_id,
                 status="generating_angles",
-                progress_percent=70,
+                progress_percent=74,
                 status_message=f"Synthesizing 3D-consistent Right, Back & Left views (FP16 MV-Adapter){_memory_status_tag()}...",
             )
             rotated = _run_mvadapter_4views(
@@ -1734,45 +1730,7 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 dtype,
             )
 
-            # Optional Stage 3B: If user uploaded an explicit Back cloth / 3D .GLB Back (180°) view,
-            # transfer exact back hood/print details onto Back (180°) via mask-locked CatVTON!
-            if has_explicit_back:
-                _update_job(
-                    job_id,
-                    status="generating_angles",
-                    progress_percent=88,
-                    status_message="Refining Back (180°) garment details from uploaded Back reference...",
-                )
-                catvton_back = _build_catvton_pipeline(device, dtype)
-                try:
-                    back_base = rotated["back"]
-                    back_mask = _build_catvton_mask(back_base, category)
-                    with torch.inference_mode():
-                        b_out = catvton_back(
-                            image=Image.fromarray(back_base),
-                            condition_image=Image.fromarray(angle_cloths["back"]),
-                            mask=Image.fromarray(back_mask, mode="L"),
-                            num_inference_steps=max(20, catvton_steps - 4),
-                            guidance_scale=guidance,
-                            height=cat_h,
-                            width=cat_w,
-                            generator=torch.Generator(device=device).manual_seed(202),
-                        )
-                    b_pil = b_out[0] if isinstance(b_out, (list, tuple)) else b_out
-                    b_rgb = np.array(b_pil)
-                    if b_rgb.shape[:2] != (cat_h, cat_w):
-                        b_rgb = cv2.resize(b_rgb, (cat_w, cat_h), interpolation=cv2.INTER_LANCZOS4)
-                    b_blend = cv2.GaussianBlur(back_mask.astype(np.float32) / 255.0, (7, 7), 0)[..., None]
-                    b_merged = np.clip(
-                        b_rgb.astype(np.float32) * b_blend + back_base.astype(np.float32) * (1.0 - b_blend),
-                        0,
-                        255,
-                    ).astype(np.uint8)
-                    rotated["back"], _ = _purify_studio_background(b_merged)
-                finally:
-                    _release_cuda(catvton_back)
-
-            # Optional Stage 3C: Biometric face polish on Right/Left profiles whenever landmarks are cleanly visible
+            # Optional Stage 3B: Biometric face polish on Right/Left profiles whenever landmarks are cleanly visible
             if face_paths and src_face_latent is not None:
                 fe_side = _PureOnnxFaceEngine(
                     face_paths["det"], face_paths["rec"], face_paths["swap"], face_paths["gfp"]
@@ -1798,19 +1756,20 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 "left": rotated["left"],
             }
             views_b64 = {ang: _encode_webp_b64(rgb, quality=92) for ang, rgb in views_rgb.items()}
-            refinement_score = round(min(1.0, 0.70 + 0.12 * math.log2(len(cleaned_cloths) + 1)), 3)
+            refinement_score = round(min(1.0, 0.78 + 0.10 * math.log2(len(cleaned_cloths) + 1)), 3)
 
             done_payload = _update_job(
                 job_id,
                 status="completed",
                 progress_percent=100,
-                status_message="Generated 4 consistent 3D studio views (CatVTON + ONNX FaceID + MV-Adapter SDXL).",
+                status_message="Generated 4 consistent 3D studio views (FASHN VTON v1.5 + ONNX FaceID + MV-Adapter SDXL).",
                 views_base64=views_b64,
                 metadata={
-                    "engine": "RealVisXL + CatVTON + ONNX FaceID + MV-Adapter-SDXL",
+                    "engine": "FASHN VTON v1.5 (Pixel-Space MMDiT) + ONNX FaceID + MV-Adapter-SDXL",
                     "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
                     "face_biometric_locked": bool(face_swapped or not needs_studio_body),
-                    "explicit_back_ref_used": bool(has_explicit_back),
+                    "garment_photo_type": front_photo_type,
+                    "exposed_forehead": bool(profile.get("exposed_forehead")),
                     "detected_gender": profile["gender"],
                     "refinement_score": refinement_score,
                     "cloth_reference_count": len(cleaned_cloths),
@@ -1850,8 +1809,8 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
 def health():
     return {
         "status": "ok",
-        "version": "mvadapter-fp16-stream-v5",
-        "engine": "CatVTON + ONNX FaceID + Zero-Copy FP16 MV-Adapter-SDXL",
+        "version": "fashnvton-1.5-mvadapter-v6",
+        "engine": "FASHN VTON v1.5 + ONNX FaceID + Zero-Copy FP16 MV-Adapter-SDXL",
         "cuda": torch.cuda.is_available(),
         "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         "memory": _memory_status_tag().strip(" []"),
