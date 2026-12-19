@@ -448,8 +448,8 @@ class _PureOnnxFaceEngine:
             return swapped_rgb
         sw_lab = cv2.cvtColor(swapped_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
         tg_lab = cv2.cvtColor(target_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-        # Match 45% of L-channel (luminance/shadow gradient) & 22% of A/B ambient warmth
-        weights = (0.45, 0.22, 0.22)
+        # Gentle luminance-only match (20% L, 0% A/B) so the user's REAL skin tone never darkens toward a body!
+        weights = (0.20, 0.0, 0.0)
         for ch, w_ch in enumerate(weights):
             s_vals = sw_lab[:, :, ch][valid]
             t_vals = tg_lab[:, :, ch][valid]
@@ -717,17 +717,17 @@ def _describe_hair_color(rgb_pixels: np.ndarray) -> str:
 
 def _describe_skin_tone(rgb_pixels: np.ndarray) -> str:
     if rgb_pixels.size == 0:
-        return "warm medium brown"
+        return "light-medium warm"
     med = np.median(rgb_pixels, axis=0)
     luma = float(0.299 * med[0] + 0.587 * med[1] + 0.114 * med[2])
-    if luma >= 198:
+    if luma >= 188:
         return "fair"
-    if luma >= 168:
-        return "light olive"
-    if luma >= 128:
-        return "warm medium brown"
-    if luma >= 92:
-        return "rich brown"
+    if luma >= 142:
+        return "light-medium warm"
+    if luma >= 110:
+        return "medium warm"
+    if luma >= 82:
+        return "warm brown"
     return "deep brown"
 
 
@@ -784,8 +784,20 @@ def _analyze_person_profile(person_rgb: np.ndarray) -> dict[str, Any]:
     if not gender_resolved and hair_length == "long":
         gender = "woman"
 
-    skin_tone = _describe_skin_tone(person_rgb[seg == 11]) if np.sum(seg == 11) > 30 else "warm medium brown"
+    skin_tone = _describe_skin_tone(person_rgb[seg == 11]) if np.sum(seg == 11) > 30 else "light-medium warm"
     has_glasses = int(np.sum(seg == 3)) > max(24, int(0.015 * fw * fh))
+
+    # Detect natural smiling expression (bright teeth strip in lower third of face box)
+    is_smiling = False
+    mouth_roi = person_rgb[
+        max(0, fy1 + int(fh * 0.62)) : min(h, fy1 + int(fh * 0.88)),
+        max(0, fx1 + int(fw * 0.22)) : min(w, fx2 - int(fw * 0.22)),
+    ]
+    if mouth_roi.size > 0:
+        m_hsv = cv2.cvtColor(mouth_roi, cv2.COLOR_RGB2HSV)
+        teeth_like = (m_hsv[:, :, 1] < 55) & (m_hsv[:, :, 2] > 185)
+        if float(np.mean(teeth_like)) > 0.04:
+            is_smiling = True
 
     head_mask = np.isin(seg, [1, 2, 3, 11])
     hy_s, hx_s = np.where(head_mask)
@@ -799,11 +811,58 @@ def _analyze_person_profile(person_rgb: np.ndarray) -> dict[str, Any]:
         "hair_length": hair_length,
         "skin_tone": skin_tone,
         "has_glasses": has_glasses,
+        "is_smiling": is_smiling,
         "head_h_ratio": head_h_ratio,
         "torso_below_chin_ratio": torso_below_chin_ratio,
         "clothes_ratio": clothes_ratio,
         "seg": seg,
     }
+
+
+def _enforce_upper_body_waist_crop(
+    rgb: np.ndarray,
+    target_w: int,
+    target_h: int,
+    seg_fn=None,
+) -> np.ndarray:
+    """Guarantee clean waist-up (20% head / 80% shirt) framing for upper_body (zero full-body legs/shoes)."""
+    h, w = rgb.shape[:2]
+    seg = (seg_fn or _run_segformer)(rgb)
+    head_ys, head_xs = np.where(np.isin(seg, [1, 2, 3, 11]))
+    upper_ys, upper_xs = np.where(seg == 4)
+    fg_ys, fg_xs = np.where(seg != 0)
+
+    if len(head_ys) < 25 or len(upper_ys) < 40 or len(fg_ys) < 60:
+        return cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+
+    head_top = int(np.min(head_ys))
+    upper_bot = int(np.max(upper_ys))
+    fg_bot = int(np.max(fg_ys))
+    upper_span = max(32, upper_bot - head_top)
+
+    # If legs/shoes extend significantly below waist (> 1.32x head-to-waist span), crop strictly to waist-up!
+    if (fg_bot - head_top) <= int(upper_span * 1.32):
+        return cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+
+    y0 = max(0, head_top - int(upper_span * 0.06))
+    y1 = min(h, upper_bot + int(upper_span * 0.22))
+    crop_h = max(64, y1 - y0)
+    aspect = float(target_w) / max(1.0, float(target_h))
+    crop_w = max(48, int(round(crop_h * aspect)))
+
+    cx = int(round(float(np.mean(upper_xs))))
+    x0 = cx - crop_w // 2
+    x1 = x0 + crop_w
+
+    # Pad seamlessly with STUDIO_BG_RGB if horizontal crop exceeds image edges
+    pad_l = max(0, -x0)
+    pad_r = max(0, x1 - w)
+    if pad_l > 0 or pad_r > 0:
+        padded = cv2.copyMakeBorder(rgb, 0, 0, pad_l, pad_r, cv2.BORDER_CONSTANT, value=STUDIO_BG_RGB)
+        cropped = padded[y0:y1, x0 + pad_l : x1 + pad_l]
+    else:
+        cropped = rgb[y0:y1, x0:x1]
+    return cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
 
 
 def _purify_studio_background(img_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1011,27 +1070,32 @@ def _generate_sdxl_front_studio_person(
     )
 
     gender = profile["gender"]
-    hair_desc = f"{profile['hair_length']} {profile['hair_color']} hair"
+    hair_desc = f"straight {profile['hair_length']} {profile['hair_color']} hair"
     skin_desc = f"{profile['skin_tone']} skin"
     glasses_desc = ", wearing thin modern eyeglasses" if profile["has_glasses"] else ""
+    smile_desc = ", warm natural friendly smile" if profile.get("is_smiling") else ", calm natural expression"
 
     if category == "lower_body":
-        outfit_desc = "a plain fitted solid charcoal crew-neck t-shirt and plain solid light gray tailored trousers"
+        framing_desc = "three-quarter waist-to-ankle portrait"
+        outfit_desc = "a plain fitted solid charcoal crew-neck t-shirt and plain solid light gray trousers"
     elif category in {"full_body", "overall"}:
+        framing_desc = "standing portrait from top of head to ankles"
         outfit_desc = "a plain fitted solid light gray shirt and plain light gray trousers"
     else:
-        outfit_desc = "a plain fitted solid light gray crew-neck t-shirt neatly worn with dark charcoal tailored trousers"
+        framing_desc = "medium waist-up portrait from just above top of head down to waist belt (head 20 percent at top, upper body shirt 80 percent, NO legs, NO knees, NO shoes)"
+        outfit_desc = "a plain solid light gray crew-neck t-shirt neatly worn at the waist"
 
     prompt = (
-        f"commercial e-commerce fashion catalog three-quarter studio portrait photograph of a {gender} fashion model "
-        f"with {skin_desc}, {hair_desc}{glasses_desc}, standing straight facing directly toward camera, "
-        "relaxed natural posture with arms hanging straight down at sides, "
-        "framing from just above top of head down to mid-thigh (head 20 percent at top, outfit 80 percent), "
-        f"wearing {outfit_desc}, centered against a completely plain uniform solid light gray seamless studio backdrop, "
-        "even soft diffused studio lighting, 85mm DSLR lens, ultra sharp photorealistic"
+        f"clean e-commerce studio {framing_desc} photograph of an everyday normal average-build {gender} "
+        f"with {skin_desc}, {hair_desc}{smile_desc}{glasses_desc}, standing completely straight and still facing directly toward camera, "
+        "normal relaxed natural posture with both arms hanging straight down at sides, "
+        f"fully clothed wearing {outfit_desc}, centered against a completely plain uniform solid light gray seamless studio backdrop, "
+        "even soft studio lighting, 85mm DSLR lens, sharp photorealistic"
     )
     neg_prompt = (
-        "close-up headshot, passport crop, cropped chest, hands in pockets, crossed arms, side angle, turned head, "
+        "shirtless, bare chest, bare torso, abs, muscular bodybuilder, underwear, swimwear, "
+        "full body, legs, knees, feet, shoes, walking, hip tilt, leaning, runway pose, fashion pose, "
+        "close-up headshot, passport crop, hands in pockets, crossed arms, side angle, turned head, "
         "dark backdrop rectangle, curtains, wall corner, room, office, furniture, jacket, layered clothes, dress, gown, "
         "cartoon, 3d render, mannequin, plastic skin, deformed hands, blurry, watermark"
     )
@@ -1082,7 +1146,9 @@ def _generate_sdxl_front_studio_person(
                 generator=torch.Generator(device=device).manual_seed(42),
             ).images[0]
         rgb = np.array(pil_out)
-        if rgb.shape[:2] != (height, width):
+        if category == "upper_body":
+            rgb = _enforce_upper_body_waist_crop(rgb, width, height)
+        elif rgb.shape[:2] != (height, width):
             rgb = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_LANCZOS4)
         cleaned, _ = _purify_studio_background(rgb)
         return cleaned
@@ -1226,17 +1292,19 @@ def _run_mvadapter_4views(
     ref_pil, meta = _preprocess_rgba_for_mvadapter(front_master_rgb, front_alpha_u8, size=mv_size)
 
     gender = profile["gender"]
-    hair_desc = f"{profile['hair_length']} {profile['hair_color']} hair"
+    hair_desc = f"straight {profile['hair_length']} {profile['hair_color']} hair"
     skin_desc = f"{profile['skin_tone']} skin"
     glasses_desc = ", wearing thin modern eyeglasses" if profile["has_glasses"] else ""
+    smile_desc = ", warm natural smile" if profile.get("is_smiling") else ""
+    waist_hint = "waist-up normal straight standing portrait" if category == "upper_body" else "normal straight standing portrait"
     prompt = (
-        f"high quality photorealistic studio fashion catalog photograph of a {gender} with {skin_desc}, "
-        f"{hair_desc}{glasses_desc}, wearing exact consistent {category.replace('_', ' ')} outfit and trousers, "
+        f"high quality photorealistic studio {waist_hint} of an everyday normal {gender} with {skin_desc}, "
+        f"{hair_desc}{smile_desc}{glasses_desc}, fully clothed wearing exact consistent {category.replace('_', ' ')} garment, "
         "matching haircut from behind, sharp textile details and logo, clean uniform neutral studio lighting"
     )
     neg_prompt = (
-        "watermark, ugly, deformed, noisy, blurry, low contrast, distorted face, extra limbs, "
-        "curtains, room, wall, furniture, headless, dress, backless, wrong outfit color"
+        "shirtless, bare chest, muscular bodybuilder, runway pose, legs, shoes, watermark, ugly, deformed, noisy, blurry, "
+        "low contrast, distorted face, extra limbs, curtains, room, wall, furniture, headless, dress, backless, wrong outfit color"
     )
 
     # 1. Pre-encode SDXL prompt embeddings & immediately delete BOTH text encoders (-1.64 GB RAM/VRAM!)
@@ -1444,8 +1512,22 @@ def load_t4_pipelines() -> dict[str, Any]:
     return MODELS
 
 
+def _cloth_foreground_coverage(rgb: np.ndarray) -> float:
+    """Measure fraction of garment pixels distinct from the flat-lay GARMENT_CARD_RGB backdrop."""
+    card = np.array(GARMENT_CARD_RGB, dtype=np.float32)
+    diff = np.linalg.norm(rgb.astype(np.float32) - card[None, None, :], axis=-1)
+    return float(np.mean(diff > 4.0))
+
+
 def _select_angle_cloths(cleaned_cloths: list[dict[str, Any]]) -> tuple[dict[str, np.ndarray], bool]:
-    """Select isolated cloth images for angles and return (angle_map, has_explicit_back_ref)."""
+    """Select isolated cloth images for angles and return (angle_map, has_explicit_back_ref).
+
+    Includes a blank-cloth safety guard: if a mislabeled front/back image has < 8% garment
+    coverage (e.g., an off-center sleeve edge), automatically promotes the highest-coverage garment!
+    """
+    scored = [(_cloth_foreground_coverage(c["rgb"]), c) for c in cleaned_cloths]
+    best_by_cov = max(scored, key=lambda x: x[0])[1]["rgb"]
+
     def _find(hints: set[str], label_keys: tuple[str, ...]) -> np.ndarray | None:
         for item in cleaned_cloths:
             lbl = str(item.get("label") or "").lower()
@@ -1457,16 +1539,20 @@ def _select_angle_cloths(cleaned_cloths: list[dict[str, Any]]) -> tuple[dict[str
         return None
 
     front = _find({"front"}, ("front", "0°", "0deg"))
-    if front is None:
-        front = cleaned_cloths[0]["rgb"]
+    if front is None or _cloth_foreground_coverage(front) < 0.08:
+        front = best_by_cov
 
     explicit_back = _find({"back"}, ("back", "180°", "180deg", "rear"))
+    if explicit_back is not None and _cloth_foreground_coverage(explicit_back) < 0.08:
+        explicit_back = None
     has_explicit_back = explicit_back is not None
     if explicit_back is None:
         non_front = [
             c["rgb"]
-            for c in cleaned_cloths
-            if c["rgb"] is not front and str(c.get("angle_hint") or "").lower() not in {"side", "detail", "front"}
+            for cov, c in scored
+            if c["rgb"] is not front
+            and cov >= 0.08
+            and str(c.get("angle_hint") or "").lower() not in {"side", "detail", "front"}
         ]
         if non_front:
             explicit_back = non_front[0]
@@ -1474,9 +1560,9 @@ def _select_angle_cloths(cleaned_cloths: list[dict[str, Any]]) -> tuple[dict[str
 
     back = explicit_back if explicit_back is not None else front
     right_found = _find({"side"}, ("right", "90°", "90deg"))
-    right = right_found if right_found is not None else front
+    right = right_found if (right_found is not None and _cloth_foreground_coverage(right_found) >= 0.08) else front
     left_found = _find({"side"}, ("left", "270°", "270deg"))
-    left = left_found if left_found is not None else right
+    left = left_found if (left_found is not None and _cloth_foreground_coverage(left_found) >= 0.08) else right
     return {"front": front, "right": right, "back": back, "left": left}, has_explicit_back
 
 

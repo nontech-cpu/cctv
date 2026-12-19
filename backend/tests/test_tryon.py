@@ -608,3 +608,53 @@ def test_mvadapter_streaming_fp16_loader_and_cleanup(tmp_path, monkeypatch):
 
     # Verify _release_cuda executes cleanly with no errors
     mod._release_cuda(unet, cond)
+
+
+def test_upper_body_waist_crop_and_blank_front_guard():
+    """Verify full-body runway outputs crop strictly to waist-up and empty front cloths never reach CatVTON."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("colab_tryon_server", AI_WORKER_DIR / "colab_tryon_server.py")
+    assert spec and spec.loader
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except ModuleNotFoundError as exc:
+        assert exc.name in {"torch", "diffusers", "transformers"}
+        return
+
+    # 1. Simulate a full-body person (head 40..160, shirt 160..420, legs/shoes 420..980 in 768x1024)
+    full_img = np.full((1024, 768, 3), mod.STUDIO_BG_RGB, dtype=np.uint8)
+    full_img[40:160, 320:448] = (180, 140, 110)   # Head
+    full_img[160:420, 270:498] = (200, 200, 200)  # Shirt
+    full_img[420:980, 290:478] = (40, 40, 220)    # Blue legs/shoes (should be cropped out!)
+
+    def _mock_seg(img):
+        s = np.zeros(img.shape[:2], dtype=np.uint8)
+        s[40:160, 320:448] = 11   # Face
+        s[160:420, 270:498] = 4   # Upper clothes
+        s[420:980, 290:478] = 6   # Pants/legs
+        return s
+
+    cropped = mod._enforce_upper_body_waist_crop(full_img, 576, 768, seg_fn=_mock_seg)
+    assert cropped.shape == (768, 576, 3)
+    # Bottom legs/shoes (blue) should occupy < 18% of cropped frame (only waist belt strip, NOT full legs!)
+    blue_ratio = float(np.mean((cropped[:, :, 2] > 180) & (cropped[:, :, 0] < 80)))
+    assert blue_ratio < 0.18
+
+    # 2. Blank-cloth safety guard: 96%-empty "front" sliver must be replaced by full-shirt reference!
+    empty_sliver = np.full((100, 80, 3), mod.GARMENT_CARD_RGB, dtype=np.uint8)
+    empty_sliver[90:98, 2:10] = (255, 255, 255)  # Tiny < 1% sleeve corner
+    full_shirt = np.full((100, 80, 3), mod.GARMENT_CARD_RGB, dtype=np.uint8)
+    full_shirt[12:88, 14:66] = (252, 252, 254)   # Real 50% shirt
+    full_shirt[30:40, 42:50] = (15, 15, 15)      # Dark chest logo
+
+    routed, has_back = mod._select_angle_cloths(
+        [
+            {"rgb": empty_sliver, "angle_hint": "front", "label": "shirt · 3D Front (0°)"},
+            {"rgb": full_shirt, "angle_hint": "side", "label": "shirt · 3D Right (90°)"},
+            {"rgb": empty_sliver, "angle_hint": "back", "label": "shirt · 3D Back (180°)"},
+        ]
+    )
+    assert routed["front"] is full_shirt
+    assert has_back is False
