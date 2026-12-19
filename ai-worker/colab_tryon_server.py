@@ -1556,27 +1556,51 @@ def _lock_real_head_pixels(
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
+def _solidify_head_mask(head_mask_u8: np.ndarray) -> np.ndarray:
+    """Close hairline/brow/ear SegFormer gaps and fill interior holes into a solid head silhouette."""
+    if not np.any(head_mask_u8 > 0):
+        return head_mask_u8
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    closed = cv2.morphologyEx(head_mask_u8, cv2.MORPH_CLOSE, k_close, iterations=1)
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return closed
+    largest = max(contours, key=cv2.contourArea)
+    filled = np.zeros_like(head_mask_u8)
+    cv2.drawContours(filled, [largest], -1, 255, thickness=cv2.FILLED)
+    return filled
+
+
 def _compose_30_70_expand_canvas(
     person_rgb: np.ndarray,
     out_w: int = 576,
     out_h: int = 864,
     seg_fn=None,
+    category: str = "upper_body",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
-    """Compose a true 30% REAL head / 70% full shirt waist-up canvas for outpainting.
+    """Compose a category-aware studio canvas with a 100% FROZEN upper head band.
 
     Returns (canvas_rgb, outpaint_mask_u8, head_protect_mask_u8, did_expand):
-      - If photo is already waist-up (head <= 30% & below_chin >= 58%), returns clean unpadded
-        native photo with `did_expand=False` (no outpaint needed).
-      - If photo is a tight close-up selfie, scales the REAL head to ~27% height at top center
-        on a seamless #EEF0F3 studio backdrop, locks 100% of REAL hair/forehead/ears/smile/chin
-        (`outpaint_mask == 0`), and marks the entire torso/shoulders/arms/waist region below
-        (`outpaint_mask == 255`) for RealVisXL FP16 Generative Expand.
+      - `upper_body` -> ~27% REAL head / ~70% full shirt to waist (no legs!)
+      - `lower_body` -> ~16% head anchor / full waistband-to-ankle framing
+      - `full_body` / `overall` -> ~14% head / ~86% full head-to-toe outfit
+      - ENTIRE upper band (`y = 0 .. chin_y + 1.5%`) has `outpaint_mask == 0`, making
+        double-hair, ghost ears, and forehead white ring seams mathematically IMPOSSIBLE!
     """
     src_h, src_w = person_rgb.shape[:2]
+    cat = (category or "upper_body").strip().lower()
+    if cat == "lower_body":
+        target_head_frac, max_head_ok, min_below_ok = 0.16, 0.20, 0.72
+    elif cat in {"full_body", "overall"}:
+        target_head_frac, max_head_ok, min_below_ok = 0.14, 0.18, 0.74
+    else:
+        target_head_frac, max_head_ok, min_below_ok = 0.27, 0.30, 0.58
+
     seg_caller = seg_fn if seg_fn is not None else (_run_segformer if MODELS.get("seg_model") is not None else None)
     seg_src = seg_caller(person_rgb) if seg_caller is not None else np.zeros((src_h, src_w), dtype=np.uint8)
 
-    head_src = np.isin(seg_src, [1, 2, 3, 11]).astype(np.uint8) * 255
+    head_src_raw = np.isin(seg_src, [1, 2, 3, 11]).astype(np.uint8) * 255
+    head_src = _solidify_head_mask(head_src_raw)
     hys, hxs = np.where(head_src > 0)
     has_head = len(hys) > max(40, int(0.004 * src_h * src_w))
 
@@ -1591,33 +1615,31 @@ def _compose_30_70_expand_canvas(
         head_h_ratio = 0.30
         below_chin_ratio = 0.58
 
-    needs_expand = has_head and (head_h_ratio > 0.30 or below_chin_ratio < 0.58)
+    needs_expand = has_head and (head_h_ratio > max_head_ok or below_chin_ratio < min_below_ok)
     if not needs_expand:
         clean_rgb, tight_head = _extend_portrait_below_shoulders(person_rgb, out_w=out_w, out_h=out_h, seg_fn=seg_fn)
-        return clean_rgb, np.zeros(clean_rgb.shape[:2], dtype=np.uint8), tight_head, False
+        return clean_rgb, np.zeros(clean_rgb.shape[:2], dtype=np.uint8), _solidify_head_mask(tight_head), False
 
-    # Target exact 30/70 waist-up proportions: head spans ~27% of height (y = 6%..33%)
-    target_head_h = out_h * 0.27
+    # Scale REAL head to exact category target fraction at top center
+    target_head_h = out_h * target_head_frac
     scale = target_head_h / max(1, hy2 - hy1)
-    scale = max(0.18, min(scale, min(out_w / max(1, src_w), out_h / max(1, src_h))))
+    scale = max(0.14, min(scale, min(out_w / max(1, src_w), out_h / max(1, src_h))))
 
     nw = max(1, int(round(src_w * scale)))
     nh = max(1, int(round(src_h * scale)))
     resized = cv2.resize(person_rgb, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4)
     seg_rs = cv2.resize(seg_src, (nw, nh), interpolation=cv2.INTER_NEAREST)
+    head_rs = cv2.resize(head_src, (nw, nh), interpolation=cv2.INTER_NEAREST)
 
-    # Position head horizontally centered, hair top at ~6% from top edge
     head_cx_rs = int(round(((hx1 + hx2) * 0.5) * scale))
     head_y1_rs = int(round(hy1 * scale))
     paste_x = (out_w // 2) - head_cx_rs
-    paste_y = int(round(out_h * 0.06)) - head_y1_rs
+    paste_y = int(round(out_h * 0.055)) - head_y1_rs
 
-    # Neutral studio canvas (#EEF0F3) for clean seamless waist-up outpainting
     canvas = np.full((out_h, out_w, 3), STUDIO_BG_RGB, dtype=np.uint8)
     head_protect = np.zeros((out_h, out_w), dtype=np.uint8)
     keep_for_inpaint = np.zeros((out_h, out_w), dtype=np.uint8)
 
-    # Compute valid intersection between resized photo and output canvas
     sx1 = max(0, -paste_x)
     sy1 = max(0, -paste_y)
     dx1 = max(0, paste_x)
@@ -1625,27 +1647,25 @@ def _compose_30_70_expand_canvas(
     copy_w = min(nw - sx1, out_w - dx1)
     copy_h = min(nh - sy1, out_h - dy1)
 
+    chin_y_canvas = int(round(out_h * (0.055 + target_head_frac)))
     if copy_w > 0 and copy_h > 0:
         src_crop = resized[sy1 : sy1 + copy_h, sx1 : sx1 + copy_w]
         seg_crop = seg_rs[sy1 : sy1 + copy_h, sx1 : sx1 + copy_w]
+        head_crop = _solidify_head_mask(head_rs[sy1 : sy1 + copy_h, sx1 : sx1 + copy_w])
 
-        # Keep real head/hair/ears/glasses/face + short upper-neck skin strip (no old room wall / no old black shirt!)
-        head_crop = np.isin(seg_crop, [1, 2, 3, 11]).astype(np.uint8) * 255
-        # Soft feather on the real head silhouette so it merges cleanly onto the studio canvas
-        neck_cut_y = min(copy_h, int(round((hy2 * scale - sy1) + out_h * 0.055)))
+        # Soft outer-only feather so real hair edges blend cleanly onto #EEF0F3 (zero inner hairline cut!)
+        neck_cut_y = min(copy_h, int(round((hy2 * scale - sy1) + out_h * 0.05)))
         head_xs = np.where(head_crop > 0)[1]
         hx1_c = max(0, int(np.min(head_xs)) - 8) if len(head_xs) else 0
         hx2_c = min(copy_w, int(np.max(head_xs)) + 8) if len(head_xs) else copy_w
 
-        # Allow a tiny real neck skin sliver below chin (only non-clothing pixels!) to anchor the painted shoulders
         neck_crop = np.zeros_like(head_crop)
         face_y2_c = int(round(hy2 * scale - sy1))
         if neck_cut_y > face_y2_c and face_y2_c >= 0:
             non_cloth = ~np.isin(seg_crop[face_y2_c:neck_cut_y, hx1_c:hx2_c], [0, 4, 5, 6, 7])
             neck_crop[face_y2_c:neck_cut_y, hx1_c:hx2_c] = (non_cloth.astype(np.uint8) * 255)
 
-        fg_keep_crop = np.maximum(head_crop, neck_crop)
-        # Strictly exclude old garment classes so old black shirt NEVER anchors the outpaint!
+        fg_keep_crop = _solidify_head_mask(np.maximum(head_crop, neck_crop))
         fg_keep_crop[np.isin(seg_crop, [4, 5, 6, 7])] = 0
 
         a_f = cv2.GaussianBlur(fg_keep_crop.astype(np.float32) / 255.0, (5, 5), 0)[..., None]
@@ -1656,21 +1676,17 @@ def _compose_30_70_expand_canvas(
 
         head_protect[dy1 : dy1 + copy_h, dx1 : dx1 + copy_w] = head_crop
         keep_for_inpaint[dy1 : dy1 + copy_h, dx1 : dx1 + copy_w] = fg_keep_crop
+        if np.any(head_crop > 0):
+            chin_y_canvas = dy1 + int(np.max(np.where(head_crop > 0)[0]))
 
-    # Tight dilation protects wispy hair strands & ears without touching collar space
-    if np.any(head_protect > 0):
-        k_h = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        head_protect = cv2.dilate(head_protect, k_h, iterations=1)
-
-    # Outpaint mask: 255 everywhere OUTSIDE the real head + upper neck skin (0 == frozen real head!)
+    head_protect = _solidify_head_mask(head_protect)
+    # Outpaint ONLY strictly below chin/upper-neck band — ENTIRE upper studio strip (0..freeze_y) is FROZEN!
+    freeze_y = max(0, min(out_h - 1, chin_y_canvas + int(out_h * 0.012)))
+    outpaint_mask = np.full((out_h, out_w), 255, dtype=np.uint8)
+    outpaint_mask[:freeze_y, :] = 0
     if np.any(keep_for_inpaint > 0):
-        k_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        keep_dilated = cv2.dilate(keep_for_inpaint, k_k, iterations=1)
-        outpaint_mask = np.where(keep_dilated > 127, 0, 255).astype(np.uint8)
-        # Keep head_protect 100% frozen inside outpaint_mask
-        outpaint_mask[head_protect > 0] = 0
-    else:
-        outpaint_mask = np.full((out_h, out_w), 255, dtype=np.uint8)
+        outpaint_mask[keep_for_inpaint > 127] = 0
+    outpaint_mask[head_protect > 0] = 0
 
     return canvas, outpaint_mask, head_protect, True
 
@@ -1682,15 +1698,15 @@ def _expand_selfie_to_30_70_waist_up(
     device: str = "cuda",
     dtype=None,
     angle: str = "front",
+    category: str = "upper_body",
 ) -> tuple[np.ndarray, np.ndarray, bool]:
-    """Outpaint ONLY below the chin/shoulders into a 30% REAL head / 70% waist-up torso canvas.
+    """Outpaint ONLY strictly below the frozen upper chin band into a category-aware studio frame.
 
-    NEVER modifies real hair, forehead, eyes, ears, smile, or age pixels!
-    Loads RealVisXL_V4.0 FP16 Inpaint transiently, generates the neutral torso + arms on #EEF0F3,
-    restores byte-exact real head pixels, and immediately frees all VRAM before FASHN VTON v1.5!
+    NEVER touches real hair, forehead, eyes, ears, smile, or the studio background beside/above head!
+    Loads RealVisXL_V4.0 FP16 Inpaint transiently and immediately frees all VRAM before FASHN VTON v1.5.
     """
     canvas, outpaint_mask, head_protect, did_expand = _compose_30_70_expand_canvas(
-        person_rgb, out_w=target_w, out_h=target_h
+        person_rgb, out_w=target_w, out_h=target_h, category=category
     )
     if not did_expand:
         return canvas, head_protect, False
@@ -1740,16 +1756,33 @@ def _expand_selfie_to_30_70_waist_up(
             "back": "seen from behind facing away from camera",
         }.get(angle, "facing straight forward toward camera")
 
+        cat = (category or "upper_body").strip().lower()
+        if cat == "lower_body":
+            framing_prompt = (
+                "full-body DSLR studio catalog photo from neck down to ankles, plain fitted neutral gray t-shirt "
+                "and straight dark trousers, standing straight upright, arms relaxed straight down at sides"
+            )
+            framing_neg = "closeup, cropped legs, sitting, hands on hips, akimbo, bent elbows"
+        elif cat in {"full_body", "overall"}:
+            framing_prompt = (
+                "full-body DSLR studio catalog photo head to toe, plain fitted neutral gray outfit, "
+                "standing straight upright, arms relaxed straight down at sides"
+            )
+            framing_neg = "closeup, cropped legs, sitting, hands on hips, akimbo, bent elbows"
+        else:
+            framing_prompt = (
+                "waist-up torso DSLR studio catalog photo down to hip level ONLY, natural broad shoulders and full chest "
+                "wearing a plain fitted neutral gray crew-neck t-shirt, straight relaxed arms hanging naturally down at sides"
+            )
+            framing_neg = "closeup, zoomed in, headshot, full body, legs, knees, feet, shoes, hands on hips, akimbo, bent elbows, sitting"
+
         prompt = (
-            f"photorealistic DSLR studio waist-up portrait {view_desc}, normal relaxed upright standing posture, "
-            f"natural broad shoulders and full chest and torso down to hips wearing a plain fitted neutral gray crew-neck t-shirt, "
-            f"both arms relaxed naturally at sides, matching {tone_desc} natural skin tone, "
-            "clean seamless #EEF0F3 light gray photography studio backdrop, soft even studio lighting, sharp focus"
+            f"photorealistic {framing_prompt}, {view_desc}, matching {tone_desc} natural skin tone, "
+            "clean solid uniform #EEF0F3 light gray photography studio backdrop, soft even studio lighting, sharp focus"
         )
         negative_prompt = (
-            "closeup, zoomed in, headshot, cropped chest, cropped shoulders, full body, legs, knees, feet, shoes, "
-            "sitting, dramatic pose, hands in pockets, bent arms, double head, extra head, distorted neck, "
-            "cartoon, anime, 3d render, CGI, plastic skin, blurred borders, dark shadows, watermark, text"
+            f"{framing_neg}, double head, second ear, extra hair, white halo, cutout outline, border seam, "
+            "distorted neck, cartoon, anime, 3d render, CGI, plastic skin, blurred borders, dark shadows, watermark, text"
         )
 
         # Restrict denoising to bottom torso & background only (strength 0.96 preserves seamless neck anchor)
@@ -1800,7 +1833,7 @@ def load_t4_pipelines() -> dict[str, Any]:
     MODELS["device"] = device
     MODELS["dtype"] = dtype
     gc.collect()
-    print("[Colab Worker] READY! Version: FASHNVTON-1.5-REAL-30-70-V9 (30% Real Face / 70% Full Shirt)", flush=True)
+    print("[Colab Worker] READY! Version: FASHNVTON-1.5-REAL-V10 (Zero Halo + Category Framing)", flush=True)
     return MODELS
 
 
@@ -1946,6 +1979,7 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                     device=device,
                     dtype=dtype,
                     angle=ang,
+                    category=category,
                 )
                 if did_expand:
                     expanded_angles.append(ang)
@@ -2040,8 +2074,8 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
 def health():
     return {
         "status": "ok",
-        "version": "fashnvton-1.5-real-30-70-v9",
-        "engine": "FASHN VTON v1.5 (30% Real Face / 70% Full Shirt + Multi-Angle)",
+        "version": "fashnvton-1.5-real-v10",
+        "engine": "FASHN VTON v1.5 (Zero-Halo Frozen Upper Band + Category Framing)",
         "cuda": torch.cuda.is_available(),
         "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         "memory": _memory_status_tag().strip(" []"),

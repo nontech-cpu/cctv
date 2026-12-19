@@ -793,29 +793,50 @@ def test_compose_30_70_expand_canvas_selfie_vs_waist_up():
     selfie[260:560, 180:420] = (210, 165, 130) # Face/smile
     selfie[600:800, 60:540] = (35, 36, 40)     # Old black shirt
 
+    # Simulate a SegFormer hairline gap (2px class=0 seam between hair and face) — MUST be solidified!
     def _selfie_seg(img):
         s = np.zeros(img.shape[:2], dtype=np.uint8)
-        s[120:260, 170:430] = 2
-        s[260:560, 180:420] = 11
-        s[600:800, 60:540] = 4
+        s[120:258, 170:430] = 2   # Hair (2px gap at y=258..260!)
+        s[260:560, 180:420] = 11  # Face/smile
+        s[600:800, 60:540] = 4    # Old black shirt
         return s
 
     canvas, outpaint_mask, head_protect, did_expand = mod._compose_30_70_expand_canvas(
-        selfie, out_w=576, out_h=864, seg_fn=_selfie_seg
+        selfie, out_w=576, out_h=864, seg_fn=_selfie_seg, category="upper_body"
     )
     assert did_expand is True
     assert canvas.shape == (864, 576, 3)
     hys = np.where(head_protect > 0)[0]
-    head_ratio = (int(np.max(hys)) - int(np.min(hys))) / 864.0
-    below_chin_ratio = (864.0 - int(np.max(hys))) / 864.0
+    chin_y = int(np.max(hys))
+    head_ratio = (chin_y - int(np.min(hys))) / 864.0
+    below_chin_ratio = (864.0 - chin_y) / 864.0
     assert 0.24 <= head_ratio <= 0.33
     assert below_chin_ratio >= 0.62
-    # ZERO outpaint mask pixels allowed on real head/hair/face/smile!
-    assert int(np.sum(outpaint_mask[head_protect > 0] > 0)) == 0
+    # Hairline gap inside head silhouette MUST be 100% solid (zero holes!)
+    assert head_protect[(int(np.min(hys)) + chin_y) // 2, 288] == 255
+    # ENTIRE upper band [0 : chin_y] MUST be frozen (0) — impossible to draw 2nd hair/ear/halo!
+    assert int(np.sum(outpaint_mask[:chin_y, :] > 0)) == 0
     # Lower 55% torso area MUST be fully marked for outpainting (255)
     assert float(np.mean(outpaint_mask[int(864 * 0.48) :, :] == 255)) >= 0.99
     # Old black shirt MUST NOT be copied into torso canvas (clean #EEF0F3 studio bg instead)
     assert float(np.mean(canvas[700, 288])) >= 230.0
+
+    # Category-aware framing: lower_body & full_body scale head smaller so full garment fits!
+    _, mask_lo, head_lo, did_lo = mod._compose_30_70_expand_canvas(
+        selfie, out_w=576, out_h=864, seg_fn=_selfie_seg, category="lower_body"
+    )
+    assert did_lo is True
+    hys_lo = np.where(head_lo > 0)[0]
+    assert (int(np.max(hys_lo)) - int(np.min(hys_lo))) / 864.0 <= 0.20
+    assert int(np.sum(mask_lo[: int(np.max(hys_lo)), :] > 0)) == 0
+
+    _, mask_full, head_full, did_full = mod._compose_30_70_expand_canvas(
+        selfie, out_w=576, out_h=864, seg_fn=_selfie_seg, category="full_body"
+    )
+    assert did_full is True
+    hys_f = np.where(head_full > 0)[0]
+    assert (int(np.max(hys_f)) - int(np.min(hys_f))) / 864.0 <= 0.18
+    assert int(np.sum(mask_full[: int(np.max(hys_f)), :] > 0)) == 0
 
     # 2. Already waist-up photo (head 24% height, below chin 66%) must SKIP outpainting
     waist_up = np.full((800, 600, 3), (220, 222, 225), dtype=np.uint8)
