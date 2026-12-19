@@ -481,7 +481,7 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
 
         # Zero-tunnel localhost bridge: poll Colab/worker `/jobs/{job_id}` until terminal state
         if status_url:
-            deadline = time.monotonic() + 420.0
+            deadline = time.monotonic() + 900.0
             last_error_streak = 0
             while time.monotonic() < deadline:
                 time.sleep(2.0)
@@ -517,7 +517,7 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
             if sess and sess.status not in {"completed", "failed"}:
                 sess.status = "failed"
                 sess.status_message = "GPU generation timed out"
-                sess.error_message = "Timed out waiting for GPU worker result after 7 minutes."
+                sess.error_message = "Timed out waiting for GPU worker result after 15 minutes."
                 sess.updated_at = utcnow()
                 db.commit()
 

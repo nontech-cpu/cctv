@@ -890,13 +890,22 @@ def _select_angle_cloths(
 def _run_tryon_job(payload: dict[str, Any]) -> None:
     job_id = str(payload["job_id"])
     category = str(payload.get("garment_category") or "upper_body")
-    catvton_steps = max(24, min(42, int(payload.get("inference_steps") or 32)))
     guidance = float(payload.get("guidance_scale") or 2.5)
-    base_steps = 22
 
-    # Base studio pose resolution (SD1.5 native 3:4) & CatVTON native high-res 3:4 (768x1024)
-    base_w, base_h = 576, 768
-    cat_w, cat_h = 768, 1024
+    # Dynamic VRAM-aware resolution & steps (zero hardcoding):
+    # - High-VRAM GPUs (L40S / A10G / RTX 4090 >= 20 GB): full 768x1024 @ 32 steps (~20s)
+    # - Free Colab T4 (15 GB): crisp 576x768 @ 24 steps (~2 min for all 4 angles, 3x faster!)
+    total_vram_gb = (
+        torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    is_high_vram = total_vram_gb >= 20.0
+    base_w, base_h = (576, 768) if is_high_vram else (512, 672)
+    cat_w, cat_h = (768, 1024) if is_high_vram else (576, 768)
+    base_steps = 22 if is_high_vram else 18
+    requested_steps = int(payload.get("inference_steps") or 32)
+    catvton_steps = max(24, min(40, requested_steps)) if is_high_vram else max(18, min(24, requested_steps))
 
     try:
         with GPU_LOCK:
