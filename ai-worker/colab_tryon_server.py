@@ -1034,10 +1034,6 @@ def _run_mvadapter_4views(
         use_safetensors=True,
         low_cpu_mem_usage=True,
     )
-    # Move base SDXL weights to CUDA VRAM *BEFORE* loading 1.7 GB MV-Adapter so CPU RAM stays < 6 GB!
-    if device == "cuda":
-        pipe.to(device="cuda", dtype=dtype)
-        gc.collect()
 
     # Explicit SDXL scaled_linear DDPMScheduler avoids any custom DEIS config collisions
     clean_ddpm = DDPMScheduler(
@@ -1053,15 +1049,14 @@ def _run_mvadapter_4views(
         shift_scale=8.0,
         scheduler_class=DDPMScheduler,
     )
-    pipe.init_custom_adapter(num_views=num_views)
-    # Cast newly initialized FP32 adapter/cond_encoder modules to FP16 *before* moving to CUDA (saves ~2 GB VRAM!)
-    pipe.unet.to(dtype=dtype)
-    pipe.cond_encoder.to(dtype=dtype)
-    if device == "cuda":
-        pipe.unet.to(device="cuda", dtype=dtype)
-        pipe.cond_encoder.to(device="cuda", dtype=dtype)
-        gc.collect()
-        torch.cuda.empty_cache()
+
+    # Allocate MV-Adapter & cond_encoder directly in FP16 (prevents +6.8 GB FP32 spike during init_custom_adapter!)
+    prev_default_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(dtype)
+        pipe.init_custom_adapter(num_views=num_views)
+    finally:
+        torch.set_default_dtype(prev_default_dtype)
 
     adapter_file = hf_hub_download("huanngzh/MV-Adapter", "mvadapter_i2mv_sdxl.safetensors")
     adapter_sd = load_file(adapter_file, device="cpu")
@@ -1069,12 +1064,16 @@ def _run_mvadapter_4views(
     del adapter_sd
     gc.collect()
 
-    pipe.to(device=device, dtype=dtype)
-    pipe.cond_encoder.to(device=device, dtype=dtype)
     pipe.vae.enable_slicing()
     pipe.vae.enable_tiling()
     if device == "cuda":
+        # Keep text_encoder, text_encoder_2, unet & vae staged automatically (~9 GB peak VRAM out of 14.56 GB!)
+        pipe.enable_model_cpu_offload()
+        pipe.cond_encoder.to(device="cuda", dtype=dtype)
         torch.cuda.empty_cache()
+    else:
+        pipe.to(device=device, dtype=dtype)
+        pipe.cond_encoder.to(device=device, dtype=dtype)
 
     try:
         cameras = get_orthogonal_camera(
