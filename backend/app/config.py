@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     tryon_inference_steps: int = 32
     tryon_guidance_scale: float = 2.5
     tryon_max_upload_mb: int = 15
+    tryon_max_model_upload_mb: int = 50
     tryon_allowed_categories: str = "upper_body,lower_body,full_body,overall"
     tryon_colab_notebook_url: str = (
         "https://colab.research.google.com/github/nontech-cpu/cctv/blob/main/ai-worker/VisionOps_TryOn_Colab.ipynb"

@@ -13,12 +13,15 @@ import numpy as np
 
 from app.config import get_settings
 
-ALLOWED_FOLDERS: frozenset[str] = frozenset({"cloth", "person", "results", "catalog"})
+ALLOWED_FOLDERS: frozenset[str] = frozenset({"cloth", "person", "results", "catalog", "models"})
 MIME_EXT_MAP: dict[str, str] = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
     "image/png": ".png",
     "image/webp": ".webp",
+    "model/gltf-binary": ".glb",
+    "model/gltf+json": ".gltf",
+    "application/octet-stream": ".glb",
 }
 
 
@@ -26,7 +29,7 @@ def _safe_filename(raw_name: str, default_ext: str = ".png") -> str:
     stem = Path(raw_name or "asset").stem
     stem = re.sub(r"[^a-zA-Z0-9_-]+", "-", stem).strip("-")[:48] or "asset"
     ext = Path(raw_name or "").suffix.lower()
-    if ext not in {".jpg", ".jpeg", ".png", ".webp"}:
+    if ext not in {".jpg", ".jpeg", ".png", ".webp", ".glb", ".gltf"}:
         ext = default_ext
     return f"{uuid.uuid4().hex[:12]}-{stem}{ext}"
 
@@ -36,6 +39,21 @@ def validate_folder(folder: str) -> str:
     if cleaned not in ALLOWED_FOLDERS:
         raise ValueError(f"Unsupported upload folder '{folder}'. Allowed: {sorted(ALLOWED_FOLDERS)}")
     return cleaned
+
+
+def validate_model_bytes(raw_bytes: bytes, max_mb: int = 50) -> str:
+    """Validate uploaded 3D garment model (.glb binary glTF or .gltf JSON); returns detected ext."""
+    if not raw_bytes:
+        raise ValueError("Uploaded 3D model payload is empty.")
+    max_bytes = max(1, int(max_mb)) * 1024 * 1024
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f"3D model exceeds maximum allowed size ({max_mb} MB).")
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"glTF":
+        return ".glb"
+    head_stripped = raw_bytes[:128].lstrip()
+    if head_stripped.startswith(b"{") and b"asset" in raw_bytes[:4096]:
+        return ".gltf"
+    raise ValueError("Invalid 3D garment file. Upload a valid binary .glb or .gltf model.")
 
 
 def decode_and_inspect_image(raw_bytes: bytes, max_mb: int = 15) -> tuple[int, int, str]:
@@ -174,7 +192,11 @@ class TryOnStorageService:
         request_base_url: Optional[str] = None,
     ) -> dict[str, Any]:
         safe_folder = validate_folder(folder)
-        w, h, ext = decode_and_inspect_image(raw_bytes, max_mb=self.cfg.tryon_max_upload_mb)
+        if safe_folder == "models":
+            ext = validate_model_bytes(raw_bytes, max_mb=self.cfg.tryon_max_model_upload_mb)
+            w, h = 0, 0
+        else:
+            w, h, ext = decode_and_inspect_image(raw_bytes, max_mb=self.cfg.tryon_max_upload_mb)
         safe_name = (
             _safe_filename(fixed_name, default_ext=ext)
             if fixed_name is None
@@ -191,7 +213,9 @@ class TryOnStorageService:
                 ".jpeg": "image/jpeg",
                 ".png": "image/png",
                 ".webp": "image/webp",
-            }.get(Path(safe_name).suffix.lower(), "image/png")
+                ".glb": "model/gltf-binary",
+                ".gltf": "model/gltf+json",
+            }.get(Path(safe_name).suffix.lower(), "application/octet-stream")
             client.put_object(
                 Bucket=self.cfg.s3_bucket_name.strip(),
                 Key=object_key,

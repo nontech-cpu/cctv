@@ -568,12 +568,13 @@ def get_tryon_config(
         gpu_health_error=str(health["gpu_health_error"]),
         colab_notebook_url=str(cfg.tryon_colab_notebook_url),
         max_upload_mb=int(cfg.tryon_max_upload_mb),
+        max_model_upload_mb=int(cfg.tryon_max_model_upload_mb),
         supported_categories=categories,
         inference_steps=int(cfg.tryon_inference_steps),
         guidance_scale=float(cfg.tryon_guidance_scale),
         angles=["front", "right", "back", "left"],
         accepted_upload_hint=(
-            "Upload unlimited cloth photos or screenshots (front, back, side, close-up prints) for exact design & texture refinement."
+            "Upload unlimited cloth photos, screenshots, or 3D .glb garment models (auto-renders Front, Right, Back & Left views)."
         ),
     )
 
@@ -826,6 +827,8 @@ def serve_local_media(folder: str, filename: str):
         ".jpeg": "image/jpeg",
         ".png": "image/png",
         ".webp": "image/webp",
+        ".glb": "model/gltf-binary",
+        ".gltf": "model/gltf+json",
     }.get(ext, "application/octet-stream")
     return FileResponse(path=str(file_path), media_type=media_type)
 

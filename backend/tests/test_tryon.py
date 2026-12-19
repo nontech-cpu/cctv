@@ -426,3 +426,80 @@ def test_colab_zero_tunnel_inline_base64_and_polling_bridge():
         srv.shutdown()
         os.environ["MODAL_TRYON_DISPATCH_URL"] = ""
         get_settings.cache_clear()
+
+
+def test_glb_3d_garment_upload_and_openweight_catvton_helpers():
+    """Verify binary .glb 3D model storage validation + open-weight CatVTON angle/skeleton helpers."""
+    with TestClient(app) as client:
+        # 1. Presign & upload valid minimal binary glTF (.glb) header (`glTF` magic + version 2 + length 12)
+        valid_glb = b"glTF" + (2).to_bytes(4, "little") + (12).to_bytes(4, "little")
+        pre = client.post(
+            "/api/tryon/uploads/presign",
+            json={"folder": "models", "filename": "striped-shirt.glb", "content_type": "model/gltf-binary"},
+        )
+        assert pre.status_code == 200
+        pre_data = pre.json()
+        assert pre_data["asset_url"].endswith(".glb")
+
+        put_ok = client.put(
+            pre_data["upload_url"].replace("http://testserver", ""),
+            content=valid_glb,
+            headers={"Content-Type": "model/gltf-binary"},
+        )
+        assert put_ok.status_code == 200
+        model_url = put_ok.json()["url"]
+
+        served = client.get(model_url.replace("http://testserver", ""))
+        assert served.status_code == 200
+        assert served.headers["content-type"] == "model/gltf-binary"
+        assert served.content == valid_glb
+
+        # Invalid bytes uploaded to `models` must be rejected cleanly (400)
+        put_bad = client.put(
+            pre_data["upload_url"].replace("http://testserver", ""),
+            content=b"not-a-glb-file-at-all",
+            headers={"Content-Type": "model/gltf-binary"},
+        )
+        assert put_bad.status_code == 400
+
+    # 2. Verify Colab open-weight CatVTON helper geometry & 3D GLB angle routing (no GPU needed)
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("colab_tryon_server", AI_WORKER_DIR / "colab_tryon_server.py")
+    assert spec and spec.loader
+    # Test pure NumPy/OpenCV helpers even if torch isn't installed in local CPU test venv
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        front_pose = mod._openpose_coco18_canvas("front", "man", 576, 768)
+        back_pose = mod._openpose_coco18_canvas("back", "man", 576, 768)
+        right_pose = mod._openpose_coco18_canvas("right", "man", 576, 768)
+        left_pose = mod._openpose_coco18_canvas("left", "man", 576, 768)
+        assert front_pose.shape == (768, 576, 3)
+        assert not np.array_equal(front_pose, back_pose)
+        assert not np.array_equal(right_pose, left_pose)
+
+        # Verify 3D GLB auto-extracted 4-angle routing selects exact views
+        f_img = np.full((16, 16, 3), 10, dtype=np.uint8)
+        r_img = np.full((16, 16, 3), 20, dtype=np.uint8)
+        b_img = np.full((16, 16, 3), 30, dtype=np.uint8)
+        l_img = np.full((16, 16, 3), 40, dtype=np.uint8)
+        routed = mod._select_angle_cloths(
+            [
+                {"rgb": f_img, "angle_hint": "front", "label": "shirt · 3D Front (0°)"},
+                {"rgb": r_img, "angle_hint": "side", "label": "shirt · 3D Right (90°)"},
+                {"rgb": b_img, "angle_hint": "back", "label": "shirt · 3D Back (180°)"},
+                {"rgb": l_img, "angle_hint": "side", "label": "shirt · 3D Left (270°)"},
+            ]
+        )
+        assert routed["front"] is f_img
+        assert routed["right"] is r_img
+        assert routed["back"] is b_img
+        assert routed["left"] is l_img
+
+        # Single-front-only upload must gracefully populate all 4 angles without crashing
+        single = mod._select_angle_cloths([{"rgb": f_img, "angle_hint": "auto", "label": "front.jpg"}])
+        assert single["front"] is f_img and single["back"] is f_img
+    except ModuleNotFoundError as exc:
+        # Local dev venv may omit torch; py_compile still verifies full worker syntax
+        assert exc.name in {"torch", "diffusers", "transformers"}

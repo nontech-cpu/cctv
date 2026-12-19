@@ -354,7 +354,7 @@ export const api = {
       body: JSON.stringify(data),
     }),
   uploadTryOnFile: async (
-    folder: "cloth" | "person" | "catalog",
+    folder: "cloth" | "person" | "catalog" | "models",
     file: Blob,
     filename: string,
     contentType: string

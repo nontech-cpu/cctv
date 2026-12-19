@@ -18,6 +18,7 @@ class TryOnConfigOut(BaseModel):
     gpu_health_error: str = ""
     colab_notebook_url: str = ""
     max_upload_mb: int
+    max_model_upload_mb: int = 50
     supported_categories: list[str]
     inference_steps: int
     guidance_scale: float
@@ -132,7 +133,7 @@ class CatalogFiltersOut(BaseModel):
 
 
 class PresignUploadRequest(BaseModel):
-    folder: Literal["cloth", "person", "catalog"] = "cloth"
+    folder: Literal["cloth", "person", "catalog", "models"] = "cloth"
     filename: str = Field(default="upload.png", min_length=1, max_length=180)
     content_type: str = Field(default="image/png", max_length=64)
 
@@ -147,7 +148,7 @@ class PresignUploadResponse(BaseModel):
 
 
 class DirectBase64UploadRequest(BaseModel):
-    folder: Literal["cloth", "person", "catalog"] = "cloth"
+    folder: Literal["cloth", "person", "catalog", "models"] = "cloth"
     filename: str = Field(default="upload.png", min_length=1, max_length=180)
     data_base64: str = Field(..., min_length=16)
 

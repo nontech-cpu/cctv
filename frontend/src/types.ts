@@ -316,6 +316,7 @@ export interface TryOnConfig {
   gpu_health_error?: string;
   colab_notebook_url?: string;
   max_upload_mb: number;
+  max_model_upload_mb?: number;
   supported_categories: string[];
   inference_steps: number;
   guidance_scale: number;

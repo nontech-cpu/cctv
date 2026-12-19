@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  Box,
   CheckCircle2,
   ClipboardPaste,
   ExternalLink,
@@ -29,6 +30,7 @@ import type {
   TryOnStore,
   UserPhotoType,
 } from "../types";
+import { isGlbOrGltfFile, renderGlbGarmentFourAngles } from "../utils/glbGarmentRenderer";
 import { TryOn360Viewer, type TryOnAngleView } from "./TryOn360Viewer";
 
 async function compressImageForUpload(
@@ -100,9 +102,10 @@ export function VirtualTryOnPage() {
   const [config, setConfig] = useState<TryOnConfig | null>(null);
   const [mode, setMode] = useState<TryOnSourceMode>("custom_upload");
 
-  // Custom multi-image cloth upload state (unlimited photos/screenshots)
+  // Custom multi-image cloth upload state (unlimited photos/screenshots + 3D .glb/.gltf models)
   const [clothRefs, setClothRefs] = useState<GarmentReferenceImage[]>([]);
   const [uploadingCloth, setUploadingCloth] = useState(false);
+  const [clothUploadStatus, setClothUploadStatus] = useState("");
   const [garmentCategory, setGarmentCategory] = useState("upper_body");
 
   // Store catalog state (dynamically driven from DB)
@@ -271,26 +274,56 @@ export function VirtualTryOnPage() {
   }, [activeSession]);
 
   const handleUploadClothFiles = async (fileList: FileList | File[]) => {
-    const files = Array.from(fileList).filter((f) => f.type.startsWith("image/"));
+    const files = Array.from(fileList).filter(
+      (f) => f.type.startsWith("image/") || isGlbOrGltfFile(f)
+    );
     if (files.length === 0) return;
     setUploadingCloth(true);
+    setClothUploadStatus("Uploading & inspecting garment files...");
     setErrorMsg(null);
     try {
       const uploaded: GarmentReferenceImage[] = [];
       for (const f of files) {
-        const comp = await compressImageForUpload(f, 1600, 0.94);
-        const asset = await api.uploadTryOnFile("cloth", comp.blob, comp.filename, comp.contentType);
-        uploaded.push({
-          url: asset.url,
-          angle_hint: "auto",
-          label: f.name || "Cloth Screenshot",
-        });
+        if (isGlbOrGltfFile(f)) {
+          setClothUploadStatus(`Uploading 3D model "${f.name}" & rendering 4 studio angles...`);
+          // 1. Archive original .glb/.gltf cleanly in backend models storage
+          try {
+            await api.uploadTryOnFile(
+              "models",
+              f,
+              f.name,
+              f.name.toLowerCase().endsWith(".gltf") ? "model/gltf+json" : "model/gltf-binary"
+            );
+          } catch (modelErr) {
+            console.warn("Optional raw 3D model archive warning:", modelErr);
+          }
+          // 2. Render 4 clean studio views (Front 0°, Right 90°, Back 180°, Left 270°) for CatVTON
+          const renderedAngles = await renderGlbGarmentFourAngles(f, 768, 1024);
+          for (const view of renderedAngles) {
+            const asset = await api.uploadTryOnFile("cloth", view.blob, view.filename, "image/png");
+            uploaded.push({
+              url: asset.url,
+              angle_hint: view.angle_hint,
+              label: view.label,
+            });
+          }
+        } else {
+          setClothUploadStatus(`Uploading "${f.name || "cloth image"}"...`);
+          const comp = await compressImageForUpload(f, 1600, 0.94);
+          const asset = await api.uploadTryOnFile("cloth", comp.blob, comp.filename, comp.contentType);
+          uploaded.push({
+            url: asset.url,
+            angle_hint: "auto",
+            label: f.name || "Cloth Screenshot",
+          });
+        }
       }
       setClothRefs((prev) => [...prev, ...uploaded]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Cloth upload failed.");
     } finally {
       setUploadingCloth(false);
+      setClothUploadStatus("");
     }
   };
 
@@ -489,7 +522,7 @@ export function VirtualTryOnPage() {
             360° AI Virtual Try-On Studio
           </h1>
           <p className="text-xs text-slate-400">
-            Upload unlimited cloth photos or screenshots + your face/body photo to preview exact-design Front, Left, Right &amp; Back angles on Modal Serverless GPU.
+            Upload unlimited cloth photos, screenshots, or 3D .glb garment models + your face/body photo for 100% open-weight CatVTON Front, Left, Right &amp; Back studio angles.
           </p>
         </div>
 
@@ -672,10 +705,10 @@ export function VirtualTryOnPage() {
                 <div>
                   <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
                     <Layers className="h-4 w-4 text-indigo-400" />
-                    Step 1 — Upload Cloth Photos / Screenshots
+                    Step 1 — Upload Cloth Photos / Screenshots / 3D .GLB
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    No image count limit. More photos/screenshots refine print, collar &amp; back accuracy.
+                    Supports unlimited images AND 3D .glb/.gltf models (auto-renders Front, Right, Back &amp; Left views).
                   </p>
                 </div>
                 <span className="rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-300">
@@ -723,7 +756,7 @@ export function VirtualTryOnPage() {
                 <input
                   ref={clothInputRef}
                   type="file"
-                  accept="image/*"
+                  accept="image/*,.glb,.gltf,model/gltf-binary,model/gltf+json"
                   multiple
                   className="hidden"
                   onChange={(e) => {
@@ -740,12 +773,19 @@ export function VirtualTryOnPage() {
                 )}
                 <div className="mt-2 text-xs font-semibold text-white">
                   {uploadingCloth
-                    ? "Uploading & inspecting cloth images..."
-                    : "Click, drop, or paste (Ctrl+V) cloth screenshots / photos"}
+                    ? clothUploadStatus || "Uploading & processing garment files..."
+                    : "Click, drop, or paste (Ctrl+V) cloth images or 3D .glb files"}
                 </div>
-                <div className="mt-0.5 flex items-center gap-1 text-[11px] text-slate-400">
-                  <ClipboardPaste className="h-3 w-3" />
-                  Front, back, side, or close-up logo crops — add as many as you want
+                <div className="mt-0.5 flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-400">
+                  <span className="inline-flex items-center gap-1">
+                    <ClipboardPaste className="h-3 w-3" />
+                    PNG / JPG / WebP screenshots
+                  </span>
+                  <span>·</span>
+                  <span className="inline-flex items-center gap-1 text-cyan-300">
+                    <Box className="h-3 w-3" />
+                    3D .GLB / .GLTF (auto 4-angle studio render)
+                  </span>
                 </div>
               </div>
 
@@ -777,6 +817,12 @@ export function VirtualTryOnPage() {
                           alt={`Uploaded cloth ${idx + 1}`}
                           className="h-full w-full object-contain"
                         />
+                        {ref.label?.includes("3D ") && (
+                          <span className="absolute top-1 left-1 inline-flex items-center gap-0.5 rounded bg-cyan-500/90 px-1.5 py-0.5 text-[9px] font-bold text-slate-950">
+                            <Box className="h-2.5 w-2.5" />
+                            3D GLB
+                          </span>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
