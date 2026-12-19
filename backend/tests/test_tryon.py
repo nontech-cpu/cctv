@@ -774,8 +774,8 @@ def test_session_accepts_optional_real_user_angle_photos():
         assert [a["angle"] for a in saved_angles] == ["right", "back", "left"]
 
 
-def test_compose_30_70_expand_canvas_selfie_vs_waist_up():
-    """Verify tight close-up selfies expand to ~27% real head / ~70% shirt with 0 mask on hair/face."""
+def test_strip_black_screenshot_bars_and_stomach_hem_crop():
+    """Verify black screenshot letterbox bars are trimmed & khaki pants below shirt hem are cropped off."""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("colab_tryon_server", AI_WORKER_DIR / "colab_tryon_server.py")
@@ -787,85 +787,16 @@ def test_compose_30_70_expand_canvas_selfie_vs_waist_up():
         assert exc.name in {"torch", "diffusers", "transformers"}
         return
 
-    # 1. Tight close-up selfie (head occupies 55% height, old shirt only bottom 25%)
-    selfie = np.full((800, 600, 3), (180, 175, 160), dtype=np.uint8)
-    selfie[120:260, 170:430] = (28, 30, 34)    # Hair
-    selfie[260:560, 180:420] = (210, 165, 130) # Face/smile
-    selfie[600:800, 60:540] = (35, 36, 40)     # Old black shirt
+    # 1. Phone screenshot with black letterbox bars on left & right (like uploaded portrait!)
+    shot = np.zeros((600, 520, 3), dtype=np.uint8)
+    shot[:, 55:465] = (205, 195, 185)  # Real room photo inside bars
+    stripped = mod._strip_black_screenshot_bars(shot)
+    assert stripped.shape[0] == 600
+    assert 406 <= stripped.shape[1] <= 414
 
-    # Simulate a SegFormer hairline gap (2px class=0 seam between hair and face) — MUST be solidified!
-    def _selfie_seg(img):
-        s = np.zeros(img.shape[:2], dtype=np.uint8)
-        s[120:258, 170:430] = 2   # Hair (2px gap at y=258..260!)
-        s[260:560, 180:420] = 11  # Face/smile
-        s[600:800, 60:540] = 4    # Old black shirt
-        return s
-
-    canvas, outpaint_mask, head_protect, did_expand = mod._compose_30_70_expand_canvas(
-        selfie, out_w=576, out_h=864, seg_fn=_selfie_seg, category="upper_body"
-    )
-    assert did_expand is True
-    assert canvas.shape == (864, 576, 3)
-    hys = np.where(head_protect > 0)[0]
-    chin_y = int(np.max(hys))
-    head_ratio = (chin_y - int(np.min(hys))) / 864.0
-    below_chin_ratio = (864.0 - chin_y) / 864.0
-    assert 0.24 <= head_ratio <= 0.33
-    assert below_chin_ratio >= 0.62
-    # Hairline gap inside head silhouette MUST be 100% solid (zero holes!)
-    assert head_protect[(int(np.min(hys)) + chin_y) // 2, 288] == 255
-    # ENTIRE upper band [0 : chin_y] MUST be frozen (0) — impossible to draw 2nd hair/ear/halo!
-    assert int(np.sum(outpaint_mask[:chin_y, :] > 0)) == 0
-    # Lower 55% torso area MUST be fully marked for outpainting (255)
-    assert float(np.mean(outpaint_mask[int(864 * 0.48) :, :] == 255)) >= 0.99
-    # Old black shirt MUST NOT be copied into torso canvas (clean #EEF0F3 studio bg instead)
-    assert float(np.mean(canvas[700, 288])) >= 230.0
-
-    # Category-aware framing: lower_body & full_body scale head smaller so full garment fits!
-    _, mask_lo, head_lo, did_lo = mod._compose_30_70_expand_canvas(
-        selfie, out_w=576, out_h=864, seg_fn=_selfie_seg, category="lower_body"
-    )
-    assert did_lo is True
-    hys_lo = np.where(head_lo > 0)[0]
-    assert (int(np.max(hys_lo)) - int(np.min(hys_lo))) / 864.0 <= 0.20
-    assert int(np.sum(mask_lo[: int(np.max(hys_lo)), :] > 0)) == 0
-
-    _, mask_full, head_full, did_full = mod._compose_30_70_expand_canvas(
-        selfie, out_w=576, out_h=864, seg_fn=_selfie_seg, category="full_body"
-    )
-    assert did_full is True
-    hys_f = np.where(head_full > 0)[0]
-    assert (int(np.max(hys_f)) - int(np.min(hys_f))) / 864.0 <= 0.18
-    assert int(np.sum(mask_full[: int(np.max(hys_f)), :] > 0)) == 0
-
-
-def test_ear_safe_head_mask_and_stomach_hem_crop():
-    """Verify SegFormer missing ears are preserved & khaki pants below shirt hem are cropped off."""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("colab_tryon_server", AI_WORKER_DIR / "colab_tryon_server.py")
-    assert spec and spec.loader
-    try:
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-    except ModuleNotFoundError as exc:
-        assert exc.name in {"torch", "diffusers", "transformers"}
-        return
-
-    # 1. Synthetic selfie on light wall (225, 225, 225) with skin face + BOTH skin ears MISSED by SegFormer (class=0)
-    img = np.full((500, 400, 3), (225, 225, 225), dtype=np.uint8)
-    img[90:290, 130:270] = (195, 145, 115)   # Face
-    img[165:235, 108:132] = (188, 138, 108)  # Left ear (skin tone, SegFormer misses it!)
-    img[165:235, 268:292] = (188, 138, 108)  # Right ear (skin tone, SegFormer misses it!)
-    seg = np.zeros((500, 400), dtype=np.uint8)
-    seg[90:290, 130:270] = 11                # Only inner face labeled
-
-    head_m = mod._build_ear_safe_head_mask(img, seg)
-    # BOTH ears MUST be preserved inside head_mask while far background wall stays 0!
-    assert head_m[200, 118] == 255
-    assert head_m[200, 282] == 255
-    assert head_m[200, 20] == 0
-    assert head_m[200, 380] == 0
+    # Clean full-bleed photo MUST remain untouched
+    full = np.full((600, 450, 3), (200, 180, 160), dtype=np.uint8)
+    assert mod._strip_black_screenshot_bars(full).shape == (600, 450, 3)
 
     # 2. Deterministic stomach-hem crop MUST slice off khaki pants (class=6) cleanly
     out_rgb = np.full((864, 576, 3), (242, 244, 247), dtype=np.uint8)
@@ -881,22 +812,4 @@ def test_ear_safe_head_mask_and_stomach_hem_crop():
     cropped = mod._crop_upper_body_stomach_hem(out_rgb, seg_fn=_pants_seg)
     assert cropped.shape[0] <= 732
     assert cropped.shape[0] >= 560
-    # Zero khaki pixels remain at the bottom edge of the cropped shirt preview!
     assert float(np.mean(cropped[-2, 288])) >= 235.0
-
-    # 2. Already waist-up photo (head 24% height, below chin 66%) must SKIP outpainting
-    waist_up = np.full((800, 600, 3), (220, 222, 225), dtype=np.uint8)
-    waist_up[80:272, 230:370] = (200, 160, 130)
-    waist_up[290:780, 140:460] = (40, 42, 46)
-
-    def _waist_seg(img):
-        s = np.zeros(img.shape[:2], dtype=np.uint8)
-        s[80:272, 230:370] = 11
-        s[290:780, 140:460] = 4
-        return s
-
-    _, mask_w, _, did_expand_w = mod._compose_30_70_expand_canvas(
-        waist_up, out_w=576, out_h=864, seg_fn=_waist_seg
-    )
-    assert did_expand_w is False
-    assert not np.any(mask_w > 0)
