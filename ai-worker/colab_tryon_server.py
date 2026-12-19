@@ -236,14 +236,25 @@ def _ensure_fashn_vton_repo() -> Path:
     if src_str not in sys.path:
         sys.path.insert(0, src_str)
 
-    try:
-        importlib.import_module("fashn_human_parser")
-    except ModuleNotFoundError:
-        print("[Colab Worker] Installing missing fashn-human-parser / matplotlib...", flush=True)
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-q", "fashn-human-parser", "matplotlib"],
-            check=True,
-        )
+    required_pkgs = [
+        ("fashn_human_parser", "fashn-human-parser"),
+        ("matplotlib", "matplotlib"),
+        ("onnxruntime", "onnxruntime"),
+        ("onnx", "onnx"),
+        ("einops", "einops"),
+        ("omegaconf", "omegaconf"),
+        ("peft", "peft"),
+        ("kornia", "kornia"),
+    ]
+    missing_pip = []
+    for mod_name, pip_name in required_pkgs:
+        try:
+            importlib.import_module(mod_name)
+        except ModuleNotFoundError:
+            missing_pip.append(pip_name)
+    if missing_pip:
+        print(f"[Colab Worker] Installing missing runtime packages: {', '.join(missing_pip)}...", flush=True)
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing_pip], check=True)
         importlib.invalidate_caches()
 
     importlib.invalidate_caches()
