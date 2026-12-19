@@ -1571,6 +1571,81 @@ def _solidify_head_mask(head_mask_u8: np.ndarray) -> np.ndarray:
     return filled
 
 
+def _build_ear_safe_head_mask(person_rgb: np.ndarray, seg_src: np.ndarray) -> np.ndarray:
+    """Build a solid head+hair+face+ears mask (fixes SegFormer missing-ear slicing!).
+
+    `mattmdjaga/segformer_b2_clothes` has NO ear class, so it slices both ears flat off the
+    sides of a selfie. We scan the left & right ear-flank zones around the face bounding box
+    and recover skin-toned ear pixels matching the user's real face skin color (excluding walls).
+    """
+    h, w = person_rgb.shape[:2]
+    head_raw = np.isin(seg_src, [1, 2, 3, 11]).astype(np.uint8) * 255
+    base = _solidify_head_mask(head_raw)
+    hys, hxs = np.where(base > 0)
+    if len(hys) < max(40, int(0.004 * h * w)):
+        return base
+
+    hy1, hy2 = int(np.min(hys)), int(np.max(hys))
+    hx1, hx2 = int(np.min(hxs)), int(np.max(hxs))
+    fh = max(1, hy2 - hy1)
+    fw = max(1, hx2 - hx1)
+
+    # Measure real face skin color median + YCrCb skin envelope from interior face pixels
+    face_px = person_rgb[seg_src == 11]
+    if len(face_px) < 40:
+        face_px = person_rgb[base > 0]
+    skin_med = np.median(face_px.astype(np.float32), axis=0)
+    ycrcb = cv2.cvtColor(person_rgb, cv2.COLOR_RGB2YCrCb)
+    face_ycrcb = ycrcb[seg_src == 11] if int(np.sum(seg_src == 11)) >= 40 else ycrcb[base > 0]
+    cr_med = float(np.median(face_ycrcb[:, 1]))
+    cb_med = float(np.median(face_ycrcb[:, 2]))
+
+    # Scan left & right ear bands (28%..84% of head height, up to 22% of face width outward)
+    ey1 = max(0, hy1 + int(0.28 * fh))
+    ey2 = min(h, hy1 + int(0.84 * fh))
+    pad_w = max(8, int(0.22 * fw))
+    flanks = [
+        (max(0, hx1 - pad_w), min(w, hx1 + 6)),
+        (max(0, hx2 - 6), min(w, hx2 + pad_w)),
+    ]
+
+    ear_add = np.zeros_like(base)
+    cloth_mask = np.isin(seg_src, [4, 5, 6, 7])
+    for fx1, fx2 in flanks:
+        if fx2 <= fx1 or ey2 <= ey1:
+            continue
+        patch_rgb = person_rgb[ey1:ey2, fx1:fx2].astype(np.float32)
+        patch_ycrcb = ycrcb[ey1:ey2, fx1:fx2]
+        rgb_dist = np.linalg.norm(patch_rgb - skin_med[None, None, :], axis=-1)
+        cr_diff = np.abs(patch_ycrcb[:, :, 1].astype(np.float32) - cr_med)
+        cb_diff = np.abs(patch_ycrcb[:, :, 2].astype(np.float32) - cb_med)
+        # Accept real ear skin/shadow tones matching face chroma while rejecting background walls & cloth
+        is_ear = ((rgb_dist <= 75.0) | ((cr_diff <= 16.0) & (cb_diff <= 16.0))) & (~cloth_mask[ey1:ey2, fx1:fx2])
+        ear_patch = (is_ear.astype(np.uint8) * 255)
+        k_e = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        ear_patch = cv2.morphologyEx(ear_patch, cv2.MORPH_OPEN, k_e)
+        ear_add[ey1:ey2, fx1:fx2] = np.maximum(ear_add[ey1:ey2, fx1:fx2], ear_patch)
+
+    merged = np.maximum(base, ear_add)
+    return _solidify_head_mask(merged)
+
+
+def _crop_upper_body_stomach_hem(img_rgb: np.ndarray, seg_fn=None) -> np.ndarray:
+    """Deterministically crop upper_body outputs at the stomach / shirt hem (ZERO khaki pants!)."""
+    h, w = img_rgb.shape[:2]
+    seg_caller = seg_fn if seg_fn is not None else (_run_segformer if MODELS.get("seg_model") is not None else None)
+    if seg_caller is None:
+        return img_rgb
+    seg = seg_caller(img_rgb)
+    pants_ys = np.where(np.isin(seg, [5, 6]))[0]
+    if len(pants_ys) > max(80, int(0.002 * h * w)):
+        # Cut cleanly right above the top edge of visible pants/skirt (min 65% height keeps full torso)
+        cut_y = max(int(h * 0.65), min(h, int(np.percentile(pants_ys, 1)) - 4))
+        if cut_y < h - 6:
+            return img_rgb[:cut_y, :].copy()
+    return img_rgb
+
+
 def _compose_30_70_expand_canvas(
     person_rgb: np.ndarray,
     out_w: int = 576,
@@ -1581,10 +1656,10 @@ def _compose_30_70_expand_canvas(
     """Compose a category-aware studio canvas with a 100% FROZEN upper head band.
 
     Returns (canvas_rgb, outpaint_mask_u8, head_protect_mask_u8, did_expand):
-      - `upper_body` -> ~27% REAL head / ~70% full shirt to waist (no legs!)
+      - `upper_body` -> ~29% REAL head / ~70% full shirt to stomach (pants auto-cropped!)
       - `lower_body` -> ~16% head anchor / full waistband-to-ankle framing
       - `full_body` / `overall` -> ~14% head / ~86% full head-to-toe outfit
-      - ENTIRE upper band (`y = 0 .. chin_y + 1.5%`) has `outpaint_mask == 0`, making
+      - ENTIRE upper band (`y = 0 .. chin_y + 1.2%`) has `outpaint_mask == 0`, making
         double-hair, ghost ears, and forehead white ring seams mathematically IMPOSSIBLE!
     """
     src_h, src_w = person_rgb.shape[:2]
@@ -1594,13 +1669,12 @@ def _compose_30_70_expand_canvas(
     elif cat in {"full_body", "overall"}:
         target_head_frac, max_head_ok, min_below_ok = 0.14, 0.18, 0.74
     else:
-        target_head_frac, max_head_ok, min_below_ok = 0.27, 0.30, 0.58
+        target_head_frac, max_head_ok, min_below_ok = 0.29, 0.32, 0.56
 
     seg_caller = seg_fn if seg_fn is not None else (_run_segformer if MODELS.get("seg_model") is not None else None)
     seg_src = seg_caller(person_rgb) if seg_caller is not None else np.zeros((src_h, src_w), dtype=np.uint8)
 
-    head_src_raw = np.isin(seg_src, [1, 2, 3, 11]).astype(np.uint8) * 255
-    head_src = _solidify_head_mask(head_src_raw)
+    head_src = _build_ear_safe_head_mask(person_rgb, seg_src)
     hys, hxs = np.where(head_src > 0)
     has_head = len(hys) > max(40, int(0.004 * src_h * src_w))
 
@@ -1771,10 +1845,14 @@ def _expand_selfie_to_30_70_waist_up(
             framing_neg = "closeup, cropped legs, sitting, hands on hips, akimbo, bent elbows"
         else:
             framing_prompt = (
-                "waist-up torso DSLR studio catalog photo down to hip level ONLY, natural broad shoulders and full chest "
-                "wearing a plain fitted neutral gray crew-neck t-shirt, straight relaxed arms hanging naturally down at sides"
+                "close waist-up torso DSLR studio catalog photo cropped at stomach navel level ONLY, "
+                "natural relaxed broad shoulders and full chest wearing a plain fitted neutral gray crew-neck t-shirt, "
+                "straight relaxed sleeves hanging down at sides, no pants, no belt, no hips"
             )
-            framing_neg = "closeup, zoomed in, headshot, full body, legs, knees, feet, shoes, hands on hips, akimbo, bent elbows, sitting"
+            framing_neg = (
+                "closeup, zoomed in, headshot, full body, legs, trousers, pants, khaki pants, jeans, belt, "
+                "hips, knees, feet, shoes, hands on hips, akimbo, bent elbows, sitting"
+            )
 
         prompt = (
             f"photorealistic {framing_prompt}, {view_desc}, matching {tone_desc} natural skin tone, "
@@ -1785,7 +1863,7 @@ def _expand_selfie_to_30_70_waist_up(
             "distorted neck, cartoon, anime, 3d render, CGI, plastic skin, blurred borders, dark shadows, watermark, text"
         )
 
-        # Restrict denoising to bottom torso & background only (strength 0.96 preserves seamless neck anchor)
+        # Restrict denoising strictly below frozen upper head band (fresh seed avoids hands-on-hips bias)
         with torch.inference_mode():
             out_img = pipe(
                 prompt=prompt,
@@ -1795,9 +1873,9 @@ def _expand_selfie_to_30_70_waist_up(
                 height=target_h,
                 width=target_w,
                 num_inference_steps=22,
-                guidance_scale=5.5,
+                guidance_scale=5.8,
                 strength=0.96,
-                generator=torch.Generator(device=device).manual_seed(42),
+                generator=torch.Generator(device=device).manual_seed(108),
             ).images[0]
 
         expanded = np.array(out_img.convert("RGB"))
@@ -1833,7 +1911,7 @@ def load_t4_pipelines() -> dict[str, Any]:
     MODELS["device"] = device
     MODELS["dtype"] = dtype
     gc.collect()
-    print("[Colab Worker] READY! Version: FASHNVTON-1.5-REAL-V10 (Zero Halo + Category Framing)", flush=True)
+    print("[Colab Worker] READY! Version: FASHNVTON-1.5-REAL-V11 (Ear-Safe Head + Stomach-Hem Crop)", flush=True)
     return MODELS
 
 
@@ -2006,8 +2084,11 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                     vton_rgb = cv2.resize(
                         vton_rgb, (ext_rgb.shape[1], ext_rgb.shape[0]), interpolation=cv2.INTER_LANCZOS4
                     )
-                # Restore 100% REAL hair, forehead, ears, eyes, smile & skin texture pixel-for-pixel!
-                views_rgb[ang] = _lock_real_head_pixels(vton_rgb, ext_rgb, head_mask)
+                # Restore 100% REAL hair, forehead, BOTH ears, eyes, smile & skin texture pixel-for-pixel!
+                final_ang_rgb = _lock_real_head_pixels(vton_rgb, ext_rgb, head_mask)
+                if (category or "upper_body").strip().lower() == "upper_body":
+                    final_ang_rgb = _crop_upper_body_stomach_hem(final_ang_rgb)
+                views_rgb[ang] = final_ang_rgb
 
             missing_angles = [a for a in ("right", "back", "left") if a not in views_rgb]
             views_b64 = {ang: _encode_webp_b64(rgb, quality=92) for ang, rgb in views_rgb.items()}
@@ -2074,8 +2155,8 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
 def health():
     return {
         "status": "ok",
-        "version": "fashnvton-1.5-real-v10",
-        "engine": "FASHN VTON v1.5 (Zero-Halo Frozen Upper Band + Category Framing)",
+        "version": "fashnvton-1.5-real-v11",
+        "engine": "FASHN VTON v1.5 (Ear-Safe Real Head + Zero-Pants Stomach Crop)",
         "cuda": torch.cuda.is_available(),
         "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         "memory": _memory_status_tag().strip(" []"),

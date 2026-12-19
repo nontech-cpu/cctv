@@ -838,6 +838,52 @@ def test_compose_30_70_expand_canvas_selfie_vs_waist_up():
     assert (int(np.max(hys_f)) - int(np.min(hys_f))) / 864.0 <= 0.18
     assert int(np.sum(mask_full[: int(np.max(hys_f)), :] > 0)) == 0
 
+
+def test_ear_safe_head_mask_and_stomach_hem_crop():
+    """Verify SegFormer missing ears are preserved & khaki pants below shirt hem are cropped off."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("colab_tryon_server", AI_WORKER_DIR / "colab_tryon_server.py")
+    assert spec and spec.loader
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except ModuleNotFoundError as exc:
+        assert exc.name in {"torch", "diffusers", "transformers"}
+        return
+
+    # 1. Synthetic selfie on light wall (225, 225, 225) with skin face + BOTH skin ears MISSED by SegFormer (class=0)
+    img = np.full((500, 400, 3), (225, 225, 225), dtype=np.uint8)
+    img[90:290, 130:270] = (195, 145, 115)   # Face
+    img[165:235, 108:132] = (188, 138, 108)  # Left ear (skin tone, SegFormer misses it!)
+    img[165:235, 268:292] = (188, 138, 108)  # Right ear (skin tone, SegFormer misses it!)
+    seg = np.zeros((500, 400), dtype=np.uint8)
+    seg[90:290, 130:270] = 11                # Only inner face labeled
+
+    head_m = mod._build_ear_safe_head_mask(img, seg)
+    # BOTH ears MUST be preserved inside head_mask while far background wall stays 0!
+    assert head_m[200, 118] == 255
+    assert head_m[200, 282] == 255
+    assert head_m[200, 20] == 0
+    assert head_m[200, 380] == 0
+
+    # 2. Deterministic stomach-hem crop MUST slice off khaki pants (class=6) cleanly
+    out_rgb = np.full((864, 576, 3), (242, 244, 247), dtype=np.uint8)
+    out_rgb[250:730, 110:466] = (248, 248, 250)  # White shirt
+    out_rgb[730:864, 160:416] = (182, 154, 118)  # Khaki pants (must be removed!)
+
+    def _pants_seg(x):
+        s = np.zeros(x.shape[:2], dtype=np.uint8)
+        s[250:730, 110:466] = 4
+        s[730:864, 160:416] = 6
+        return s
+
+    cropped = mod._crop_upper_body_stomach_hem(out_rgb, seg_fn=_pants_seg)
+    assert cropped.shape[0] <= 732
+    assert cropped.shape[0] >= 560
+    # Zero khaki pixels remain at the bottom edge of the cropped shirt preview!
+    assert float(np.mean(cropped[-2, 288])) >= 235.0
+
     # 2. Already waist-up photo (head 24% height, below chin 66%) must SKIP outpainting
     waist_up = np.full((800, 600, 3), (220, 222, 225), dtype=np.uint8)
     waist_up[80:272, 230:370] = (200, 160, 130)
