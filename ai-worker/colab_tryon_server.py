@@ -213,6 +213,43 @@ def _detect_exposed_forehead(seg: np.ndarray, face_bbox: tuple[int, int, int, in
     return skin_frac >= 0.55 and hair_frac <= 0.25
 
 
+def _ensure_fashn_vton_repo() -> Path:
+    """Self-healing: ensure fashn-vton-1.5 repo & deps are importable in the active Python kernel."""
+    import importlib
+    import subprocess
+
+    repo_dir = Path("/content/fashn-vton-1.5")
+    src_dir = repo_dir / "src"
+    if not (src_dir / "fashn_vton" / "pipeline.py").is_file():
+        print("[Colab Worker] Cloning fashn-AI/fashn-vton-1.5 repository...", flush=True)
+        repo_dir.parent.mkdir(parents=True, exist_ok=True)
+        if repo_dir.exists():
+            import shutil
+
+            shutil.rmtree(repo_dir, ignore_errors=True)
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/fashn-AI/fashn-vton-1.5.git", str(repo_dir)],
+            check=True,
+        )
+
+    src_str = str(src_dir)
+    if src_str not in sys.path:
+        sys.path.insert(0, src_str)
+
+    try:
+        importlib.import_module("fashn_human_parser")
+    except ModuleNotFoundError:
+        print("[Colab Worker] Installing missing fashn-human-parser / matplotlib...", flush=True)
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "fashn-human-parser", "matplotlib"],
+            check=True,
+        )
+        importlib.invalidate_caches()
+
+    importlib.invalidate_caches()
+    return repo_dir
+
+
 def _ensure_fashn_vton_weights() -> Path:
     """Ensure Apache-2.0 FASHN VTON v1.5 weights (~1.94 GB) + DWPose ONNX models exist locally."""
     from huggingface_hub import hf_hub_download
@@ -1155,6 +1192,7 @@ def _run_fashn_vton_front(
 
     Forces DWPose onto CPUExecutionProvider so zero ONNX CUDA arena lingers before MV-Adapter Stage 3.
     """
+    _ensure_fashn_vton_repo()
     from fashn_vton import TryOnPipeline  # type: ignore
     from fashn_vton.dwpose import DWposeDetector  # type: ignore
 
@@ -1486,7 +1524,10 @@ def load_t4_pipelines() -> dict[str, Any]:
         print(f"[Colab Worker] Warning — ONNX FaceID weights failed to cache: {exc}", flush=True)
         MODELS["face_paths"] = None
 
-    print("[Colab Worker] [4/6] Downloading FASHN VTON v1.5 weights (~1.94 GB) & DWPose...", flush=True)
+    print("[Colab Worker] [4/6] Verifying FASHN VTON v1.5 repo, weights (~1.94 GB) & DWPose...", flush=True)
+    _ensure_fashn_vton_repo()
+    # Smoke-test import at startup so missing packages never fail mid-job!
+    from fashn_vton import TryOnPipeline as _TestTryOnPipeline  # noqa: F401
     _ensure_fashn_vton_weights()
     _ensure_mvadapter_repo()
 
