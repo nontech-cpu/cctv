@@ -74,13 +74,24 @@ export const API_BASE_URL = resolveDefaultApiBaseUrl();
 export const WS_BASE_URL = resolveDefaultWsBaseUrl(API_BASE_URL);
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE_URL}${path}`, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init?.headers || {}),
+      },
+    });
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+      throw new Error(
+        `Backend unreachable (${API_BASE_URL}${path}). Start local server with start_tryon_local.bat (or start_office_server.bat on Office PC) and refresh.`
+      );
+    }
+    throw err;
+  }
   if (!res.ok) {
     const text = await res.text();
     let msg = text;
