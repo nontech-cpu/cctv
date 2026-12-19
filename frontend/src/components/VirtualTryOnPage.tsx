@@ -31,6 +31,7 @@ import type {
   UserPhotoType,
 } from "../types";
 import { isGlbOrGltfFile, renderGlbGarmentFourAngles } from "../utils/glbGarmentRenderer";
+import { extractFourAnglesFromVideo, isVideoFile } from "../utils/videoAngleExtractor";
 import { TryOn360Viewer, type TryOnAngleView } from "./TryOn360Viewer";
 
 async function compressImageForUpload(
@@ -143,10 +144,17 @@ export function VirtualTryOnPage() {
   const [newBackUrl, setNewBackUrl] = useState("");
   const [savingInventory, setSavingInventory] = useState(false);
 
-  // User face / body photo state
+  // User face / body photo state (+ optional real Right / Back / Left angles or 3-sec turn video)
   const [userPhotoUrl, setUserPhotoUrl] = useState("");
   const [userPhotoType, setUserPhotoType] = useState<UserPhotoType>("auto");
   const [uploadingPerson, setUploadingPerson] = useState(false);
+  const [anglePhotos, setAnglePhotos] = useState<{ right: string; back: string; left: string }>({
+    right: "",
+    back: "",
+    left: "",
+  });
+  const [extractingVideo, setExtractingVideo] = useState(false);
+  const [uploadingAngle, setUploadingAngle] = useState<"right" | "back" | "left" | null>(null);
 
   // Job orchestration & history
   const [submitting, setSubmitting] = useState(false);
@@ -163,6 +171,12 @@ export function VirtualTryOnPage() {
 
   const clothInputRef = useRef<HTMLInputElement | null>(null);
   const personInputRef = useRef<HTMLInputElement | null>(null);
+  const turnVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const angleInputRefs = useRef<Record<"right" | "back" | "left", HTMLInputElement | null>>({
+    right: null,
+    back: null,
+    left: null,
+  });
 
   const refreshGpuHealth = useCallback(async () => {
     setCheckingHealth(true);
@@ -344,6 +358,51 @@ export function VirtualTryOnPage() {
     }
   };
 
+  const handleUploadAnglePhoto = async (angle: "right" | "back" | "left", fileList: FileList | File[]) => {
+    const f = Array.from(fileList).find((x) => x.type.startsWith("image/"));
+    if (!f) return;
+    setUploadingAngle(angle);
+    setErrorMsg(null);
+    try {
+      const comp = await compressImageForUpload(f, 1536, 0.92);
+      const asset = await api.uploadTryOnFile("person", comp.blob, comp.filename, comp.contentType);
+      setAnglePhotos((prev) => ({ ...prev, [angle]: asset.url }));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `Failed to upload ${angle} photo.`);
+    } finally {
+      setUploadingAngle(null);
+    }
+  };
+
+  const handleUploadTurnVideo = async (fileList: FileList | File[]) => {
+    const file = Array.from(fileList).find((f) => isVideoFile(f));
+    if (!file) {
+      setErrorMsg("Please select a short MP4/WebM/MOV turn-around video.");
+      return;
+    }
+    setExtractingVideo(true);
+    setErrorMsg(null);
+    try {
+      const frames = await extractFourAnglesFromVideo(file, 1280);
+      const nextAngles = { right: "", back: "", left: "" };
+      for (const fr of frames) {
+        const comp = await compressImageForUpload(fr.file, 1280, 0.92);
+        const asset = await api.uploadTryOnFile("person", comp.blob, comp.filename, comp.contentType);
+        URL.revokeObjectURL(fr.previewUrl);
+        if (fr.angle === "front") {
+          setUserPhotoUrl(asset.url);
+        } else {
+          nextAngles[fr.angle] = asset.url;
+        }
+      }
+      setAnglePhotos(nextAngles);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Could not extract angles from video.");
+    } finally {
+      setExtractingVideo(false);
+    }
+  };
+
   const handlePaste = async (
     target: "cloth" | "person",
     e: React.ClipboardEvent<HTMLElement>
@@ -380,6 +439,10 @@ export function VirtualTryOnPage() {
 
     setSubmitting(true);
     try {
+      const extraAngles = (["right", "back", "left"] as const)
+        .filter((ang) => Boolean(anglePhotos[ang]))
+        .map((ang) => ({ angle: ang, url: anglePhotos[ang] }));
+
       const sess = await api.createTryOnSession({
         source_mode: mode,
         store_id: mode === "store_catalog" ? selectedVariant?.store_id : null,
@@ -392,6 +455,7 @@ export function VirtualTryOnPage() {
         selected_size: mode === "store_catalog" ? selectedVariant?.size : "",
         user_photo_url: userPhotoUrl,
         user_photo_type: userPhotoType,
+        user_angle_photos: extraAngles,
         cloth_reference_images: mode === "custom_upload" ? clothRefs : [],
       });
       setActiveSession(sess);
@@ -522,7 +586,7 @@ export function VirtualTryOnPage() {
             360° AI Virtual Try-On Studio
           </h1>
           <p className="text-xs text-slate-400">
-            Upload unlimited cloth photos, screenshots, or 3D .glb garment models + your face/body photo for 100% open-weight CatVTON Front, Left, Right &amp; Back studio angles.
+            Upload unlimited cloth photos, screenshots, or 3D .glb garment models + your real photo(s) or a 3-sec turn-around video for 100% real-hair FASHN VTON v1.5 try-on.
           </p>
         </div>
 
@@ -1220,9 +1284,114 @@ export function VirtualTryOnPage() {
               </div>
             </div>
 
+            {/* Optional Real 360° Mode: 3-sec Turn Video OR Right / Back / Left Real Photos */}
+            <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[11px] font-semibold text-emerald-300">
+                    Real 360° Angles (Optional — 100% Real Hair &amp; Back)
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    No fake AI side/back hair! Upload a 3-sec turn video or add side/back photos.
+                  </div>
+                </div>
+                <div>
+                  <input
+                    ref={turnVideoInputRef}
+                    type="file"
+                    accept="video/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files?.length) {
+                        void handleUploadTurnVideo(e.target.files);
+                        e.target.value = "";
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={extractingVideo || uploadingPerson}
+                    onClick={() => turnVideoInputRef.current?.click()}
+                    className="flex items-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50"
+                  >
+                    {extractingVideo ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="h-3.5 w-3.5" />
+                    )}
+                    {extractingVideo ? "Extracting 4 angles..." : "Upload 3s Turn Video"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    ["right", "Right (90°)"],
+                    ["back", "Back (180°)"],
+                    ["left", "Left (270°)"],
+                  ] as const
+                ).map(([ang, lbl]) => {
+                  const url = anglePhotos[ang];
+                  return (
+                    <div
+                      key={ang}
+                      className="relative flex flex-col items-center rounded-lg border border-dashed border-slate-700 bg-slate-900/70 p-2 text-center"
+                    >
+                      <input
+                        ref={(el) => {
+                          angleInputRefs.current[ang] = el;
+                        }}
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          if (e.target.files?.length) {
+                            void handleUploadAnglePhoto(ang, e.target.files);
+                            e.target.value = "";
+                          }
+                        }}
+                      />
+                      {url ? (
+                        <>
+                          <img
+                            src={url}
+                            alt={lbl}
+                            onClick={() => angleInputRefs.current[ang]?.click()}
+                            className="h-16 w-full cursor-pointer rounded object-cover"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setAnglePhotos((p) => ({ ...p, [ang]: "" }))}
+                            className="absolute right-1 top-1 rounded bg-slate-950/80 p-0.5 text-slate-300 hover:text-rose-400"
+                            title={`Remove ${lbl}`}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => angleInputRefs.current[ang]?.click()}
+                          className="flex h-16 w-full flex-col items-center justify-center gap-1 rounded text-[10px] text-slate-400 hover:text-emerald-300"
+                        >
+                          {uploadingAngle === ang ? (
+                            <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                          ) : (
+                            <Plus className="h-4 w-4" />
+                          )}
+                          <span>{lbl}</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
             <button
               type="button"
-              disabled={submitting || uploadingCloth || uploadingPerson}
+              disabled={submitting || uploadingCloth || uploadingPerson || extractingVideo}
               onClick={() => void handleGenerate()}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white shadow-lg transition-colors hover:bg-indigo-500 disabled:opacity-50"
             >
@@ -1313,7 +1482,7 @@ export function VirtualTryOnPage() {
                   <p className="mt-1 max-w-md text-xs text-slate-400">
                     {activeSession.status === "failed"
                       ? activeSession.error_message
-                      : "Stage 1 parses human silhouette & garment prints -> Stage 2 runs CatVTON FP16 Front -> Stage 3 synthesizes Right, Back & Left angles."}
+                      : "Keeping 100% of your REAL hair, face & smile pixels -> draping garment via FASHN VTON v1.5."}
                   </p>
                 </div>
               )}

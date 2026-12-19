@@ -687,3 +687,87 @@ def test_upper_body_waist_crop_and_blank_front_guard():
     )
     assert routed["front"] is full_shirt
     assert has_back is False
+
+
+def test_real_head_lock_preserves_original_hair_and_face_pixels():
+    """Verify _extend_portrait_below_shoulders + _lock_real_head_pixels lock 100% REAL hair/face pixels."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("colab_tryon_server", AI_WORKER_DIR / "colab_tryon_server.py")
+    assert spec and spec.loader
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except ModuleNotFoundError as exc:
+        assert exc.name in {"torch", "diffusers", "transformers"}
+        return
+
+    # Synthetic 3:4 real portrait: distinctive hairline (25, 30, 35) + face/smile (210, 165, 130) + black shirt (40, 42, 46)
+    person = np.full((800, 600, 3), (200, 195, 185), dtype=np.uint8)
+    person[100:210, 210:390] = (25, 30, 35)     # Hair
+    person[210:420, 220:380] = (210, 165, 130)  # Face & smile
+    person[460:800, 120:480] = (40, 42, 46)     # Black shirt
+
+    def _mock_seg(img):
+        s = np.zeros(img.shape[:2], dtype=np.uint8)
+        s[100:210, 210:390] = 2   # Hair
+        s[210:420, 220:380] = 11  # Face
+        s[460:800, 120:480] = 4   # Upper clothes
+        return s
+
+    ext_rgb, head_mask = mod._extend_portrait_below_shoulders(person, out_w=576, out_h=864, seg_fn=_mock_seg)
+    assert ext_rgb.shape == (864, 576, 3)
+    assert head_mask.shape == (864, 576)
+    assert np.any(head_mask > 0)
+
+    # Simulate VTON output that changed the entire frame to bright white & tried to erase hair
+    fake_vton = np.full((864, 576, 3), (248, 248, 250), dtype=np.uint8)
+    locked = mod._lock_real_head_pixels(fake_vton, ext_rgb, head_mask)
+
+    # Center of REAL hair & face must remain pixel-identical to original extended photo!
+    core_hair_y, core_hair_x = 160, 288
+    core_face_y, core_face_x = 320, 288
+    assert np.allclose(locked[core_hair_y, core_hair_x], ext_rgb[core_hair_y, core_hair_x], atol=2)
+    assert np.allclose(locked[core_face_y, core_face_x], ext_rgb[core_face_y, core_face_x], atol=2)
+    # Shirt chest area below collar must accept the NEW white shirt cleanly!
+    assert float(np.mean(locked[680, 288])) >= 240.0
+
+
+def test_session_accepts_optional_real_user_angle_photos():
+    """Verify TryOnSessionCreate stores optional real Right/Back/Left person photos cleanly."""
+    with TestClient(app) as client:
+        c_up = client.post(
+            "/api/tryon/uploads/direct",
+            json={
+                "folder": "cloth",
+                "filename": "angle-shirt.png",
+                "data_base64": b64encode(_make_png_bytes(300, 400, (240, 240, 242))).decode("ascii"),
+            },
+        ).json()
+        p_up = client.post(
+            "/api/tryon/uploads/direct",
+            json={
+                "folder": "person",
+                "filename": "angle-front.png",
+                "data_base64": b64encode(_make_png_bytes(300, 400, (200, 160, 130))).decode("ascii"),
+            },
+        ).json()
+        res = client.post(
+            "/api/tryon/sessions",
+            json={
+                "source_mode": "custom_upload",
+                "garment_category": "upper_body",
+                "user_photo_url": p_up["url"],
+                "user_photo_type": "auto",
+                "user_angle_photos": [
+                    {"angle": "right", "url": p_up["url"]},
+                    {"angle": "back", "url": p_up["url"]},
+                    {"angle": "left", "url": p_up["url"]},
+                ],
+                "cloth_reference_images": [{"url": c_up["url"], "angle_hint": "front", "label": "Front"}],
+            },
+        )
+        assert res.status_code == 202
+        sess = res.json()
+        saved_angles = sess["metadata"].get("user_angle_photos") or []
+        assert [a["angle"] for a in saved_angles] == ["right", "back", "left"]

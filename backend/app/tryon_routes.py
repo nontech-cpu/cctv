@@ -426,7 +426,22 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
         db.commit()
 
         cloth_refs = _safe_json_list(sess.cloth_reference_urls_json)
+        sess_meta = _safe_json_dict(sess.metadata_json)
         user_b64 = _load_local_asset_base64(sess.user_photo_url, storage)
+        enriched_angle_photos = []
+        for entry in sess_meta.get("user_angle_photos") or []:
+            if not isinstance(entry, dict):
+                continue
+            ang = str(entry.get("angle") or "").strip().lower()
+            ang_url = str(entry.get("url") or "").strip()
+            if ang not in {"right", "back", "left"} or not ang_url:
+                continue
+            ang_item: dict[str, str] = {"angle": ang, "url": ang_url}
+            ang_b64 = _load_local_asset_base64(ang_url, storage)
+            if ang_b64:
+                ang_item["data_base64"] = ang_b64
+            enriched_angle_photos.append(ang_item)
+
         enriched_cloths = []
         for item in cloth_refs:
             entry = dict(item)
@@ -443,6 +458,7 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
             "user_photo_url": sess.user_photo_url,
             "user_photo_base64": user_b64,
             "user_photo_type": sess.user_photo_type,
+            "user_angle_photos": enriched_angle_photos,
             "cloth_reference_images": enriched_cloths,
             "inference_steps": int(cfg.tryon_inference_steps),
             "guidance_scale": float(cfg.tryon_guidance_scale),
@@ -937,7 +953,12 @@ def create_tryon_session(
         status="queued",
         progress_percent=5,
         status_message=f"Queued with {len(cloth_refs)} garment reference image(s)...",
-        metadata_json=json.dumps({"refinement_image_count": len(cloth_refs)}),
+        metadata_json=json.dumps(
+            {
+                "refinement_image_count": len(cloth_refs),
+                "user_angle_photos": [a.model_dump() for a in (payload.user_angle_photos or [])],
+            }
+        ),
     )
     db.add(sess)
     db.commit()

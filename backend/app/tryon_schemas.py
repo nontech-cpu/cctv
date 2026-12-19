@@ -188,6 +188,11 @@ class CustomGarmentOut(BaseModel):
     created_at: datetime
 
 
+class UserAnglePhoto(BaseModel):
+    angle: Literal["right", "back", "left"]
+    url: str = Field(..., min_length=4)
+
+
 class TryOnSessionCreate(BaseModel):
     source_mode: Literal["custom_upload", "store_catalog"] = "custom_upload"
     store_id: Optional[int] = None
@@ -198,6 +203,7 @@ class TryOnSessionCreate(BaseModel):
     selected_size: str = Field(default="", max_length=24)
     user_photo_url: str = Field(..., min_length=4)
     user_photo_type: Literal["auto", "face_portrait", "full_or_half_body"] = "auto"
+    user_angle_photos: list[UserAnglePhoto] = Field(default_factory=list)
     cloth_reference_images: list[GarmentReferenceImage] = Field(default_factory=list)
 
 

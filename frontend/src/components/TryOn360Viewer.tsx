@@ -42,16 +42,18 @@ export function TryOn360Viewer({
   const dragStartXRef = useRef<number | null>(null);
   const dragAccumRef = useRef(0);
 
-  const safeIdx = Math.max(0, Math.min(views.length - 1, activeIdx));
-  const currentView = views[safeIdx] ?? views[0];
+  const validViews = views.filter((v) => Boolean(v.url));
+  const displayViews = validViews.length > 0 ? validViews : views;
+  const safeIdx = Math.max(0, Math.min(displayViews.length - 1, activeIdx));
+  const currentView = displayViews[safeIdx] ?? displayViews[0];
 
   useEffect(() => {
-    if (!autoSpin || views.length <= 1) return;
+    if (!autoSpin || displayViews.length <= 1) return;
     const timer = window.setInterval(() => {
-      setActiveIdx((prev) => (prev + 1) % views.length);
+      setActiveIdx((prev) => (prev + 1) % displayViews.length);
     }, 1100);
     return () => window.clearInterval(timer);
-  }, [autoSpin, views.length]);
+  }, [autoSpin, displayViews.length]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     dragStartXRef.current = e.clientX;
@@ -59,7 +61,7 @@ export function TryOn360Viewer({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragStartXRef.current === null || views.length <= 1) return;
+    if (dragStartXRef.current === null || displayViews.length <= 1) return;
     const delta = e.clientX - dragStartXRef.current;
     dragAccumRef.current += delta;
     dragStartXRef.current = e.clientX;
@@ -69,7 +71,7 @@ export function TryOn360Viewer({
       const step = dragAccumRef.current > 0 ? 1 : -1;
       dragAccumRef.current = 0;
       setAutoSpin(false);
-      setActiveIdx((prev) => (prev + step + views.length) % views.length);
+      setActiveIdx((prev) => (prev + step + displayViews.length) % displayViews.length);
     }
   };
 
@@ -212,24 +214,38 @@ export function TryOn360Viewer({
       {/* Quick-Angle Pill Selector + Add to Cart CTA */}
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          {views.map((v, idx) => (
-            <button
-              key={v.key}
-              type="button"
-              onClick={() => {
-                setAutoSpin(false);
-                setActiveIdx(idx);
-              }}
-              className={`flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all ${
-                safeIdx === idx
-                  ? "border-indigo-500 bg-indigo-600 text-white shadow-sm"
-                  : "border-slate-700 bg-slate-800 text-slate-300 hover:border-slate-600 hover:text-white"
-              }`}
-            >
-              <span>{v.label}</span>
-              <span className="text-[10px] opacity-80">{v.degrees}</span>
-            </button>
-          ))}
+          {views.map((v) => {
+            const availIdx = displayViews.findIndex((dv) => dv.key === v.key);
+            const hasUrl = Boolean(v.url);
+            const isSelected = hasUrl && safeIdx === availIdx;
+            return (
+              <button
+                key={v.key}
+                type="button"
+                disabled={!hasUrl}
+                onClick={() => {
+                  if (!hasUrl) return;
+                  setAutoSpin(false);
+                  setActiveIdx(availIdx);
+                }}
+                title={
+                  hasUrl
+                    ? `${v.label} (${v.degrees})`
+                    : `Upload a ${v.label} photo or 3-sec turn video for real ${v.degrees} view`
+                }
+                className={`flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all ${
+                  isSelected
+                    ? "border-indigo-500 bg-indigo-600 text-white shadow-sm"
+                    : hasUrl
+                    ? "border-slate-700 bg-slate-800 text-slate-300 hover:border-slate-600 hover:text-white"
+                    : "cursor-not-allowed border-slate-800 bg-slate-950/60 text-slate-500 opacity-65"
+                }`}
+              >
+                <span>{v.label}</span>
+                <span className="text-[10px] opacity-80">{hasUrl ? v.degrees : "Add photo"}</span>
+              </button>
+            );
+          })}
         </div>
 
         {onAddToCart && (
