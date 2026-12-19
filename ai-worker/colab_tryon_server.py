@@ -16,6 +16,7 @@ import json
 import math
 import os
 import threading
+import traceback
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -172,7 +173,6 @@ def _build_inpaint_pipe(device: str, dtype: torch.dtype):
     )
     if device == "cuda":
         pipe = pipe.to("cuda", dtype=dtype)
-        pipe.enable_attention_slicing()
     return pipe
 
 
@@ -201,7 +201,6 @@ def _build_mv_pipe(device: str, dtype: torch.dtype):
     )
     if device == "cuda":
         pipe = pipe.to("cuda", dtype=dtype)
-        pipe.enable_attention_slicing()
     return pipe
 
 
@@ -492,12 +491,16 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 except Exception as wh_exc:
                     print(f"[Colab Worker] Optional webhook unreachable (backend will collect via /jobs): {wh_exc}")
     except Exception as exc:
+        tb_str = traceback.format_exc()
+        print(f"[Colab Worker ERROR] job={job_id}\n{tb_str}")
+        last_line = [ln.strip() for ln in tb_str.splitlines() if ln.strip().startswith("File ")]
+        loc = f" [{last_line[-1]}]" if last_line else ""
         _update_job(
             job_id,
             status="failed",
             progress_percent=0,
             status_message="Colab T4 GPU inference error",
-            error_message=str(exc),
+            error_message=f"{exc}{loc}",
         )
 
 
