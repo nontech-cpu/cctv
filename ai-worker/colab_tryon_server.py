@@ -41,8 +41,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
-# Reduce CUDA memory fragmentation before PyTorch allocates its first CUDA context
+# Reduce CUDA memory fragmentation & prevent Hugging Face Xet hangs on Colab
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 import cv2
 import numpy as np
@@ -1456,22 +1459,22 @@ def load_t4_pipelines() -> dict[str, Any]:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
 
-    print("[Colab Worker] Loading SegFormer clothes parser...")
+    print("[Colab Worker] [1/6] Loading SegFormer clothes parser...", flush=True)
     parser_id = "mattmdjaga/segformer_b2_clothes"
     MODELS["seg_proc"] = AutoImageProcessor.from_pretrained(parser_id)
     MODELS["seg_model"] = AutoModelForSemanticSegmentation.from_pretrained(parser_id).to(device).eval()
 
     try:
         g_id = "rizvandwiki/gender-classification-2"
-        print("[Colab Worker] Loading ViT gender analyzer...")
+        print("[Colab Worker] [2/6] Loading ViT gender analyzer...", flush=True)
         MODELS["gender_proc"] = AutoImageProcessor.from_pretrained(g_id)
         MODELS["gender_model"] = AutoModelForImageClassification.from_pretrained(g_id).to(device).eval()
     except Exception as exc:
-        print(f"[Colab Worker] Gender ViT unavailable (using SegFormer fallback): {exc}")
+        print(f"[Colab Worker] Gender ViT unavailable (using SegFormer fallback): {exc}", flush=True)
         MODELS["gender_proc"] = None
         MODELS["gender_model"] = None
 
-    print("[Colab Worker] Pre-caching Pure-ONNX FaceID weights to disk (loaded lazily to keep CPU RAM < 6 GB)...")
+    print("[Colab Worker] [3/6] Pre-caching Pure-ONNX FaceID weights...", flush=True)
     try:
         MODELS["face_paths"] = {
             "det": hf_hub_download("Aitrepreneur/insightface", "models/buffalo_l/det_10g.onnx"),
@@ -1480,13 +1483,14 @@ def load_t4_pipelines() -> dict[str, Any]:
             "gfp": hf_hub_download("facefusion/models-3.0.0", "gfpgan_1.4.onnx"),
         }
     except Exception as exc:
-        print(f"[Colab Worker] Warning — ONNX FaceID weights failed to cache: {exc}")
+        print(f"[Colab Worker] Warning — ONNX FaceID weights failed to cache: {exc}", flush=True)
         MODELS["face_paths"] = None
 
+    print("[Colab Worker] [4/6] Downloading FASHN VTON v1.5 weights (~1.94 GB) & DWPose...", flush=True)
     _ensure_fashn_vton_weights()
     _ensure_mvadapter_repo()
 
-    print("[Colab Worker] Pre-caching lean FP16 open-weight checkpoints (FASHN VTON v1.5 + RealVisXL FP16 + MV-Adapter)...")
+    print("[Colab Worker] [5/6] Pre-caching RealVisXL FP16 & sdxl-vae-fp16-fix...", flush=True)
     snapshot_download(
         "madebyollin/sdxl-vae-fp16-fix",
         allow_patterns=["config.json", "diffusion_pytorch_model.safetensors"],
@@ -1506,12 +1510,13 @@ def load_t4_pipelines() -> dict[str, Any]:
             "unet/diffusion_pytorch_model.fp16.safetensors",
         ],
     )
+    print("[Colab Worker] [6/6] Pre-caching MV-Adapter SDXL weights (~3.6 GB)...", flush=True)
     hf_hub_download("huanngzh/MV-Adapter", "mvadapter_i2mv_sdxl.safetensors")
 
     MODELS["device"] = device
     MODELS["dtype"] = dtype
     gc.collect()
-    print("[Colab Worker] Version: FASHNVTON-1.5-MVADAPTER-V6 (Pixel-Space MMDiT + Zero VAE Shift + No catvton_back)")
+    print("[Colab Worker] READY! Version: FASHNVTON-1.5-MVADAPTER-V6 (Pixel-Space MMDiT + Zero VAE Shift)", flush=True)
     return MODELS
 
 
