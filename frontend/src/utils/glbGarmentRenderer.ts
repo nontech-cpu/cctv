@@ -27,11 +27,10 @@ function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
         if (blob) {
           resolve(blob);
         } else {
-          reject(new Error("Failed to capture PNG frame from 3D WebGL renderer."));
+          reject(new Error("Failed to capture RGBA PNG frame from 3D WebGL renderer."));
         }
       },
-      "image/png",
-      0.95
+      "image/png"
     );
   });
 }
@@ -61,9 +60,10 @@ function disposeSceneObject(root: THREE.Object3D): void {
 }
 
 /**
- * Render a 3D garment `.glb` / `.gltf` file into 4 clean studio angles
- * (Front 0°, Right 90°, Back 180°, Left 270°) on a pure white studio background
- * ready for CatVTON virtual try-on.
+ * Render a 3D garment `.glb` / `.gltf` file into 4 studio angles
+ * (Front 0°, Right 90°, Back 180°, Left 270°) with TRUE WebGL RGBA alpha transparency
+ * and directional studio contrast so white garments, black garments, 3D folds,
+ * and chest/back logos are 100% preserved without background washout.
  */
 export async function renderGlbGarmentFourAngles(
   file: File,
@@ -90,33 +90,35 @@ export async function renderGlbGarmentFourAngles(
 
   const renderer = new THREE.WebGLRenderer({
     antialias: true,
-    alpha: false,
+    alpha: true,
     preserveDrawingBuffer: true,
     powerPreference: "high-performance",
   });
   renderer.setPixelRatio(1);
   renderer.setSize(width, height, false);
+  renderer.setClearColor(0x000000, 0);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.08;
+  // Calibrated 0.88 exposure prevents pure white garments (#FFFFFF) from blowing out 3D seam/fold detail
+  renderer.toneMappingExposure = 0.88;
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0xffffff);
+  scene.background = null;
 
-  // Balanced 3-point soft fashion catalog lighting (preserves fabric color & stripe contrast)
-  scene.add(new THREE.AmbientLight(0xffffff, 1.35));
-  scene.add(new THREE.HemisphereLight(0xffffff, 0xe8edf5, 0.85));
+  // Directional 3-point fashion studio rig: cool slate ground bounce preserves crisp 3D folds on white cloth
+  scene.add(new THREE.AmbientLight(0xffffff, 0.72));
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x94a3b8, 0.65));
 
-  const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
-  keyLight.position.set(2.2, 3.0, 4.0);
+  const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
+  keyLight.position.set(2.4, 3.2, 3.8);
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0xf8fafc, 0.75);
-  fillLight.position.set(-2.8, 1.5, 2.5);
+  const fillLight = new THREE.DirectionalLight(0xe2e8f0, 0.45);
+  fillLight.position.set(-2.8, 1.0, 2.2);
   scene.add(fillLight);
 
-  const rimLight = new THREE.DirectionalLight(0xffffff, 0.65);
-  rimLight.position.set(0, 2.5, -3.5);
+  const rimLight = new THREE.DirectionalLight(0xffffff, 0.55);
+  rimLight.position.set(0, 2.4, -3.5);
   scene.add(rimLight);
 
   const root = gltf.scene;
@@ -151,13 +153,13 @@ export async function renderGlbGarmentFourAngles(
   const normBox = new THREE.Box3().setFromObject(pivot);
   const normSize = normBox.getSize(new THREE.Vector3());
 
-  const fovDeg = 32;
+  const fovDeg = 30;
   const camera = new THREE.PerspectiveCamera(fovDeg, width / height, 0.01, 100);
   const fovRad = THREE.MathUtils.degToRad(fovDeg);
   const halfFovH = Math.atan(Math.tan(fovRad / 2) * (width / height));
   const distV = (normSize.y / 2) / Math.tan(fovRad / 2);
   const distH = (Math.max(normSize.x, normSize.z) / 2) / Math.tan(halfFovH);
-  const camDist = Math.max(distV, distH) * 1.24;
+  const camDist = Math.max(distV, distH) * 1.18;
 
   camera.position.set(0, 0, camDist);
   camera.lookAt(0, 0, 0);

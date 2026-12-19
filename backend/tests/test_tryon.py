@@ -462,43 +462,60 @@ def test_glb_3d_garment_upload_and_openweight_catvton_helpers():
         )
         assert put_bad.status_code == 400
 
-    # 2. Verify Colab open-weight CatVTON helper geometry & 3D GLB angle routing (no GPU needed)
+    # 2. Verify Colab open-weight 3D Multi-View worker helpers & white .GLB preservation (no GPU needed)
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("colab_tryon_server", AI_WORKER_DIR / "colab_tryon_server.py")
     assert spec and spec.loader
-    # Test pure NumPy/OpenCV helpers even if torch isn't installed in local CPU test venv
     try:
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        front_pose = mod._openpose_coco18_canvas("front", "man", 576, 768)
-        back_pose = mod._openpose_coco18_canvas("back", "man", 576, 768)
-        right_pose = mod._openpose_coco18_canvas("right", "man", 576, 768)
-        left_pose = mod._openpose_coco18_canvas("left", "man", 576, 768)
-        assert front_pose.shape == (768, 576, 3)
-        assert not np.array_equal(front_pose, back_pose)
-        assert not np.array_equal(right_pose, left_pose)
 
-        # Verify 3D GLB auto-extracted 4-angle routing selects exact views
+        # 2A. Regression test: WHITE .GLB hoodie (#F6F7FA) with dark "X" chest logo via RGBA alpha
+        rgba_rgb = np.zeros((320, 240, 3), dtype=np.uint8)
+        rgba_alpha = np.zeros((320, 240), dtype=np.uint8)
+        rgba_rgb[40:280, 45:195] = (246, 247, 250)  # Pure white hoodie fabric
+        rgba_alpha[40:280, 45:195] = 255
+        rgba_rgb[95:125, 130:155] = (20, 22, 26)    # Dark "X" chest logo
+
+        isolated_rgba = mod.isolate_garment_rgba_safe(
+            rgba_rgb, rgba_alpha, "upper_body", target_size=(240, 320), seg_fn=lambda x: np.zeros(x.shape[:2], dtype=np.uint8)
+        )
+        assert isolated_rgba.shape == (320, 240, 3)
+        # Hoodie interior must stay bright white (> 244), distinct from GARMENT_CARD_RGB (236,239,244), and dark logo (< 45) preserved!
+        assert float(np.percentile(isolated_rgba, 90)) >= 245.0
+        assert float(np.min(isolated_rgba)) <= 45.0
+
+        # 2B. Regression test: Legacy opaque white-on-white (#F8F8FA on #FFFFFF) render must ALSO never erase white hoodie
+        opaque_white = np.full((320, 240, 3), 255, dtype=np.uint8)
+        opaque_white[45:275, 50:190] = (248, 248, 250)
+        opaque_white[100:120, 130:150] = (25, 25, 25)
+        isolated_opaque = mod.isolate_garment_rgba_safe(
+            opaque_white, None, "upper_body", target_size=(240, 320), seg_fn=lambda x: np.zeros(x.shape[:2], dtype=np.uint8)
+        )
+        assert float(np.percentile(isolated_opaque, 85)) >= 246.0
+        assert float(np.min(isolated_opaque)) <= 45.0
+
+        # 2C. Verify 3D GLB auto-extracted 4-angle routing & single-image back-ref flag
         f_img = np.full((16, 16, 3), 10, dtype=np.uint8)
         r_img = np.full((16, 16, 3), 20, dtype=np.uint8)
         b_img = np.full((16, 16, 3), 30, dtype=np.uint8)
         l_img = np.full((16, 16, 3), 40, dtype=np.uint8)
-        routed = mod._select_angle_cloths(
+        routed, has_back = mod._select_angle_cloths(
             [
-                {"rgb": f_img, "angle_hint": "front", "label": "shirt · 3D Front (0°)"},
-                {"rgb": r_img, "angle_hint": "side", "label": "shirt · 3D Right (90°)"},
-                {"rgb": b_img, "angle_hint": "back", "label": "shirt · 3D Back (180°)"},
-                {"rgb": l_img, "angle_hint": "side", "label": "shirt · 3D Left (270°)"},
+                {"rgb": f_img, "angle_hint": "front", "label": "hoodie · 3D Front (0°)"},
+                {"rgb": r_img, "angle_hint": "side", "label": "hoodie · 3D Right (90°)"},
+                {"rgb": b_img, "angle_hint": "back", "label": "hoodie · 3D Back (180°)"},
+                {"rgb": l_img, "angle_hint": "side", "label": "hoodie · 3D Left (270°)"},
             ]
         )
-        assert routed["front"] is f_img
-        assert routed["right"] is r_img
-        assert routed["back"] is b_img
-        assert routed["left"] is l_img
+        assert has_back is True
+        assert routed["front"] is f_img and routed["right"] is r_img
+        assert routed["back"] is b_img and routed["left"] is l_img
 
-        # Single-front-only upload must gracefully populate all 4 angles without crashing
-        single = mod._select_angle_cloths([{"rgb": f_img, "angle_hint": "auto", "label": "front.jpg"}])
+        # Single-front-only upload must set has_explicit_back=False so MV-Adapter's natural 3D back isn't overwritten with front buttons
+        single, single_has_back = mod._select_angle_cloths([{"rgb": f_img, "angle_hint": "auto", "label": "front.jpg"}])
+        assert single_has_back is False
         assert single["front"] is f_img and single["back"] is f_img
     except ModuleNotFoundError as exc:
         # Local dev venv may omit torch; py_compile still verifies full worker syntax
