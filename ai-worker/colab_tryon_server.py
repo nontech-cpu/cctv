@@ -799,10 +799,41 @@ def load_t4_pipelines() -> dict[str, Any]:
 
     print("[Colab Worker] Pre-caching 100% FREE Open-Weight models (CatVTON mix-48k-1024 + Studio Base)...")
     snapshot_download("zhengchong/CatVTON", allow_patterns=["mix-48k-1024/*"])
-    snapshot_download("stable-diffusion-v1-5/stable-diffusion-inpainting", ignore_patterns=["*.ckpt"])
-    snapshot_download("stabilityai/sd-vae-ft-mse", ignore_patterns=["*.ckpt", "*.bin"])
-    snapshot_download("lllyasviel/control_v11p_sd15_openpose", ignore_patterns=["*.ckpt"])
-    snapshot_download("SG161222/Realistic_Vision_V5.1_noVAE", ignore_patterns=["*.ckpt", "*vae*"])
+    snapshot_download(
+        "stable-diffusion-v1-5/stable-diffusion-inpainting",
+        allow_patterns=[
+            "model_index.json",
+            "scheduler/*",
+            "unet/config.json",
+            "unet/diffusion_pytorch_model.safetensors",
+            "unet/diffusion_pytorch_model.bin",
+        ],
+        ignore_patterns=["*fp16*", "*.ckpt"],
+    )
+    snapshot_download(
+        "stabilityai/sd-vae-ft-mse",
+        allow_patterns=["config.json", "diffusion_pytorch_model.safetensors"],
+    )
+    snapshot_download(
+        "lllyasviel/control_v11p_sd15_openpose",
+        allow_patterns=["config.json", "diffusion_pytorch_model.safetensors", "diffusion_pytorch_model.bin"],
+        ignore_patterns=["*fp16*"],
+    )
+    snapshot_download(
+        "SG161222/Realistic_Vision_V5.1_noVAE",
+        allow_patterns=[
+            "model_index.json",
+            "scheduler/*",
+            "tokenizer/*",
+            "text_encoder/config.json",
+            "text_encoder/model.safetensors",
+            "unet/config.json",
+            "unet/diffusion_pytorch_model.safetensors",
+            "vae/config.json",
+            "vae/diffusion_pytorch_model.safetensors",
+        ],
+        ignore_patterns=["*fp16*", "*.ckpt", "*.bin"],
+    )
     snapshot_download(
         "h94/IP-Adapter",
         allow_patterns=["models/ip-adapter-plus-face_sd15.safetensors", "models/image_encoder/*"],
