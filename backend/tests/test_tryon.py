@@ -772,3 +772,64 @@ def test_session_accepts_optional_real_user_angle_photos():
         sess = res.json()
         saved_angles = sess["metadata"].get("user_angle_photos") or []
         assert [a["angle"] for a in saved_angles] == ["right", "back", "left"]
+
+
+def test_compose_30_70_expand_canvas_selfie_vs_waist_up():
+    """Verify tight close-up selfies expand to ~27% real head / ~70% shirt with 0 mask on hair/face."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("colab_tryon_server", AI_WORKER_DIR / "colab_tryon_server.py")
+    assert spec and spec.loader
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except ModuleNotFoundError as exc:
+        assert exc.name in {"torch", "diffusers", "transformers"}
+        return
+
+    # 1. Tight close-up selfie (head occupies 55% height, old shirt only bottom 25%)
+    selfie = np.full((800, 600, 3), (180, 175, 160), dtype=np.uint8)
+    selfie[120:260, 170:430] = (28, 30, 34)    # Hair
+    selfie[260:560, 180:420] = (210, 165, 130) # Face/smile
+    selfie[600:800, 60:540] = (35, 36, 40)     # Old black shirt
+
+    def _selfie_seg(img):
+        s = np.zeros(img.shape[:2], dtype=np.uint8)
+        s[120:260, 170:430] = 2
+        s[260:560, 180:420] = 11
+        s[600:800, 60:540] = 4
+        return s
+
+    canvas, outpaint_mask, head_protect, did_expand = mod._compose_30_70_expand_canvas(
+        selfie, out_w=576, out_h=864, seg_fn=_selfie_seg
+    )
+    assert did_expand is True
+    assert canvas.shape == (864, 576, 3)
+    hys = np.where(head_protect > 0)[0]
+    head_ratio = (int(np.max(hys)) - int(np.min(hys))) / 864.0
+    below_chin_ratio = (864.0 - int(np.max(hys))) / 864.0
+    assert 0.24 <= head_ratio <= 0.33
+    assert below_chin_ratio >= 0.62
+    # ZERO outpaint mask pixels allowed on real head/hair/face/smile!
+    assert int(np.sum(outpaint_mask[head_protect > 0] > 0)) == 0
+    # Lower 55% torso area MUST be fully marked for outpainting (255)
+    assert float(np.mean(outpaint_mask[int(864 * 0.48) :, :] == 255)) >= 0.99
+    # Old black shirt MUST NOT be copied into torso canvas (clean #EEF0F3 studio bg instead)
+    assert float(np.mean(canvas[700, 288])) >= 230.0
+
+    # 2. Already waist-up photo (head 24% height, below chin 66%) must SKIP outpainting
+    waist_up = np.full((800, 600, 3), (220, 222, 225), dtype=np.uint8)
+    waist_up[80:272, 230:370] = (200, 160, 130)
+    waist_up[290:780, 140:460] = (40, 42, 46)
+
+    def _waist_seg(img):
+        s = np.zeros(img.shape[:2], dtype=np.uint8)
+        s[80:272, 230:370] = 11
+        s[290:780, 140:460] = 4
+        return s
+
+    _, mask_w, _, did_expand_w = mod._compose_30_70_expand_canvas(
+        waist_up, out_w=576, out_h=864, seg_fn=_waist_seg
+    )
+    assert did_expand_w is False
+    assert not np.any(mask_w > 0)
