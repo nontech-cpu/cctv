@@ -238,8 +238,9 @@ class _PureOnnxFaceEngine:
         from onnx import numpy_helper
         import onnxruntime as ort
 
-        avail = ort.get_available_providers()
-        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in avail else ["CPUExecutionProvider"]
+        # Force CPUExecutionProvider (~1.2s for 1 image) so ONNX Runtime NEVER reserves a 4.5 GB
+        # non-PyTorch CUDA memory arena that starves MV-Adapter-I2MV-SDXL on 15 GB T4 GPUs!
+        providers = ["CPUExecutionProvider"]
 
         so = ort.SessionOptions()
         so.log_severity_level = 3
@@ -1053,13 +1054,17 @@ def _run_mvadapter_4views(
         scheduler_class=DDPMScheduler,
     )
     pipe.init_custom_adapter(num_views=num_views)
+    # Cast newly initialized FP32 adapter/cond_encoder modules to FP16 *before* moving to CUDA (saves ~2 GB VRAM!)
+    pipe.unet.to(dtype=dtype)
+    pipe.cond_encoder.to(dtype=dtype)
     if device == "cuda":
         pipe.unet.to(device="cuda", dtype=dtype)
         pipe.cond_encoder.to(device="cuda", dtype=dtype)
         gc.collect()
+        torch.cuda.empty_cache()
 
     adapter_file = hf_hub_download("huanngzh/MV-Adapter", "mvadapter_i2mv_sdxl.safetensors")
-    adapter_sd = load_file(adapter_file, device="cuda" if device == "cuda" else "cpu")
+    adapter_sd = load_file(adapter_file, device="cpu")
     pipe.load_custom_adapter(adapter_sd, weight_name="mvadapter_i2mv_sdxl.safetensors")
     del adapter_sd
     gc.collect()
@@ -1067,6 +1072,9 @@ def _run_mvadapter_4views(
     pipe.to(device=device, dtype=dtype)
     pipe.cond_encoder.to(device=device, dtype=dtype)
     pipe.vae.enable_slicing()
+    pipe.vae.enable_tiling()
+    if device == "cuda":
+        torch.cuda.empty_cache()
 
     try:
         cameras = get_orthogonal_camera(
