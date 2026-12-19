@@ -245,6 +245,7 @@ def _ensure_fashn_vton_repo() -> Path:
         ("omegaconf", "omegaconf"),
         ("peft", "peft"),
         ("kornia", "kornia"),
+        ("trimesh", "trimesh"),
     ]
     missing_pip = []
     for mod_name, pip_name in required_pkgs:
