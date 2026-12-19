@@ -716,21 +716,22 @@ def test_real_head_lock_preserves_original_hair_and_face_pixels():
         return s
 
     ext_rgb, head_mask = mod._extend_portrait_below_shoulders(person, out_w=576, out_h=864, seg_fn=_mock_seg)
-    assert ext_rgb.shape == (864, 576, 3)
-    assert head_mask.shape == (864, 576)
+    # Native 3:4 aspect ratio preserved with ZERO BORDER_REPLICATE blur padding!
+    assert ext_rgb.shape == (800, 600, 3)
+    assert head_mask.shape == (800, 600)
     assert np.any(head_mask > 0)
+    # Shirt chest pixels must NEVER be protected inside head_mask
+    assert head_mask[600, 300] == 0
 
     # Simulate VTON output that changed the entire frame to bright white & tried to erase hair
-    fake_vton = np.full((864, 576, 3), (248, 248, 250), dtype=np.uint8)
+    fake_vton = np.full((800, 600, 3), (248, 248, 250), dtype=np.uint8)
     locked = mod._lock_real_head_pixels(fake_vton, ext_rgb, head_mask)
 
-    # Center of REAL hair & face must remain pixel-identical to original extended photo!
-    core_hair_y, core_hair_x = 160, 288
-    core_face_y, core_face_x = 320, 288
-    assert np.allclose(locked[core_hair_y, core_hair_x], ext_rgb[core_hair_y, core_hair_x], atol=2)
-    assert np.allclose(locked[core_face_y, core_face_x], ext_rgb[core_face_y, core_face_x], atol=2)
+    # Center of REAL hair & face must remain pixel-identical to original photo!
+    assert np.allclose(locked[155, 300], ext_rgb[155, 300], atol=2)
+    assert np.allclose(locked[315, 300], ext_rgb[315, 300], atol=2)
     # Shirt chest area below collar must accept the NEW white shirt cleanly!
-    assert float(np.mean(locked[680, 288])) >= 240.0
+    assert float(np.mean(locked[600, 300])) >= 240.0
 
 
 def test_session_accepts_optional_real_user_angle_photos():

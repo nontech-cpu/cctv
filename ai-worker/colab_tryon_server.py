@@ -1198,11 +1198,15 @@ def _run_fashn_vton_front(
     garment_rgb: np.ndarray,
     category: str,
     garment_photo_type: str = "flat-lay",
-    num_timesteps: int = 28,
+    num_timesteps: int = 30,
+    segmentation_free: bool = False,
 ) -> np.ndarray:
     """Run Apache-2.0 FASHN VTON v1.5 (pixel-space MMDiT — ZERO VAE color shift, crisp logos!).
 
-    Forces DWPose onto CPUExecutionProvider so zero ONNX CUDA arena lingers before MV-Adapter Stage 3.
+    Uses `segmentation_free=False` by default so FashnHumanParser explicitly erases 100% of the
+    old shirt/collar/torso/sleeves (eliminating dark-shirt shawl bleed on close-up selfies) while
+    preserving IDENTITY labels (face, hair, ears, head, hands, legs).
+    Forces DWPose onto CPUExecutionProvider so zero ONNX CUDA arena lingers.
     """
     _ensure_fashn_vton_repo()
     from fashn_vton import TryOnPipeline  # type: ignore
@@ -1226,7 +1230,7 @@ def _run_fashn_vton_front(
             guidance_scale=1.5,
             skip_cfg_last_n_steps=1,
             seed=42,
-            segmentation_free=True,
+            segmentation_free=segmentation_free,
         )
         return np.array(out.images[0].convert("RGB"))
     finally:
@@ -1500,93 +1504,36 @@ def _extend_portrait_below_shoulders(
     out_h: int = 864,
     seg_fn=None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Preserve 100% REAL head, hair, ears, smile & background — NEVER swap with a fake AI body.
+    """Prepare clean UN-PADDED native-aspect real person photo + exact real head/hair mask.
 
-    Returns (canvas_rgb, head_protect_mask_u8) sized `(out_h, out_w)`.
-    If the uploaded photo is a close-up selfie (cut high on the chest), zooms out slightly and
-    extends ONLY the lower torso/margins with smooth edge-replicated pixels so FASHN VTON v1.5
-    drapes the shirt naturally onto the real neck and shoulders without losing any real hair pixels.
+    ZERO BORDER_REPLICATE stretching or blurred side/bottom stripes!
+    FASHN VTON v1.5 already performs internal AspectPreserveResize + ResizePad + .unpad()
+    back to the original aspect ratio (e.g., 3:4 portrait). We only cap max edge <= 1024px
+    for sharp inference and build a tight head/hair/face mask that NEVER protects clothing pixels.
     """
     src_h, src_w = person_rgb.shape[:2]
+    max_edge = max(src_w, src_h)
+    target_max = max(out_w, out_h, 864)
+    if max_edge > target_max:
+        scale = target_max / float(max_edge)
+        nw = max(1, int(round(src_w * scale)))
+        nh = max(1, int(round(src_h * scale)))
+        clean_rgb = cv2.resize(person_rgb, (nw, nh), interpolation=cv2.INTER_AREA)
+    else:
+        clean_rgb = person_rgb.copy()
+
     seg_caller = seg_fn if seg_fn is not None else (_run_segformer if MODELS.get("seg_model") is not None else None)
-    seg = seg_caller(person_rgb) if seg_caller is not None else np.zeros((src_h, src_w), dtype=np.uint8)
+    seg = seg_caller(clean_rgb) if seg_caller is not None else np.zeros(clean_rgb.shape[:2], dtype=np.uint8)
 
-    head_mask_src = np.isin(seg, [1, 2, 3, 11]).astype(np.uint8) * 255
-    hys, hxs = np.where(head_mask_src > 0)
-    has_head = len(hys) > max(40, int(0.004 * src_h * src_w))
+    head_mask = np.isin(seg, [1, 2, 3, 11]).astype(np.uint8) * 255
+    if np.any(head_mask > 0):
+        # Tight (7x7) dilation protects wispy hair/ears without bleeding into old shirt collar!
+        k_d = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        head_mask = cv2.dilate(head_mask, k_d, iterations=1)
+        # Strictly NEVER lock clothing classes (upper=4, skirt=5, pants=6, dress=7)
+        head_mask[np.isin(seg, [4, 5, 6, 7])] = 0
 
-    # Build base canvas preserving aspect ratio cleanly (letterbox/extend below shoulders if close-up)
-    if has_head:
-        hy1, hy2 = int(np.min(hys)), int(np.max(hys))
-        hx1, hx2 = int(np.min(hxs)), int(np.max(hxs))
-        head_h_ratio = (hy2 - hy1) / max(1, src_h)
-        below_chin_ratio = (src_h - hy2) / max(1, src_h)
-    else:
-        hy1, hy2 = int(src_h * 0.10), int(src_h * 0.42)
-        hx1, hx2 = int(src_w * 0.28), int(src_w * 0.72)
-        head_h_ratio = 0.32
-        below_chin_ratio = 0.58
-
-    # Only zoom out if head fills too much of the frame (tight close-up selfie)
-    target_head_h = out_h * 0.34
-    if has_head and (head_h_ratio > 0.46 or below_chin_ratio < 0.24):
-        scale = min(out_w / max(1, src_w), target_head_h / max(1, hy2 - hy1))
-        scale = max(0.38, min(scale, out_w / max(1, src_w)))
-    else:
-        # Normal chest-up / waist-up photo: fit width-or-height cleanly with zero cropping of hair/head!
-        scale = min(out_w / max(1, src_w), out_h / max(1, src_h))
-
-    nw = max(1, int(round(src_w * scale)))
-    nh = max(1, int(round(src_h * scale)))
-    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4
-    resized = cv2.resize(person_rgb, (nw, nh), interpolation=interp)
-
-    # Edge-replicated seamless canvas extension (keeps original real room/wall/light palette!)
-    pad_x = max(0, out_w - nw)
-    pad_left = pad_x // 2
-    pad_right = pad_x - pad_left
-    pad_y = max(0, out_h - nh)
-    pad_top = int(pad_y * 0.12) if has_head else pad_y // 2
-    pad_bottom = pad_y - pad_top
-
-    canvas = cv2.copyMakeBorder(
-        resized,
-        pad_top,
-        pad_bottom,
-        pad_left,
-        pad_right,
-        cv2.BORDER_REPLICATE,
-    )
-    if canvas.shape[:2] != (out_h, out_w):
-        canvas = cv2.resize(canvas, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
-
-    # Softly blur ONLY the newly extended outer/bottom border so no hard stretch lines appear
-    if pad_bottom > 4 or pad_top > 4 or pad_left > 4 or pad_right > 4:
-        blurred = cv2.GaussianBlur(canvas, (31, 31), 0)
-        keep_rect = np.zeros((out_h, out_w), dtype=np.float32)
-        keep_rect[pad_top : pad_top + nh, pad_left : pad_left + nw] = 1.0
-        keep_rect = cv2.GaussianBlur(keep_rect, (15, 15), 0)[..., None]
-        canvas = np.clip(
-            canvas.astype(np.float32) * keep_rect + blurred.astype(np.float32) * (1.0 - keep_rect),
-            0,
-            255,
-        ).astype(np.uint8)
-
-    # Project the exact real head/hair/ears/chin protection mask onto the final canvas
-    head_mask_out = np.zeros((out_h, out_w), dtype=np.uint8)
-    if has_head:
-        hm_resized = cv2.resize(head_mask_src, (nw, nh), interpolation=cv2.INTER_NEAREST)
-        head_mask_out[pad_top : pad_top + nh, pad_left : pad_left + nw] = hm_resized
-        # Slight dilation protects wispy hair edges, forehead hairline, ears & chin/mustache
-        k_d = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-        head_mask_out = cv2.dilate(head_mask_out, k_d, iterations=1)
-        # Never lock clothing pixels (class 4/5/6/7) below chin so collar transitions stay seamless
-        seg_resized = cv2.resize(seg, (nw, nh), interpolation=cv2.INTER_NEAREST)
-        cloth_out = np.zeros((out_h, out_w), dtype=bool)
-        cloth_out[pad_top : pad_top + nh, pad_left : pad_left + nw] = np.isin(seg_resized, [4, 5, 6, 7])
-        head_mask_out[cloth_out] = 0
-
-    return canvas, head_mask_out
+    return clean_rgb, head_mask
 
 
 def _lock_real_head_pixels(
@@ -1700,8 +1647,8 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
     )
     is_high_vram = total_vram_gb >= 20.0
     cat_w, cat_h = (576, 864)  # Native FASHN VTON v1.5 portrait resolution
-    # Official FASHN VTON v1.5 recommended fast preset on T4 (20 steps -> ~33% faster, zero quality drop)
-    fashn_steps = 28 if is_high_vram else 20
+    # Official FASHN VTON v1.5 balanced preset (30 steps -> crisp white fabric, collar & logos!)
+    fashn_steps = 30
 
     try:
         with GPU_LOCK:
@@ -1778,9 +1725,12 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                     category=category,
                     garment_photo_type=_photo_type_for(cloth_rgb),
                     num_timesteps=fashn_steps,
+                    segmentation_free=False,
                 )
-                if vton_rgb.shape[:2] != (cat_h, cat_w):
-                    vton_rgb = cv2.resize(vton_rgb, (cat_w, cat_h), interpolation=cv2.INTER_LANCZOS4)
+                if vton_rgb.shape[:2] != ext_rgb.shape[:2]:
+                    vton_rgb = cv2.resize(
+                        vton_rgb, (ext_rgb.shape[1], ext_rgb.shape[0]), interpolation=cv2.INTER_LANCZOS4
+                    )
                 # Restore 100% REAL hair, forehead, ears, eyes, smile & skin texture pixel-for-pixel!
                 views_rgb[ang] = _lock_real_head_pixels(vton_rgb, ext_rgb, head_mask)
 
@@ -1848,8 +1798,8 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
 def health():
     return {
         "status": "ok",
-        "version": "fashnvton-1.5-real-v7",
-        "engine": "FASHN VTON v1.5 (100% Real Hair/Face Lock + Multi-Angle Support)",
+        "version": "fashnvton-1.5-real-v8",
+        "engine": "FASHN VTON v1.5 (Masked Agnostic + 100% Real Hair/Face Lock + Multi-Angle)",
         "cuda": torch.cuda.is_available(),
         "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         "memory": _memory_status_tag().strip(" []"),
