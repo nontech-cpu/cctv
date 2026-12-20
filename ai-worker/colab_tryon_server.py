@@ -1199,14 +1199,14 @@ def _run_fashn_vton_front(
     garment_rgb: np.ndarray,
     category: str,
     garment_photo_type: str = "flat-lay",
-    num_timesteps: int = 30,
-    segmentation_free: bool = False,
+    num_timesteps: int = 32,
+    segmentation_free: bool = True,
 ) -> np.ndarray:
     """Run Apache-2.0 FASHN VTON v1.5 (pixel-space MMDiT — ZERO VAE color shift, crisp logos!).
 
-    Uses `segmentation_free=False` by default so FashnHumanParser explicitly erases 100% of the
-    old shirt/collar/torso/sleeves (eliminating dark-shirt shawl bleed on close-up selfies) while
-    preserving IDENTITY labels (face, hair, ears, head, hands, legs).
+    Defaults to the model's official `segmentation_free=True` ("Maskless Virtual Try-On") mode
+    so long sleeves, arm silhouettes, and body proportions are preserved naturally across all
+    angles instead of being erased into featureless gray blocks.
     Forces DWPose onto CPUExecutionProvider so zero ONNX CUDA arena lingers.
     """
     _ensure_fashn_vton_repo()
@@ -1228,10 +1228,10 @@ def _run_fashn_vton_front(
             garment_photo_type="flat-lay" if garment_photo_type != "model" else "model",
             num_samples=1,
             num_timesteps=num_timesteps,
-            guidance_scale=1.5,
+            guidance_scale=1.8,
             skip_cfg_last_n_steps=1,
             seed=42,
-            segmentation_free=segmentation_free,
+            segmentation_free=bool(segmentation_free),
         )
         return np.array(out.images[0].convert("RGB"))
     finally:
@@ -1681,8 +1681,9 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
     )
     is_high_vram = total_vram_gb >= 20.0
     cat_w, cat_h = (576, 864)  # Native FASHN VTON v1.5 portrait resolution
-    # Official FASHN VTON v1.5 balanced preset (30 steps -> crisp white fabric, collar & logos!)
-    fashn_steps = 30
+    # Official FASHN VTON v1.5 maskless mode + 32 steps / guidance 1.8 for crisp full sleeves
+    fashn_steps = 32
+    segmentation_free = bool(payload.get("segmentation_free", True))
 
     try:
         with GPU_LOCK:
@@ -1760,7 +1761,7 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                     category=category,
                     garment_photo_type=_photo_type_for(cloth_rgb),
                     num_timesteps=fashn_steps,
-                    segmentation_free=False,
+                    segmentation_free=segmentation_free,
                 )
                 if vton_rgb.shape[:2] != ext_rgb.shape[:2]:
                     vton_rgb = cv2.resize(
@@ -1789,7 +1790,8 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 status_message=done_msg,
                 views_base64=views_b64,
                 metadata={
-                    "engine": "FASHN VTON v1.5 Pure Real-Photo (Zero Outpaint / Zero Cutout Hacks)",
+                    "engine": "FASHN VTON v1.5 Official Maskless Real-Photo",
+                    "segmentation_free": segmentation_free,
                     "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
                     "real_head_pixels_locked": True,
                     "real_angles_count": len(views_rgb),
@@ -1834,8 +1836,8 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
 def health():
     return {
         "status": "ok",
-        "version": "fashnvton-1.5-pure-v12",
-        "engine": "FASHN VTON v1.5 Pure Real-Photo (Zero Outpaint / Zero Cutout Hacks)",
+        "version": "fashnvton-1.5-maskless-v13",
+        "engine": "FASHN VTON v1.5 Official Maskless Real-Photo",
         "cuda": torch.cuda.is_available(),
         "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         "memory": _memory_status_tag().strip(" []"),

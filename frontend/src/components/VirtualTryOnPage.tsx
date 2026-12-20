@@ -147,6 +147,7 @@ export function VirtualTryOnPage() {
   // User face / body photo state (+ optional real Right / Back / Left angles or 3-sec turn video)
   const [userPhotoUrl, setUserPhotoUrl] = useState("");
   const [userPhotoType, setUserPhotoType] = useState<UserPhotoType>("auto");
+  const [segmentationFree, setSegmentationFree] = useState(true);
   const [uploadingPerson, setUploadingPerson] = useState(false);
   const [anglePhotos, setAnglePhotos] = useState<{ right: string; back: string; left: string }>({
     right: "",
@@ -455,6 +456,7 @@ export function VirtualTryOnPage() {
         selected_size: mode === "store_catalog" ? selectedVariant?.size : "",
         user_photo_url: userPhotoUrl,
         user_photo_type: userPhotoType,
+        segmentation_free: segmentationFree,
         user_angle_photos: extraAngles,
         cloth_reference_images: mode === "custom_upload" ? clothRefs : [],
       });
@@ -1230,6 +1232,34 @@ export function VirtualTryOnPage() {
                   {lbl}
                 </button>
               ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2">
+              <div className="text-[11px] font-medium text-slate-300">Fit Mode</div>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSegmentationFree(true)}
+                  className={`rounded-lg border px-2.5 py-1 text-[10px] font-semibold transition-colors ${
+                    segmentationFree
+                      ? "border-indigo-500 bg-indigo-600 text-white"
+                      : "border-slate-700 bg-slate-800 text-slate-300 hover:text-white"
+                  }`}
+                >
+                  Maskless Natural (Recommended)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSegmentationFree(false)}
+                  className={`rounded-lg border px-2.5 py-1 text-[10px] font-semibold transition-colors ${
+                    !segmentationFree
+                      ? "border-amber-500 bg-amber-600 text-white"
+                      : "border-slate-700 bg-slate-800 text-slate-300 hover:text-white"
+                  }`}
+                >
+                  Full Erase
+                </button>
+              </div>
             </div>
 
             <div

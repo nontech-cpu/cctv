@@ -458,6 +458,7 @@ def _dispatch_to_modal_worker(session_id: int, webhook_base_url: str) -> None:
             "user_photo_url": sess.user_photo_url,
             "user_photo_base64": user_b64,
             "user_photo_type": sess.user_photo_type,
+            "segmentation_free": bool(sess_meta.get("segmentation_free", True)),
             "user_angle_photos": enriched_angle_photos,
             "cloth_reference_images": enriched_cloths,
             "inference_steps": int(cfg.tryon_inference_steps),
@@ -956,6 +957,7 @@ def create_tryon_session(
         metadata_json=json.dumps(
             {
                 "refinement_image_count": len(cloth_refs),
+                "segmentation_free": bool(payload.segmentation_free),
                 "user_angle_photos": [a.model_dump() for a in (payload.user_angle_photos or [])],
             }
         ),

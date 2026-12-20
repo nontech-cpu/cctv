@@ -427,6 +427,7 @@ export const api = {
     selected_size?: string;
     user_photo_url: string;
     user_photo_type: UserPhotoType;
+    segmentation_free?: boolean;
     user_angle_photos?: Array<{ angle: "right" | "back" | "left"; url: string }>;
     cloth_reference_images?: GarmentReferenceImage[];
   }) =>

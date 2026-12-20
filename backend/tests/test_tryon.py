@@ -770,6 +770,7 @@ def test_session_accepts_optional_real_user_angle_photos():
         )
         assert res.status_code == 202
         sess = res.json()
+        assert sess["metadata"].get("segmentation_free") is True
         saved_angles = sess["metadata"].get("user_angle_photos") or []
         assert [a["angle"] for a in saved_angles] == ["right", "back", "left"]
 

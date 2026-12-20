@@ -203,6 +203,7 @@ class TryOnSessionCreate(BaseModel):
     selected_size: str = Field(default="", max_length=24)
     user_photo_url: str = Field(..., min_length=4)
     user_photo_type: Literal["auto", "face_portrait", "full_or_half_body"] = "auto"
+    segmentation_free: bool = True
     user_angle_photos: list[UserAnglePhoto] = Field(default_factory=list)
     cloth_reference_images: list[GarmentReferenceImage] = Field(default_factory=list)
 
