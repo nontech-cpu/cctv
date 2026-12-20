@@ -53,6 +53,12 @@ if not exist ".venv\Scripts\python.exe" (
         if /I not "%~1"=="--autostart" pause
         exit /b 1
     )
+) else (
+    ".venv\Scripts\python.exe" -c "import rfdetr, openvino_genai, huggingface_hub" >nul 2>&1
+    if errorlevel 1 (
+        echo [Setup] Installing newly added RF-DETR ^& OpenVINO VLM dependencies...
+        ".venv\Scripts\python.exe" -m pip install -r vision-engine\requirements.txt --quiet
+    )
 )
 
 if not exist "frontend\node_modules" (
