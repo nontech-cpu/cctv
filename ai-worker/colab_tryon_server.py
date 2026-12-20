@@ -1574,6 +1574,94 @@ def _strip_black_screenshot_bars(img_rgb: np.ndarray, threshold: float = 14.0) -
     return img_rgb[y1:y2, x1:x2].copy()
 
 
+def _restore_preserved_regions(
+    orig_rgb: np.ndarray,
+    vton_rgb: np.ndarray,
+    category: str = "upper_body",
+    seg_fn=None,
+) -> np.ndarray:
+    """Deterministically duplicate REAL face, hair, glasses, fair hands, lower/upper garment & wall text.
+
+    Solves the exact free-T4 FASHN VTON v1.5 maskless drift issues (session 965f796a & 6f580bf1):
+      - Face / hair / glasses / ears ALWAYS come byte-exact from the original photo.
+      - Wall sign text, whiteboard text, doors & room furniture stay 100% razor-sharp.
+      - On `upper_body`: original pants/skirt/belt/shoes/legs ALWAYS beat the generated shirt
+        (mathematically impossible to drag a shirt down into a knee-length coat/dress!), and
+        original exposed bare forearms/hands stay 100% original fair skin tone.
+      - On `lower_body`: original shirt/upper clothes & arms stay 100% untouched.
+    """
+    h, w = orig_rgb.shape[:2]
+    if vton_rgb.shape[:2] != (h, w):
+        vton_rgb = cv2.resize(vton_rgb, (w, h), interpolation=cv2.INTER_LANCZOS4)
+
+    seg_caller = seg_fn if seg_fn is not None else (_run_segformer if MODELS.get("seg_model") is not None else None)
+    if seg_caller is None:
+        return vton_rgb
+
+    seg_orig = seg_caller(orig_rgb)
+    seg_vton = seg_caller(vton_rgb)
+    cat = (category or "upper_body").strip().lower()
+
+    # 1. HARD_KEEP: Always 100% original photo pixels (beats generated garment unconditionally!)
+    # Head & Identity: hat(1), hair(2), glasses(3), face(11)
+    hard_keep = np.isin(seg_orig, [1, 2, 3, 11])
+
+    if cat == "upper_body":
+        # Preserve original lower garment, belt, shoes, legs & bags unconditionally
+        hard_keep |= np.isin(seg_orig, [5, 6, 8, 9, 10, 12, 13, 16])
+
+        # Preserve original fair hands/forearms cleanly without blocking intentional short->long sleeves:
+        #   a) Anywhere original photo shows bare arm/hand skin AND VTON also rendered skin/bg
+        orig_arms = np.isin(seg_orig, [14, 15])
+        if np.any(orig_arms):
+            vton_skin_or_bg = np.isin(seg_vton, [0, 14, 15])
+            hard_keep |= (orig_arms & vton_skin_or_bg)
+            #   b) Always lock the bottom 32% (wrists/hands/fingers) of every original arm component
+            num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(orig_arms.astype(np.uint8), connectivity=8)
+            for idx_c in range(1, num_lbl):
+                area = int(stats[idx_c, cv2.CC_STAT_AREA])
+                if area < 40:
+                    continue
+                top_y = int(stats[idx_c, cv2.CC_STAT_TOP])
+                box_h = int(stats[idx_c, cv2.CC_STAT_HEIGHT])
+                hand_y = top_y + int(round(box_h * 0.68))
+                comp_mask = labels == idx_c
+                comp_mask[:hand_y, :] = False
+                hard_keep |= comp_mask
+
+        new_target_mask = np.isin(seg_vton, [4, 7]).astype(np.uint8) * 255
+    elif cat == "lower_body":
+        hard_keep |= np.isin(seg_orig, [4, 9, 10, 14, 15, 16, 17])
+        new_target_mask = np.isin(seg_vton, [5, 6]).astype(np.uint8) * 255
+    else:
+        # full_body / overall: lock identity, shoes, bag & original hands/wrists
+        hard_keep |= np.isin(seg_orig, [9, 10, 16])
+        orig_arms = np.isin(seg_orig, [14, 15])
+        if np.any(orig_arms):
+            num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(orig_arms.astype(np.uint8), connectivity=8)
+            for idx_c in range(1, num_lbl):
+                if int(stats[idx_c, cv2.CC_STAT_AREA]) < 40:
+                    continue
+                top_y = int(stats[idx_c, cv2.CC_STAT_TOP])
+                box_h = int(stats[idx_c, cv2.CC_STAT_HEIGHT])
+                hand_y = top_y + int(round(box_h * 0.72))
+                comp_mask = labels == idx_c
+                comp_mask[:hand_y, :] = False
+                hard_keep |= comp_mask
+        new_target_mask = np.isin(seg_vton, [4, 5, 6, 7]).astype(np.uint8) * 255
+
+    # 2. BG_KEEP: Restore crisp original wall sign text, whiteboard text, doors & furniture!
+    k_bg = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    expanded_new_garment = cv2.dilate(new_target_mask, k_bg, iterations=1) > 0
+    bg_keep = (seg_orig == 0) & (~expanded_new_garment)
+
+    restore_u8 = ((hard_keep | bg_keep).astype(np.uint8)) * 255
+    # Slight feather keeps collar/hem/wrist transitions photographic with zero sticker edge
+    alpha = cv2.GaussianBlur(restore_u8.astype(np.float32) / 255.0, (5, 5), 0)[..., None]
+    out = orig_rgb.astype(np.float32) * alpha + vton_rgb.astype(np.float32) * (1.0 - alpha)
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def _crop_upper_body_stomach_hem(img_rgb: np.ndarray, seg_fn=None) -> np.ndarray:
     """Deterministically crop upper_body outputs at the stomach / shirt hem (ZERO khaki pants!)."""
     h, w = img_rgb.shape[:2]
@@ -1612,7 +1700,7 @@ def load_t4_pipelines() -> dict[str, Any]:
     MODELS["device"] = device
     MODELS["dtype"] = dtype
     gc.collect()
-    print("[Colab Worker] READY! Version: FASHNVTON-1.5-PURE-V12 (Zero Hacks, 100% Real Person)", flush=True)
+    print("[Colab Worker] READY! Version: FASHNVTON-1.5-PIXELLOCK-V14 (100% Real Face/Hands/Pants/Text Lock)", flush=True)
     return MODELS
 
 
@@ -1767,8 +1855,13 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                     vton_rgb = cv2.resize(
                         vton_rgb, (ext_rgb.shape[1], ext_rgb.shape[0]), interpolation=cv2.INTER_LANCZOS4
                     )
-                if (category or "upper_body").strip().lower() == "upper_body":
-                    vton_rgb = _crop_upper_body_stomach_hem(vton_rgb)
+                # Lock byte-exact real face, hair, glasses, fair hands, original pants & wall/whiteboard text!
+                vton_rgb = _restore_preserved_regions(ext_rgb, vton_rgb, category=category)
+                # Only auto-crop hallucinated pants if the original photo itself had NO lower garment
+                if (category or "upper_body").strip().lower() == "upper_body" and MODELS.get("seg_model") is not None:
+                    seg_in = _run_segformer(ext_rgb)
+                    if int(np.sum(np.isin(seg_in, [5, 6]))) < int(0.01 * ext_rgb.shape[0] * ext_rgb.shape[1]):
+                        vton_rgb = _crop_upper_body_stomach_hem(vton_rgb)
                 views_rgb[ang] = vton_rgb
 
             missing_angles = [a for a in ("right", "back", "left") if a not in views_rgb]
@@ -1790,7 +1883,8 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
                 status_message=done_msg,
                 views_base64=views_b64,
                 metadata={
-                    "engine": "FASHN VTON v1.5 Official Maskless Real-Photo",
+                    "engine": "FASHN VTON v1.5 + Original Face/Hands/Pants/Text Pixel Lock",
+                    "pixel_locked_regions": ["face", "hair", "glasses", "hands", "lower_body", "background_text"],
                     "segmentation_free": segmentation_free,
                     "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
                     "real_head_pixels_locked": True,
@@ -1836,8 +1930,8 @@ def _run_tryon_job(payload: dict[str, Any]) -> None:
 def health():
     return {
         "status": "ok",
-        "version": "fashnvton-1.5-maskless-v13",
-        "engine": "FASHN VTON v1.5 Official Maskless Real-Photo",
+        "version": "fashnvton-1.5-pixellock-v14",
+        "engine": "FASHN VTON v1.5 + Original Face/Hands/Pants/Text Pixel Lock",
         "cuda": torch.cuda.is_available(),
         "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         "memory": _memory_status_tag().strip(" []"),

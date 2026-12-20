@@ -814,3 +814,60 @@ def test_strip_black_screenshot_bars_and_stomach_hem_crop():
     assert cropped.shape[0] <= 732
     assert cropped.shape[0] >= 560
     assert float(np.mean(cropped[-2, 288])) >= 235.0
+
+
+def test_restore_preserved_regions_locks_face_hands_pants_and_wall_text():
+    """Regression for session 965f796a: face, hair, fair hands, black sweatpants & wall sign text MUST stay intact."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("colab_tryon_server", AI_WORKER_DIR / "colab_tryon_server.py")
+    assert spec and spec.loader
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except ModuleNotFoundError as exc:
+        assert exc.name in {"torch", "diffusers", "transformers"}
+        return
+
+    # Build synthetic girl portrait matching media_1797735432564_4bd932c6.jpg
+    orig = np.full((600, 450, 3), (215, 198, 165), dtype=np.uint8)  # Beige wall
+    orig[100:260, 310:420] = (20, 20, 22)    # Crisp wall sign board text block
+    orig[90:150, 150:260] = (28, 28, 30)     # Hair
+    orig[150:240, 160:250] = (235, 205, 180) # Fair face
+    orig[250:440, 130:280] = (235, 228, 215) # Original cream sweater
+    orig[440:600, 140:270] = (22, 22, 26)    # Original black sweatpants
+    orig[430:560, 100:132] = (232, 198, 175) # Left fair hand/wrist
+    orig[430:560, 278:310] = (232, 198, 175) # Right fair hand/wrist
+
+    # Simulate corrupted FASHN VTON v1.5 maskless output (965f796a failures!)
+    vton = orig.copy()
+    vton[100:260, 310:420] = (145, 145, 145) # Garbled wall sign text!
+    vton[150:240, 160:250] = (180, 135, 110) # Altered face!
+    vton[250:590, 125:285] = (248, 248, 250) # White shirt dragged over black sweatpants!
+    vton[430:560, 100:132] = (95, 62, 48)    # Darkened left hand!
+    vton[430:560, 278:310] = (95, 62, 48)    # Darkened right hand!
+
+    seg_orig = np.zeros((600, 450), dtype=np.uint8)
+    seg_orig[90:150, 150:260] = 2
+    seg_orig[150:240, 160:250] = 11
+    seg_orig[250:440, 130:280] = 4
+    seg_orig[440:600, 140:270] = 6
+    seg_orig[430:560, 100:132] = 14
+    seg_orig[430:560, 278:310] = 15
+
+    seg_vton = seg_orig.copy()
+    seg_vton[250:590, 125:285] = 4  # VTON claims shirt extends all the way down over pants!
+
+    calls = {"n": 0}
+    def _mock_seg(_img):
+        calls["n"] += 1
+        return seg_orig if calls["n"] == 1 else seg_vton
+
+    fixed = mod._restore_preserved_regions(orig, vton, category="upper_body", seg_fn=_mock_seg)
+    assert np.allclose(fixed[195, 205], (235, 205, 180), atol=2)  # Exact fair face preserved!
+    assert np.allclose(fixed[120, 205], (28, 28, 30), atol=2)     # Exact hair preserved!
+    assert np.allclose(fixed[180, 365], (20, 20, 22), atol=2)     # Exact crisp wall sign text preserved!
+    assert np.allclose(fixed[520, 205], (22, 22, 26), atol=2)     # Original black sweatpants preserved (no dress!)!
+    assert np.allclose(fixed[520, 116], (232, 198, 175), atol=2)  # Left fair hand preserved!
+    assert np.allclose(fixed[520, 294], (232, 198, 175), atol=2)  # Right fair hand preserved!
+    assert np.allclose(fixed[340, 205], (248, 248, 250), atol=2)  # NEW white shirt kept cleanly on chest!
