@@ -330,18 +330,324 @@ class _DetectionsBoxesAdapter:
         return _DetectionsBoxesAdapter(self.xyxy[mask], self.conf[mask], self.cls[mask])
 
 
-class _ByteTrackWrapper:
-    """Uses supervision.ByteTrack if present, otherwise ultralytics BYTETracker."""
+class _AppearanceEncoder:
+    """Extracts person appearance embeddings for BoT-SORT anti-swap Re-ID.
 
-    def __init__(self, frame_rate: int = 4) -> None:
+    Uses the shared OpenVINO OSNet-AIN (`person-reidentification-retail-0288`)
+    256-D model fused with a fast 48-D spatial HSV torso+lower descriptor when
+    OSNet is available, and falls back cleanly to the 48-D spatial HSV
+    descriptor when offline or in unit tests without model weights.
+    """
+
+    HSV_DIM = 48
+    OSNET_DIM = 256
+
+    def __init__(self, model_cache_dir: Optional[Any] = None) -> None:
+        self._model_cache_dir = model_cache_dir
+        self._reid_checked = False
+        self._reid_model: Any = None
+
+    def _get_reid_model(self) -> Any:
+        if self._reid_checked:
+            return self._reid_model
+        self._reid_checked = True
+        try:
+            from pathlib import Path
+            from . import face_attendance as _fa
+
+            if self._model_cache_dir is not None:
+                self._reid_model = _fa._get_shared_reid_extractor(Path(self._model_cache_dir))
+            else:
+                # Reuse already-loaded singleton in memory without triggering network downloads in tests
+                self._reid_model = getattr(_fa, "_SHARED_REID", None)
+        except Exception:
+            self._reid_model = None
+        return self._reid_model
+
+    @classmethod
+    def _extract_hsv_spatial(cls, crop_bgr: np.ndarray) -> Optional[np.ndarray]:
+        ch, cw = crop_bgr.shape[:2]
+        if ch < 16 or cw < 12:
+            return None
+        hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+
+        def _region_desc(y0_f: float, y1_f: float, x0_f: float, x1_f: float) -> np.ndarray:
+            ry0 = max(0, int(round(ch * y0_f)))
+            ry1 = min(ch, max(ry0 + 2, int(round(ch * y1_f))))
+            rx0 = max(0, int(round(cw * x0_f)))
+            rx1 = min(cw, max(rx0 + 2, int(round(cw * x1_f))))
+            patch = hsv[ry0:ry1, rx0:rx1]
+            n_px = float(max(1, patch.shape[0] * patch.shape[1]))
+            sat_mask = (patch[:, :, 1] >= 28).astype(np.uint8) * 255
+            h_hist = cv2.calcHist([patch], [0], sat_mask, [12], [0, 180]).reshape(-1) / n_px
+            s_hist = cv2.calcHist([patch], [1], None, [6], [0, 256]).reshape(-1) / n_px
+            v_hist = cv2.calcHist([patch], [2], None, [6], [0, 256]).reshape(-1) / n_px
+            return np.concatenate([1.5 * h_hist, 0.8 * s_hist, 0.8 * v_hist]).astype(np.float32)
+
+        # Center-weighted upper torso (12%..55%) + lower body (55%..90%) avoids adjacent crossing overlap
+        upper = _region_desc(0.12, 0.55, 0.18, 0.82)
+        lower = _region_desc(0.55, 0.90, 0.20, 0.80) * 0.7
+        vec = np.concatenate([upper, lower]).astype(np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm <= 1e-6:
+            return None
+        return (vec / norm).astype(np.float32)
+
+    def __call__(self, img: np.ndarray, bboxes: np.ndarray) -> list[Optional[np.ndarray]]:
+        if img is None or img.size == 0 or bboxes is None or len(bboxes) == 0:
+            return [None for _ in range(0 if bboxes is None else len(bboxes))]
+        img_h, img_w = img.shape[:2]
+        reid = self._get_reid_model()
+        feats: list[Optional[np.ndarray]] = []
+        for row in bboxes:
+            cx, cy, w, h = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+            x1 = max(0, int(round(cx - w * 0.5)))
+            y1 = max(0, int(round(cy - h * 0.5)))
+            x2 = min(img_w, int(round(cx + w * 0.5)))
+            y2 = min(img_h, int(round(cy + h * 0.5)))
+            if (x2 - x1) < 12 or (y2 - y1) < 16:
+                feats.append(None)
+                continue
+            hsv_vec = self._extract_hsv_spatial(img[y1:y2, x1:x2])
+            if reid is not None:
+                osnet_vec = reid.extract(
+                    img,
+                    (x1 / max(1, img_w), y1 / max(1, img_h), x2 / max(1, img_w), y2 / max(1, img_h)),
+                )
+                if osnet_vec is None or hsv_vec is None:
+                    feats.append(None)
+                    continue
+                fused = np.concatenate([0.85 * osnet_vec, 0.52 * hsv_vec]).astype(np.float32)
+                norm = float(np.linalg.norm(fused))
+                feats.append((fused / norm).astype(np.float32) if norm > 1e-6 else None)
+            else:
+                feats.append(hsv_vec)
+        return feats
+
+
+def _build_appearance_botsort_class():
+    """Lazily construct the appearance-gated BoT-SORT subclass over Ultralytics BOTSORT."""
+    from ultralytics.trackers.bot_sort import BOTSORT, BOTrack
+    from ultralytics.trackers.basetrack import TrackState
+    from ultralytics.trackers.utils import matching
+
+    class _AppearanceBotSort(BOTSORT):
+        """BoT-SORT with hard appearance anti-swap gating and crowd-overlap template freeze.
+
+        Stock BOTSORT uses `np.minimum(iou_dists, emb_dists)`, which lets high IoU
+        during a crossing override a completely mismatched person's appearance and swap
+        track IDs. This subclass:
+        1. Blocks mismatched appearance pairs (`cos_dist > max_cos_dist`) even at high IoU.
+        2. Fuses IoU + appearance distance (`0.45 * iou + 0.55 * cos_dist`) for valid pairs.
+        3. Rescues recently occluded/crossed tracks when appearance is a strong match
+           (`cos_dist <= 0.28`) within a reasonable local spatial radius.
+        4. Freezes `smooth_feat` during heavy crowd overlap (`IoU >= 0.38`) so a crossing
+           coworker's clothing never bleeds into a track's clean appearance template.
+        """
+
+        def __init__(self, args: Any, appearance_encoder: _AppearanceEncoder) -> None:
+            # Avoid Ultralytics auto-downloading a YOLO ReID model during super().__init__
+            orig_with_reid = bool(getattr(args, "with_reid", True))
+            args.with_reid = False
+            super().__init__(args)
+            self.args.with_reid = orig_with_reid
+            self.encoder = appearance_encoder if orig_with_reid else None
+            self.max_cos_dist = float(getattr(args, "max_cos_dist", 0.48))
+            self.rescue_cos_dist = float(getattr(args, "rescue_cos_dist", 0.28))
+
+        def get_dists(self, tracks: list[BOTrack], detections: list[BOTrack]) -> np.ndarray:
+            iou_dists = matching.iou_distance(tracks, detections)
+            if iou_dists.size == 0:
+                return iou_dists
+
+            base_dists = matching.fuse_score(iou_dists.copy(), detections) if self.args.fuse_score else iou_dists.copy()
+            if not (self.args.with_reid and self.encoder is not None):
+                return base_dists
+
+            raw_cos = matching.embedding_distance(tracks, detections)
+            valid_mask = raw_cos < 1.99
+            if not np.any(valid_mask):
+                return base_dists
+
+            cos_dist = np.clip(raw_cos, 0.0, 1.0)
+            out = base_dists.copy()
+
+            # Compute normalized center distance for safe post-crossing occlusion rescue
+            t_boxes = np.asarray([t.tlwh for t in tracks], dtype=np.float32)
+            d_boxes = np.asarray([d.tlwh for d in detections], dtype=np.float32)
+            t_cx = t_boxes[:, 0:1] + t_boxes[:, 2:3] * 0.5
+            t_cy = t_boxes[:, 1:2] + t_boxes[:, 3:4] * 0.5
+            d_cx = d_boxes[None, :, 0] + d_boxes[None, :, 2] * 0.5
+            d_cy = d_boxes[None, :, 1] + d_boxes[None, :, 3] * 0.5
+            scale = np.maximum(
+                32.0,
+                np.maximum(
+                    np.maximum(t_boxes[:, 2:3], t_boxes[:, 3:4]),
+                    np.maximum(d_boxes[None, :, 2], d_boxes[None, :, 3]),
+                ),
+            )
+            norm_center_dist = np.hypot(t_cx - d_cx, t_cy - d_cy) / scale
+
+            # Plausible pairs: combine motion IoU + appearance cosine distance
+            plausible = valid_mask & (cos_dist <= self.max_cos_dist)
+            fused = 0.45 * base_dists + 0.55 * cos_dist
+            out = np.where(plausible, fused, out)
+
+            # Spatial proximity gate for non-rescue matches
+            too_far = plausible & (iou_dists > (1.0 - self.proximity_thresh))
+            out = np.where(too_far, 1.0, out)
+
+            # Post-crossing / occlusion appearance rescue (strong appearance match within 2.6x body scale)
+            rescue = valid_mask & (cos_dist <= self.rescue_cos_dist) & (norm_center_dist <= 2.6)
+            rescue_cost = np.minimum(0.78, cos_dist + 0.16 * norm_center_dist)
+            out = np.where(rescue, np.minimum(out, rescue_cost), out)
+
+            # Hard Anti-Swap Gate: strongly mismatched appearance NEVER steals a track even at 100% IoU
+            mismatch = valid_mask & (cos_dist > self.max_cos_dist)
+            out = np.where(mismatch, 1.0, out)
+            return out
+
+        def _second_association(
+            self,
+            strack_pool: list[BOTrack],
+            u_track: list[int],
+            detections_second: list[BOTrack],
+            activated: list[BOTrack],
+            refind: list[BOTrack],
+            lost: list[BOTrack],
+        ) -> None:
+            r_tracked_stracks = [strack_pool[i] for i in u_track if strack_pool[i].state == TrackState.Tracked]
+            if r_tracked_stracks and detections_second:
+                dists = matching.iou_distance(r_tracked_stracks, detections_second)
+                if self.args.with_reid and self.encoder is not None:
+                    raw_cos = matching.embedding_distance(r_tracked_stracks, detections_second)
+                    mismatch = (raw_cos < 1.99) & (np.clip(raw_cos, 0.0, 1.0) > self.max_cos_dist)
+                    dists = np.where(mismatch, 1.0, dists)
+                matches, u_track_rem, _ = matching.linear_assignment(dists, thresh=0.5)
+                self._apply_matches(matches, r_tracked_stracks, detections_second, activated, refind)
+            else:
+                u_track_rem = list(range(len(r_tracked_stracks)))
+
+            for it in u_track_rem:
+                track = r_tracked_stracks[it]
+                track.mark_lost()
+                lost.append(track)
+
+        def _apply_matches(
+            self,
+            matches: list[list[int]] | np.ndarray,
+            pool: list[BOTrack],
+            detections: list[BOTrack],
+            activated: list[BOTrack],
+            refind: list[BOTrack],
+        ) -> None:
+            crowded = [False] * len(detections)
+            if len(detections) >= 2:
+                det_iou_dist = matching.iou_distance(detections, detections)
+                det_iou = 1.0 - det_iou_dist
+                np.fill_diagonal(det_iou, 0.0)
+                for j in range(len(detections)):
+                    if float(np.max(det_iou[j])) >= 0.38:
+                        crowded[j] = True
+
+            for itracked, idet in matches:
+                track = pool[itracked]
+                det = detections[idet]
+                prev_smooth = track.smooth_feat.copy() if getattr(track, "smooth_feat", None) is not None else None
+                self._apply_match(track, det, activated, refind)
+                if crowded[idet] and prev_smooth is not None:
+                    track.smooth_feat = prev_smooth
+
+        def update(
+            self,
+            results: Any,
+            img: np.ndarray | None = None,
+            feats: np.ndarray | None = None,
+            **kwargs: Any,
+        ) -> np.ndarray:
+            # Snapshot activated tracks before update so IoU-only `remove_duplicate_stracks`
+            # never deletes an occluded person who has a distinct appearance from the foreground person.
+            pre_candidates = [
+                t for t in (*self.tracked_stracks, *self.lost_stracks) if getattr(t, "is_activated", False)
+            ]
+            out = super().update(results, img=img, feats=feats, **kwargs)
+            if not pre_candidates or not (self.args.with_reid and self.encoder is not None):
+                return out
+
+            live_ids = {t.track_id for t in self.tracked_stracks} | {t.track_id for t in self.lost_stracks}
+            removed_now_ids = {t.track_id for t in getattr(self, "removed_stracks_frame", [])}
+            for cand in pre_candidates:
+                if cand.track_id in live_ids or cand.track_id in removed_now_ids:
+                    continue
+                if cand.state == TrackState.Removed:
+                    continue
+                if getattr(cand, "smooth_feat", None) is None:
+                    continue
+                # Only treat as a true duplicate if an active track BOTH overlaps it AND looks like the same person
+                is_true_duplicate = False
+                for active in self.tracked_stracks:
+                    if getattr(active, "smooth_feat", None) is None:
+                        continue
+                    cos_sim = float(np.dot(cand.smooth_feat, active.smooth_feat)) / max(
+                        1e-6,
+                        float(np.linalg.norm(cand.smooth_feat) * np.linalg.norm(active.smooth_feat)),
+                    )
+                    if (1.0 - cos_sim) <= 0.35:
+                        is_true_duplicate = True
+                        break
+                if not is_true_duplicate:
+                    cand.mark_lost()
+                    self.lost_stracks.append(cand)
+                    live_ids.add(cand.track_id)
+            return out
+
+    return _AppearanceBotSort
+
+
+class _ByteTrackWrapper:
+    """Industry-standard BoT-SORT + OSNet-AIN Appearance-Gated Tracker (ByteTrack fallback).
+
+    Preserves the `_ByteTrackWrapper` interface (`update_frame_rate`,
+    `update_with_detections`) so all existing callers and unit tests stay 100%
+    compatible while preventing crossing ID swaps when `frame_bgr` is provided.
+    """
+
+    def __init__(self, frame_rate: int = 4, model_cache_dir: Optional[Any] = None) -> None:
         self._frame_rate = max(1, int(round(frame_rate)))
+        self._model_cache_dir = model_cache_dir
+        self._encoder = _AppearanceEncoder(model_cache_dir=model_cache_dir)
         self._sv_tracker = None
         self._ul_tracker = None
+        self.tracker_backend = "botsort_reid"
         self._init_tracker(self._frame_rate)
 
     def _init_tracker(self, frame_rate: int) -> None:
         # Scale buffer for 16-20 FPS live inference so brief occlusions (~15-20s) never reset track IDs
         buf_frames = max(120, int(round(max(frame_rate, 16) * 20.0)))
+        try:
+            botsort_cls = _build_appearance_botsort_class()
+            args = SimpleNamespace(
+                track_high_thresh=0.18,
+                track_low_thresh=0.10,
+                new_track_thresh=0.18,
+                track_buffer=buf_frames,
+                match_thresh=0.85,
+                fuse_score=True,
+                gmc_method="none",
+                proximity_thresh=0.20,
+                appearance_thresh=0.52,
+                max_cos_dist=0.48,
+                rescue_cos_dist=0.28,
+                with_reid=True,
+                model="osnet_external",
+            )
+            self._sv_tracker = None
+            self._ul_tracker = botsort_cls(args, self._encoder)
+            self.tracker_backend = "botsort_reid"
+            return
+        except Exception:
+            pass
+
         if hasattr(sv, "ByteTrack"):
             self._sv_tracker = sv.ByteTrack(
                 track_activation_threshold=0.18,
@@ -350,6 +656,7 @@ class _ByteTrackWrapper:
                 frame_rate=frame_rate,
             )
             self._ul_tracker = None
+            self.tracker_backend = "sv_bytetrack"
         else:
             from ultralytics.trackers.byte_tracker import BYTETracker
 
@@ -363,6 +670,7 @@ class _ByteTrackWrapper:
             )
             self._sv_tracker = None
             self._ul_tracker = BYTETracker(args)
+            self.tracker_backend = "ul_bytetrack"
 
     def update_frame_rate(self, target_fps: float) -> None:
         fps_int = max(1, int(round(target_fps)))
@@ -370,7 +678,11 @@ class _ByteTrackWrapper:
             self._frame_rate = fps_int
             self._init_tracker(fps_int)
 
-    def update_with_detections(self, dets: sv.Detections) -> sv.Detections:
+    def update_with_detections(
+        self,
+        dets: sv.Detections,
+        frame_bgr: Optional[np.ndarray] = None,
+    ) -> sv.Detections:
         if self._sv_tracker is not None:
             return self._sv_tracker.update_with_detections(dets)
         assert self._ul_tracker is not None
@@ -381,7 +693,7 @@ class _ByteTrackWrapper:
             conf=(dets.confidence if dets.confidence is not None else np.ones(len(dets))).astype(np.float32),
             cls=(dets.class_id if dets.class_id is not None else np.zeros(len(dets))).astype(np.float32),
         )
-        tracks_out = self._ul_tracker.update(adapter)
+        tracks_out = self._ul_tracker.update(adapter, img=frame_bgr)
         if tracks_out is None or len(tracks_out) == 0:
             empty = sv.Detections.empty()
             empty.tracker_id = np.empty((0,), dtype=int)
@@ -398,9 +710,14 @@ class _ByteTrackWrapper:
 class CameraZoneAnalyzer:
     """Evaluates tracked persons, sitting posture, STAFF behavior, hand-raises, and dishware."""
 
-    def __init__(self, camera_id: int, action_onnx_path: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        camera_id: int,
+        action_onnx_path: Optional[str] = None,
+        model_cache_dir: Optional[Any] = None,
+    ) -> None:
         self.camera_id = camera_id
-        self.byte_tracker = _ByteTrackWrapper()
+        self.byte_tracker = _ByteTrackWrapper(model_cache_dir=model_cache_dir)
         self.tracks: dict[int, TrackHistory] = {}
         self.zones: list[ZoneConfig] = []
         self._polygon_cache_dims: Optional[tuple[int, int]] = None
@@ -1276,6 +1593,7 @@ class CameraZoneAnalyzer:
         ] = None,
         extra_phone_boxes: Optional[list[tuple[float, float, float, float, float]]] = None,
         vlm_activities: Optional[dict[int, dict[str, Any]]] = None,
+        frame_bgr: Optional[np.ndarray] = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Run tracking, anti-false-positive rules, object intelligence, and dishware counts for all zones."""
         now = now if now is not None else time.monotonic()
@@ -1834,7 +2152,7 @@ class CameraZoneAnalyzer:
         tracked_persons: list[tuple[int, np.ndarray, Optional[np.ndarray]]] = []
         person_det_conf: dict[int, float] = {}
         if len(fused_sv) > 0:
-            tracked = self.byte_tracker.update_with_detections(fused_sv)
+            tracked = self.byte_tracker.update_with_detections(fused_sv, frame_bgr=frame_bgr)
             matched_kps = _match_keypoints_to_tracks(
                 tracked.xyxy, filtered_pose_boxes, filtered_pose_kps
             )

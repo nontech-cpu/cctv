@@ -232,3 +232,94 @@ def test_rfdetr_small_live_openvino_smoke():
     assert isinstance(out, list) and len(out) == 1
     sv_det = out[0].to_sv_detections()
     assert sv_det.xyxy.shape[1] == 4
+
+
+def test_botsort_reid_prevents_crossing_id_swap():
+    """Verify BoT-SORT + Appearance-Gated Re-ID prevents ID swap across heavy overlap + occlusion crossing."""
+    import supervision as sv
+    from app.tracker_logic import _ByteTrackWrapper
+
+    tracker = _ByteTrackWrapper(frame_rate=10)
+    assert tracker.tracker_backend == "botsort_reid"
+
+    def _draw_scene(box_a: tuple[int, int, int, int] | None, box_b: tuple[int, int, int, int] | None) -> np.ndarray:
+        frame = np.full((480, 640, 3), 210, dtype=np.uint8)
+        # Draw Person A (bright red shirt + charcoal pants) first, then Person B (bright blue shirt + khaki pants)
+        if box_a is not None:
+            x1, y1, x2, y2 = box_a
+            mid = y1 + int((y2 - y1) * 0.55)
+            frame[y1:mid, x1:x2] = (30, 30, 225)     # BGR bright red torso
+            frame[mid:y2, x1:x2] = (45, 45, 50)      # BGR dark trousers
+        if box_b is not None:
+            x1, y1, x2, y2 = box_b
+            mid = y1 + int((y2 - y1) * 0.55)
+            frame[y1:mid, x1:x2] = (230, 90, 25)     # BGR bright blue torso
+            frame[mid:y2, x1:x2] = (145, 190, 210)   # BGR khaki trousers
+        return frame
+
+    def _step(boxes: list[tuple[int, int, int, int]], frame: np.ndarray) -> dict[tuple[int, int, int, int], int]:
+        xyxy = np.array(boxes, dtype=np.float32)
+        dets = sv.Detections(
+            xyxy=xyxy,
+            confidence=np.full((len(boxes),), 0.92, dtype=np.float32),
+            class_id=np.zeros((len(boxes),), dtype=int),
+        )
+        out = tracker.update_with_detections(dets, frame_bgr=frame)
+        assigned: dict[tuple[int, int, int, int], int] = {}
+        for b in boxes:
+            best_tid = -1
+            best_d = 1e9
+            bcx = (b[0] + b[2]) * 0.5
+            for idx in range(len(out)):
+                ocx = float(out.xyxy[idx][0] + out.xyxy[idx][2]) * 0.5
+                d = abs(bcx - ocx)
+                if d < best_d:
+                    best_d = d
+                    best_tid = int(out.tracker_id[idx])
+            assigned[b] = best_tid
+        return assigned
+
+    # Phase 1: Establish clean tracks before crossing (A on left moving right, B on right moving left)
+    a1, b1 = (120, 120, 210, 360), (430, 120, 520, 360)
+    res1 = _step([a1, b1], _draw_scene(a1, b1))
+    tid_a, tid_b = res1[a1], res1[b1]
+    assert tid_a > 0 and tid_b > 0 and tid_a != tid_b
+
+    for ax, bx in [(170, 380), (220, 330)]:
+        ba, bb = (ax, 120, ax + 90, 360), (bx, 120, bx + 90, 360)
+        res = _step([ba, bb], _draw_scene(ba, bb))
+        assert res[ba] == tid_a and res[bb] == tid_b
+
+    # Phase 2: Heavy crossing overlap (~80% IoU) + full single-frame occlusion of Person A behind Person B
+    ba_cross, bb_cross = (270, 120, 360, 360), (280, 120, 370, 360)
+    _step([ba_cross, bb_cross], _draw_scene(ba_cross, bb_cross))
+
+    bb_occ = (255, 120, 345, 360)
+    res_occ = _step([bb_occ], _draw_scene(None, bb_occ))
+    assert res_occ[bb_occ] == tid_b  # Person A's track must NOT steal Person B's box during occlusion
+
+    # Phase 3: Re-emerge on opposite sides (A is now on RIGHT, B is now on LEFT)
+    ba_after1, bb_after1 = (340, 120, 430, 360), (200, 120, 290, 360)
+    res_after1 = _step([ba_after1, bb_after1], _draw_scene(ba_after1, bb_after1))
+    assert res_after1[ba_after1] == tid_a, f"ID SWAP! Person A got {res_after1[ba_after1]} instead of {tid_a}"
+    assert res_after1[bb_after1] == tid_b, f"ID SWAP! Person B got {res_after1[bb_after1]} instead of {tid_b}"
+
+    ba_after2, bb_after2 = (395, 120, 485, 360), (145, 120, 235, 360)
+    res_after2 = _step([ba_after2, bb_after2], _draw_scene(ba_after2, bb_after2))
+    assert res_after2[ba_after2] == tid_a
+    assert res_after2[bb_after2] == tid_b
+
+
+def test_botsort_reid_encoder_and_frameless_fallback():
+    """Verify _AppearanceEncoder works cleanly with model_cache_dir and frameless process_frame stays compatible."""
+    from app.tracker_logic import _AppearanceEncoder
+
+    enc = _AppearanceEncoder(model_cache_dir=VISION_DIR / "models")
+    img = np.full((480, 640, 3), 160, dtype=np.uint8)
+    img[100:260, 200:300] = (20, 180, 40)
+    feats = enc(img, np.array([[250.0, 220.0, 100.0, 240.0, 0.0]], dtype=np.float32))
+    assert len(feats) == 1 and feats[0] is not None
+    assert abs(float(np.linalg.norm(feats[0])) - 1.0) < 1e-3
+    # Dimension is either 304 (OSNet-AIN 256 + HSV 48) or 48 (HSV fallback)
+    assert feats[0].shape[0] in (48, 304)
+

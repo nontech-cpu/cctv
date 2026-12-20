@@ -280,7 +280,10 @@ class VisionEngineService:
                     )
                     stream.start()
                     self.streams[cid] = stream
-                    self.analyzers[cid] = CameraZoneAnalyzer(camera_id=cid)
+                    self.analyzers[cid] = CameraZoneAnalyzer(
+                        camera_id=cid,
+                        model_cache_dir=self.model_manager.model_cache_dir,
+                    )
                     matcher = FaceAttendanceMatcher(model_cache_dir=self.model_manager.model_cache_dir)
                     if self._enrolled_employees_cache:
                         matcher.reload_employees(self._enrolled_employees_cache)
@@ -1085,6 +1088,7 @@ class VisionEngineService:
                     phone_roi_fn=_hand_phone_roi_lookup if (det_res is not None and thresholds.enable_hand_phone_roi) else None,
                     extra_phone_boxes=extra_wrist_phones,
                     vlm_activities=prev_vlm_acts,
+                    frame_bgr=inf_frame,
                 )
 
                 # Submit next round-robin person crop to async VLM worker (strictly 1 person in-flight/cam)
