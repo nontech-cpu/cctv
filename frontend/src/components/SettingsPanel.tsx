@@ -97,6 +97,22 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
         clutter_alert_seconds: form.clutter_alert_seconds,
         clutter_confidence: form.clutter_confidence,
         clutter_scan_interval_seconds: form.clutter_scan_interval_seconds,
+        object_detect_model: form.object_detect_model,
+        object_detect_imgsz: form.object_detect_imgsz,
+        object_detect_interval_seconds: form.object_detect_interval_seconds,
+        phone_confidence: form.phone_confidence,
+        enable_hand_phone_roi: form.enable_hand_phone_roi,
+        show_object_boxes: form.show_object_boxes,
+        phone_hold_grace_seconds: form.phone_hold_grace_seconds,
+        overlay_font_scale: form.overlay_font_scale,
+        enable_vlm_activity: form.enable_vlm_activity,
+        vlm_backend: form.vlm_backend,
+        vlm_model_id: form.vlm_model_id,
+        vlm_api_base_url: form.vlm_api_base_url,
+        vlm_api_key: form.vlm_api_key,
+        vlm_interval_seconds: form.vlm_interval_seconds,
+        vlm_ttl_seconds: form.vlm_ttl_seconds,
+        vlm_min_confidence: form.vlm_min_confidence,
       });
       setForm(updated);
       setStatusMsg(
@@ -647,25 +663,28 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                       Object Detection Model
                     </label>
                     <select
-                      value={form.object_detect_model || "yolo11m"}
+                      value={form.object_detect_model || "rfdetr-small"}
                       onChange={(e) =>
                         setForm((prev) =>
                           prev
                             ? {
                                 ...prev,
-                                object_detect_model: e.target.value as "yolo11m" | "yolo11s" | "yolo11n",
+                                object_detect_model: e.target.value as SystemSettings["object_detect_model"],
                               }
                             : prev
                         )
                       }
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
                     >
-                      <option value="yolo11m">YOLO11m (Best Phone/Monitor/Laptop Precision — Recommended)</option>
-                      <option value="yolo11s">YOLO11s (Balanced Speed &amp; Accuracy)</option>
-                      <option value="yolo11n">YOLO11n (Ultra-Light Low-End CPU)</option>
+                      <option value="rfdetr-small">RF-DETR Small (DINOv2 · 53.0 mAP · Recommended)</option>
+                      <option value="rfdetr-nano">RF-DETR Nano (DINOv2 · 48.4 mAP · Fast CPU)</option>
+                      <option value="rfdetr-medium">RF-DETR Medium (DINOv2 · 54.8 mAP · Max Accuracy)</option>
+                      <option value="yolo11m">YOLO11m (Legacy CNN Detector)</option>
+                      <option value="yolo11s">YOLO11s (Legacy Balanced CNN)</option>
+                      <option value="yolo11n">YOLO11n (Legacy Ultra-Light CNN)</option>
                     </select>
                     <p className="text-[11px] text-slate-500">
-                      Auto-exports to OpenVINO IR on Intel/AMD CPUs and FP16 on NVIDIA GPUs
+                      RF-DETR uses NMS-free DINOv2 global attention &amp; auto-exports to Intel OpenVINO IR on CPU
                     </p>
                   </div>
                   {numField(
@@ -760,6 +779,130 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                         Uses YOLOE open-vocabulary garment recognition with person-wearer exclusion
                       </span>
                     </label>
+                  </div>
+
+                  {/* Layer 3 — Semantic VLM Activity & Desk Clutter Engine */}
+                  <div className="space-y-3 rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-3.5 sm:col-span-2">
+                    <div className="flex items-start gap-2.5">
+                      <input
+                        id="vlm-activity-toggle"
+                        type="checkbox"
+                        checked={Boolean(form.enable_vlm_activity)}
+                        onChange={(e) =>
+                          setForm((prev) =>
+                            prev ? { ...prev, enable_vlm_activity: e.target.checked } : prev
+                          )
+                        }
+                        className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <label htmlFor="vlm-activity-toggle" className="cursor-pointer">
+                        <span className="block text-xs font-semibold text-indigo-200">
+                          Semantic VLM Activity Engine (Async Zero-Lag Behavior Intelligence)
+                        </span>
+                        <span className="block text-[11px] text-slate-400">
+                          Accurately distinguishes Using Phone in front of open Laptop, Talking, Working, Eating &amp; Desk Clothes Clutter without hardcoded rules.
+                        </span>
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <label className="block text-xs font-medium text-slate-200">
+                          VLM Backend
+                        </label>
+                        <select
+                          value={form.vlm_backend || "openvino_local"}
+                          onChange={(e) =>
+                            setForm((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    vlm_backend: e.target.value as SystemSettings["vlm_backend"],
+                                  }
+                                : prev
+                            )
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                        >
+                          <option value="openvino_local">Local OpenVINO CPU (Qwen2.5-VL-3B INT4 — Free)</option>
+                          <option value="openai_compatible">OpenAI-Compatible Endpoint (Ollama / Cloud API)</option>
+                          <option value="off">Off (Use RF-DETR + Pose Only)</option>
+                        </select>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="block text-xs font-medium text-slate-200">
+                          VLM Model ID
+                        </label>
+                        <input
+                          type="text"
+                          value={form.vlm_model_id || ""}
+                          onChange={(e) =>
+                            setForm((prev) =>
+                              prev ? { ...prev, vlm_model_id: e.target.value } : prev
+                            )
+                          }
+                          placeholder="llmware/Qwen2.5-VL-3B-Instruct-ov-int4"
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                        />
+                      </div>
+
+                      {form.vlm_backend === "openai_compatible" && (
+                        <>
+                          <div className="space-y-1">
+                            <label className="block text-xs font-medium text-slate-200">
+                              VLM API Base URL
+                            </label>
+                            <input
+                              type="text"
+                              value={form.vlm_api_base_url || ""}
+                              onChange={(e) =>
+                                setForm((prev) =>
+                                  prev ? { ...prev, vlm_api_base_url: e.target.value } : prev
+                                )
+                              }
+                              placeholder="http://localhost:11434/v1"
+                              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="block text-xs font-medium text-slate-200">
+                              VLM API Key (Optional for Ollama)
+                            </label>
+                            <input
+                              type="password"
+                              value={form.vlm_api_key || ""}
+                              onChange={(e) =>
+                                setForm((prev) =>
+                                  prev ? { ...prev, vlm_api_key: e.target.value } : prev
+                                )
+                              }
+                              placeholder="sk-..."
+                              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                            />
+                          </div>
+                        </>
+                      )}
+
+                      {numField(
+                        "VLM Scan Interval per Person (s)",
+                        "vlm_interval_seconds",
+                        "0.5",
+                        "Background round-robin refresh per tracked person (default 4.0s)"
+                      )}
+                      {numField(
+                        "VLM Verdict Hold TTL (s)",
+                        "vlm_ttl_seconds",
+                        "1",
+                        "How long a VLM activity verdict holds before falling back to pose (default 12s)"
+                      )}
+                      {numField(
+                        "VLM Minimum Confidence",
+                        "vlm_min_confidence",
+                        "0.05",
+                        "Minimum confidence required for VLM override (default 0.55)"
+                      )}
+                    </div>
                   </div>
                   <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2">
                     <input

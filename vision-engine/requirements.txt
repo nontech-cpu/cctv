@@ -1,5 +1,8 @@
 ultralytics>=8.3.0
+rfdetr>=1.5.0
 openvino>=2024.4.0
+openvino-genai>=2025.0.0
+huggingface-hub>=0.27.0
 supervision>=0.25.0
 lap>=0.5.12
 opencv-python>=4.10.0

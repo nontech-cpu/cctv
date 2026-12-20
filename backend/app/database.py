@@ -101,7 +101,7 @@ def _ensure_settings_columns() -> None:
         "clutter_alert_seconds": "ALTER TABLE system_settings ADD COLUMN clutter_alert_seconds FLOAT NOT NULL DEFAULT 600.0",
         "clutter_confidence": "ALTER TABLE system_settings ADD COLUMN clutter_confidence FLOAT NOT NULL DEFAULT 0.28",
         "clutter_scan_interval_seconds": "ALTER TABLE system_settings ADD COLUMN clutter_scan_interval_seconds FLOAT NOT NULL DEFAULT 12.0",
-        "object_detect_model": "ALTER TABLE system_settings ADD COLUMN object_detect_model VARCHAR(32) NOT NULL DEFAULT 'yolo11m'",
+        "object_detect_model": "ALTER TABLE system_settings ADD COLUMN object_detect_model VARCHAR(32) NOT NULL DEFAULT 'rfdetr-small'",
         "object_detect_imgsz": "ALTER TABLE system_settings ADD COLUMN object_detect_imgsz INTEGER NOT NULL DEFAULT 640",
         "object_detect_interval_seconds": "ALTER TABLE system_settings ADD COLUMN object_detect_interval_seconds FLOAT NOT NULL DEFAULT 1.25",
         "phone_confidence": "ALTER TABLE system_settings ADD COLUMN phone_confidence FLOAT NOT NULL DEFAULT 0.22",
@@ -110,11 +110,24 @@ def _ensure_settings_columns() -> None:
         "phone_hold_grace_seconds": "ALTER TABLE system_settings ADD COLUMN phone_hold_grace_seconds FLOAT NOT NULL DEFAULT 1.5",
         "overlay_font_scale": "ALTER TABLE system_settings ADD COLUMN overlay_font_scale FLOAT NOT NULL DEFAULT 1.0",
         "tryon_gpu_dispatch_url": "ALTER TABLE system_settings ADD COLUMN tryon_gpu_dispatch_url VARCHAR(512) NOT NULL DEFAULT ''",
+        "enable_vlm_activity": "ALTER TABLE system_settings ADD COLUMN enable_vlm_activity BOOLEAN NOT NULL DEFAULT 1",
+        "vlm_backend": "ALTER TABLE system_settings ADD COLUMN vlm_backend VARCHAR(32) NOT NULL DEFAULT 'openvino_local'",
+        "vlm_model_id": "ALTER TABLE system_settings ADD COLUMN vlm_model_id VARCHAR(160) NOT NULL DEFAULT 'llmware/Qwen2.5-VL-3B-Instruct-ov-int4'",
+        "vlm_api_base_url": "ALTER TABLE system_settings ADD COLUMN vlm_api_base_url VARCHAR(512) NOT NULL DEFAULT ''",
+        "vlm_api_key": "ALTER TABLE system_settings ADD COLUMN vlm_api_key VARCHAR(256) NOT NULL DEFAULT ''",
+        "vlm_interval_seconds": "ALTER TABLE system_settings ADD COLUMN vlm_interval_seconds FLOAT NOT NULL DEFAULT 4.0",
+        "vlm_ttl_seconds": "ALTER TABLE system_settings ADD COLUMN vlm_ttl_seconds FLOAT NOT NULL DEFAULT 12.0",
+        "vlm_min_confidence": "ALTER TABLE system_settings ADD COLUMN vlm_min_confidence FLOAT NOT NULL DEFAULT 0.55",
     }
+    first_vlm_upgrade = "enable_vlm_activity" not in existing
     with engine.begin() as conn:
         for col_name, ddl in migrations.items():
             if col_name not in existing:
                 conn.execute(text(ddl))
+        if first_vlm_upgrade:
+            conn.execute(
+                text("UPDATE system_settings SET object_detect_model = 'rfdetr-small' WHERE object_detect_model = 'yolo11m'")
+            )
 
         # Upgrade legacy factory defaults so ceiling-camera pose & hand-raise calibration takes effect cleanly
         conn.execute(

@@ -81,7 +81,7 @@ class SystemSettings(Base):
     clutter_alert_seconds: Mapped[float] = mapped_column(Float, default=600.0, nullable=False)
     clutter_confidence: Mapped[float] = mapped_column(Float, default=0.28, nullable=False)
     clutter_scan_interval_seconds: Mapped[float] = mapped_column(Float, default=12.0, nullable=False)
-    object_detect_model: Mapped[str] = mapped_column(String(32), default="yolo11m", nullable=False)
+    object_detect_model: Mapped[str] = mapped_column(String(32), default="rfdetr-small", nullable=False)
     object_detect_imgsz: Mapped[int] = mapped_column(Integer, default=640, nullable=False)
     object_detect_interval_seconds: Mapped[float] = mapped_column(Float, default=1.25, nullable=False)
     phone_confidence: Mapped[float] = mapped_column(Float, default=0.22, nullable=False)
@@ -89,6 +89,16 @@ class SystemSettings(Base):
     show_object_boxes: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     phone_hold_grace_seconds: Mapped[float] = mapped_column(Float, default=1.5, nullable=False)
     overlay_font_scale: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    enable_vlm_activity: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    vlm_backend: Mapped[str] = mapped_column(String(32), default="openvino_local", nullable=False)
+    vlm_model_id: Mapped[str] = mapped_column(
+        String(160), default="llmware/Qwen2.5-VL-3B-Instruct-ov-int4", nullable=False
+    )
+    vlm_api_base_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    vlm_api_key: Mapped[str] = mapped_column(String(256), default="", nullable=False)
+    vlm_interval_seconds: Mapped[float] = mapped_column(Float, default=4.0, nullable=False)
+    vlm_ttl_seconds: Mapped[float] = mapped_column(Float, default=12.0, nullable=False)
+    vlm_min_confidence: Mapped[float] = mapped_column(Float, default=0.55, nullable=False)
     tryon_gpu_dispatch_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 

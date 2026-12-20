@@ -69,7 +69,13 @@ export interface SystemSettings {
   clutter_alert_seconds: number;
   clutter_confidence: number;
   clutter_scan_interval_seconds: number;
-  object_detect_model: "yolo11m" | "yolo11s" | "yolo11n";
+  object_detect_model:
+    | "rfdetr-small"
+    | "rfdetr-nano"
+    | "rfdetr-medium"
+    | "yolo11m"
+    | "yolo11s"
+    | "yolo11n";
   object_detect_imgsz: number;
   object_detect_interval_seconds: number;
   phone_confidence: number;
@@ -77,6 +83,14 @@ export interface SystemSettings {
   show_object_boxes: boolean;
   phone_hold_grace_seconds: number;
   overlay_font_scale: number;
+  enable_vlm_activity: boolean;
+  vlm_backend: "openvino_local" | "openai_compatible" | "off";
+  vlm_model_id: string;
+  vlm_api_base_url: string;
+  vlm_api_key: string;
+  vlm_interval_seconds: number;
+  vlm_ttl_seconds: number;
+  vlm_min_confidence: number;
   updated_at: string;
 }
 

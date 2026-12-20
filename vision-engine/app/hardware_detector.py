@@ -205,14 +205,44 @@ class AdaptiveModelManager:
     @staticmethod
     def _normalize_object_model_name(name: str) -> str:
         val = str(name or "").strip().lower()
-        if val in {"yolo11m", "yolo11s", "yolo11n"}:
+        if val in {"rfdetr-small", "rfdetr-nano", "rfdetr-medium", "yolo11m", "yolo11s", "yolo11n"}:
             return val
-        return "yolo11m"
+        return "rfdetr-small"
+
+    def _build_object_detector(self, obj_name: str, obj_sz: int) -> Any:
+        """Build either an RF-DETR OpenVINO/PyTorch adapter or a YOLO11 OpenVINO/PyTorch model."""
+        from app.rfdetr_adapter import RFDETRDetector, is_rfdetr_model_name
+
+        if is_rfdetr_model_name(obj_name):
+            try:
+                return RFDETRDetector(
+                    variant=obj_name,
+                    model_cache_dir=self.model_cache_dir,
+                    backend=self.profile.backend,
+                    device=self.profile.device,
+                    threads=self.profile.threads_capped_to,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "RF-DETR '%s' failed to initialize (%s); safely falling back to yolo11m",
+                    obj_name,
+                    exc,
+                )
+                obj_name = "yolo11m"
+
+        from ultralytics import YOLO
+
+        det_pt_name = f"{obj_name}.pt"
+        if self.profile.backend == "openvino":
+            det_ov_dir = self._ensure_openvino_export(det_pt_name, task="detect", imgsz=obj_sz)
+            return YOLO(str(det_ov_dir), task="detect")
+        det_pt = self._ensure_pt_model(det_pt_name)
+        return YOLO(str(det_pt), task="detect")
 
     def load_models(
         self,
         imgsz: int = 640,
-        object_model_name: str = "yolo11m",
+        object_model_name: str = "rfdetr-small",
         object_imgsz: Optional[int] = None,
     ) -> None:
         """Load pose and object detection models for the target inference resolutions."""
@@ -229,29 +259,20 @@ class AdaptiveModelManager:
 
         from ultralytics import YOLO
 
-        det_pt_name = f"{obj_name}.pt"
-        if self.profile.backend == "openvino":
-            if self.pose_model is None or self.loaded_imgsz != imgsz:
+        if self.pose_model is None or self.loaded_imgsz != imgsz:
+            if self.profile.backend == "openvino":
                 pose_ov_dir = self._ensure_openvino_export("yolo11n-pose.pt", task="pose", imgsz=imgsz)
                 self.pose_model = YOLO(str(pose_ov_dir), task="pose")
-            if (
-                self.detect_model is None
-                or self.loaded_object_model_name != obj_name
-                or self.loaded_object_imgsz != obj_sz
-            ):
-                det_ov_dir = self._ensure_openvino_export(det_pt_name, task="detect", imgsz=obj_sz)
-                self.detect_model = YOLO(str(det_ov_dir), task="detect")
-        else:
-            if self.pose_model is None or self.loaded_imgsz != imgsz:
+            else:
                 pose_pt = self._ensure_pt_model("yolo11n-pose.pt")
                 self.pose_model = YOLO(str(pose_pt), task="pose")
-            if (
-                self.detect_model is None
-                or self.loaded_object_model_name != obj_name
-                or self.loaded_object_imgsz != obj_sz
-            ):
-                det_pt = self._ensure_pt_model(det_pt_name)
-                self.detect_model = YOLO(str(det_pt), task="detect")
+
+        if (
+            self.detect_model is None
+            or self.loaded_object_model_name != obj_name
+            or self.loaded_object_imgsz != obj_sz
+        ):
+            self.detect_model = self._build_object_detector(obj_name, obj_sz)
 
         self.loaded_imgsz = imgsz
         self.loaded_object_model_name = obj_name
@@ -265,23 +286,18 @@ class AdaptiveModelManager:
             self.profile.use_fp16,
         )
 
-    def get_phone_roi_model(self, model_name: str = "yolo11m", imgsz: int = 320) -> Any:
+    def get_phone_roi_model(self, model_name: str = "rfdetr-small", imgsz: int = 320) -> Any:
         """Lazy-load cached small-crop object detector for optional hand/lap phone verification."""
         obj_name = self._normalize_object_model_name(model_name)
+        # Re-use already loaded RF-DETR instance cleanly without duplicating memory!
+        if obj_name.startswith("rfdetr-") and self.detect_model is not None and self.loaded_object_model_name == obj_name:
+            return self.detect_model
         key = (obj_name, int(imgsz))
         cached = self._phone_roi_models.get(key)
         if cached is not None:
             return cached
 
-        from ultralytics import YOLO
-
-        pt_name = f"{obj_name}.pt"
-        if self.profile.backend == "openvino":
-            ov_dir = self._ensure_openvino_export(pt_name, task="detect", imgsz=int(imgsz))
-            model = YOLO(str(ov_dir), task="detect")
-        else:
-            pt_path = self._ensure_pt_model(pt_name)
-            model = YOLO(str(pt_path), task="detect")
+        model = self._build_object_detector(obj_name, int(imgsz))
         self._phone_roi_models[key] = model
         logger.info("Hand/Lap phone ROI model (%s @ %d) ready on %s", obj_name, imgsz, self.profile.device_label)
         return model

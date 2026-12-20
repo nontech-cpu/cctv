@@ -36,6 +36,12 @@ from app.furniture_vision import (
 )
 from app.hardware_detector import AdaptiveModelManager
 from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds, ZoneConfig
+from app.vlm_activity import (
+    DEFAULT_LOCAL_VLM_MODEL,
+    VLMActivityEngine,
+    VLMConfig,
+    extract_person_context_crop,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -109,6 +115,14 @@ class VisionEngineService:
         self._face_futures: dict[int, Future] = {}
         self._object_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="obj-det")
         self._object_futures: dict[int, Future] = {}
+        self.vlm_engine = VLMActivityEngine(
+            model_cache_dir=self.cfg.model_cache_dir,
+            threads=self.model_manager.profile.threads_capped_to,
+        )
+        self._vlm_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vlm-act")
+        self._vlm_futures: dict[int, Future] = {}
+        self._last_vlm_activities: dict[int, dict[int, dict[str, Any]]] = {}
+        self._vlm_last_checked: dict[int, dict[int, float]] = {}
         self._enrolled_employees_cache: list[dict[str, Any]] = []
         self.zone_states: dict[int, str] = {}
         self._live_stream_prefs: dict[int, dict[str, Any]] = {}
@@ -195,7 +209,7 @@ class VisionEngineService:
             clutter_alert_seconds=float(s.get("clutter_alert_seconds", 600.0)),
             clutter_confidence=float(s.get("clutter_confidence", 0.28)),
             clutter_scan_interval_seconds=float(s.get("clutter_scan_interval_seconds", 12.0)),
-            object_detect_model=str(s.get("object_detect_model", "yolo11m") or "yolo11m"),
+            object_detect_model=str(s.get("object_detect_model", "rfdetr-small") or "rfdetr-small"),
             object_detect_imgsz=int(s.get("object_detect_imgsz", 640)),
             object_detect_interval_seconds=float(s.get("object_detect_interval_seconds", 1.25)),
             phone_confidence=float(s.get("phone_confidence", 0.22)),
@@ -203,6 +217,14 @@ class VisionEngineService:
             show_object_boxes=bool(s.get("show_object_boxes", True)),
             phone_hold_grace_seconds=float(s.get("phone_hold_grace_seconds", 1.5)),
             overlay_font_scale=float(s.get("overlay_font_scale", 1.0)),
+            enable_vlm_activity=bool(s.get("enable_vlm_activity", True)),
+            vlm_backend=str(s.get("vlm_backend", "openvino_local") or "openvino_local"),
+            vlm_model_id=str(s.get("vlm_model_id", DEFAULT_LOCAL_VLM_MODEL) or DEFAULT_LOCAL_VLM_MODEL),
+            vlm_api_base_url=str(s.get("vlm_api_base_url", "") or ""),
+            vlm_api_key=str(s.get("vlm_api_key", "") or ""),
+            vlm_interval_seconds=float(s.get("vlm_interval_seconds", 4.0)),
+            vlm_ttl_seconds=float(s.get("vlm_ttl_seconds", 12.0)),
+            vlm_min_confidence=float(s.get("vlm_min_confidence", 0.55)),
         )
 
         # Ensure models are loaded/exported for current pose & object resolutions
@@ -699,7 +721,7 @@ class VisionEngineService:
                             else:
                                 c_raw = c_raw.copy()
                             raw_crops_data.append((cx0, cy0, up_sc, c_raw))
-                        obj_model_name_snap = str(thresholds.object_detect_model or "yolo11m")
+                        obj_model_name_snap = str(thresholds.object_detect_model or "rfdetr-small")
                         wrist_phone_conf_snap = max(0.15, float(thresholds.phone_confidence) - 0.08)
 
                         def _run_obj_job(
@@ -1028,8 +1050,23 @@ class VisionEngineService:
                     analyzer = self.analyzers.get(cid)
                     face_matcher = self.face_matchers.get(cid)
                     prev_identities = self._last_identities.get(cid)
+                    prev_vlm_acts = dict(self._last_vlm_activities.get(cid) or {})
                 if analyzer is None:
                     continue
+                # Harvest completed async VLM activity verdict before process_frame (zero FPS stall!)
+                pending_vlm = self._vlm_futures.get(cid)
+                if pending_vlm is not None and pending_vlm.done():
+                    self._vlm_futures.pop(cid, None)
+                    try:
+                        v_tid, v_res, v_ts = pending_vlm.result()
+                        if v_res is not None:
+                            v_entry = dict(v_res)
+                            v_entry["updated_at"] = v_ts
+                            prev_vlm_acts[v_tid] = v_entry
+                            self._last_vlm_activities.setdefault(cid, {})[v_tid] = v_entry
+                    except Exception as v_exc:
+                        logger.debug("Async VLM job failed for cam %d: %s", cid, v_exc)
+
                 # Run process_frame outside _config_lock so _live_stream_worker never stalls on AI inference
                 now_proc = time.monotonic()
                 observations, staff_active = analyzer.process_frame(
@@ -1047,7 +1084,58 @@ class VisionEngineService:
                     det_frame_shape=det_frame_shape,
                     phone_roi_fn=_hand_phone_roi_lookup if (det_res is not None and thresholds.enable_hand_phone_roi) else None,
                     extra_phone_boxes=extra_wrist_phones,
+                    vlm_activities=prev_vlm_acts,
                 )
+
+                # Submit next round-robin person crop to async VLM worker (strictly 1 person in-flight/cam)
+                if (
+                    cid not in self._vlm_futures
+                    and thresholds.enable_vlm_activity
+                    and str(thresholds.vlm_backend or "off").lower() != "off"
+                    and analyzer.last_overlay_persons
+                ):
+                    cam_checked = self._vlm_last_checked.setdefault(cid, {})
+                    vlm_cd = max(1.5, float(thresholds.vlm_interval_seconds))
+                    active_p_tids = {int(p["tid"]) for p in analyzer.last_overlay_persons}
+                    for old_t in [k for k in cam_checked if k not in active_p_tids]:
+                        cam_checked.pop(old_t, None)
+                    cam_vlm_cache = self._last_vlm_activities.get(cid)
+                    if cam_vlm_cache:
+                        for old_t in [k for k in list(cam_vlm_cache.keys()) if k not in active_p_tids]:
+                            cam_vlm_cache.pop(old_t, None)
+
+                    due_candidates = [
+                        (cam_checked.get(int(p["tid"]), 0.0), int(p["tid"]), tuple(p["bbox_norm"]))
+                        for p in analyzer.last_overlay_persons
+                        if (now_proc - cam_checked.get(int(p["tid"]), 0.0)) >= vlm_cd
+                    ]
+                    if due_candidates:
+                        due_candidates.sort(key=lambda item: item[0])
+                        _, target_tid, target_bbox = due_candidates[0]
+                        crop_rgb = extract_person_context_crop(frame, target_bbox, max_dim=384)
+                        if crop_rgb is not None:
+                            cam_checked[target_tid] = now_proc
+                            vlm_cfg_snap = VLMConfig(
+                                enabled=bool(thresholds.enable_vlm_activity),
+                                backend=str(thresholds.vlm_backend or "openvino_local"),
+                                model_id=str(thresholds.vlm_model_id or DEFAULT_LOCAL_VLM_MODEL),
+                                api_base_url=str(thresholds.vlm_api_base_url or ""),
+                                api_key=str(thresholds.vlm_api_key or ""),
+                                interval_seconds=float(thresholds.vlm_interval_seconds),
+                                ttl_seconds=float(thresholds.vlm_ttl_seconds),
+                                min_confidence=float(thresholds.vlm_min_confidence),
+                            )
+
+                            def _run_vlm_job(
+                                eng=self.vlm_engine,
+                                cr=crop_rgb,
+                                vc=vlm_cfg_snap,
+                                t_id=target_tid,
+                            ) -> tuple[int, Optional[dict[str, Any]], float]:
+                                res_v = eng.classify_person_crop(cr, vc)
+                                return t_id, res_v, time.monotonic()
+
+                            self._vlm_futures[cid] = self._vlm_executor.submit(_run_vlm_job)
 
                 attendance_observations: list[dict[str, Any]] = []
                 # Harvest completed async face recognition job without blocking main YOLO/stream FPS

@@ -1,0 +1,331 @@
+"""Async Semantic VLM Activity & Desk Clutter Engine (OpenVINO GenAI Local CPU + OpenAI-Compatible API).
+
+Runs strictly on a background worker thread (0 FPS impact on real-time RF-DETR / YOLO11-Pose / MJPEG)
+to classify each tracked person's true real-world activity without fragile hardcoded heuristics:
+  - Distinguishes "Using Phone" even when an open laptop sits directly in front of the person.
+  - Distinguishes "Talking" with a nearby coworker vs "Working on Laptop" vs "Reading / Writing"
+    vs "Eating / Drinking" vs "Grooming" vs "Resting / Sleeping".
+  - Detects unattended folded/scattered clothes on desks or floors (`desk_clutter_clothes`).
+
+Backends (configured dynamically via SystemSettings UI / DB):
+  - `openvino_local`: Local Intel OpenVINO GenAI VLMPipeline (`llmware/Qwen2.5-VL-3B-Instruct-ov-int4`)
+  - `openai_compatible`: Any OpenAI-compatible Vision Chat endpoint (Ollama, LM Studio, vLLM, cloud)
+  - `off`: Disabled
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import re
+import threading
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import cv2
+import numpy as np
+
+logger = logging.getLogger("vision-engine.vlm")
+
+DEFAULT_LOCAL_VLM_MODEL = "llmware/Qwen2.5-VL-3B-Instruct-ov-int4"
+
+CANONICAL_ACTIVITIES: tuple[str, ...] = (
+    "Using Phone",
+    "On Phone Call",
+    "Working on Laptop",
+    "Talking",
+    "Reading / Writing",
+    "Eating / Drinking",
+    "Grooming",
+    "Resting / Sleeping",
+    "Walking",
+    "Standing",
+    "Sitting",
+)
+
+VLM_ACTIVITY_PROMPT = (
+    "You are an office CCTV behavioral analyst. Look closely at the main person in this cropped camera view "
+    "(pay special attention to their hands, gaze direction, smartphone, laptop, nearby coworkers, and desk surface).\n"
+    "Determine what the person is ACTUALLY doing right now:\n"
+    "- If they are holding or looking at a smartphone (even if a laptop is open on the desk), choose \"Using Phone\".\n"
+    "- If they hold a phone to their ear, choose \"On Phone Call\".\n"
+    "- If hands are typing/using mouse and eyes are on a laptop or monitor screen, choose \"Working on Laptop\".\n"
+    "- If they are speaking/listening face-to-face with a coworker, choose \"Talking\".\n"
+    "- Other allowed activities: \"Reading / Writing\", \"Eating / Drinking\", \"Grooming\", \"Resting / Sleeping\", "
+    "\"Walking\", \"Standing\", \"Sitting\".\n"
+    "Also set \"desk_clutter_clothes\" to true ONLY if unworn/folded/scattered clothes or garments are lying on a desk, "
+    "table, or floor (NOT clothes being worn by people).\n"
+    "Reply ONLY with valid JSON: "
+    "{\"activity\":\"...\",\"detail\":\"short 3-6 word summary\",\"confidence\":0.0,\"desk_clutter_clothes\":false}"
+)
+
+
+@dataclass(frozen=True)
+class VLMConfig:
+    enabled: bool = True
+    backend: str = "openvino_local"  # openvino_local | openai_compatible | off
+    model_id: str = DEFAULT_LOCAL_VLM_MODEL
+    api_base_url: str = ""
+    api_key: str = ""
+    interval_seconds: float = 4.0
+    ttl_seconds: float = 12.0
+    min_confidence: float = 0.55
+    crop_max_dim: int = 384
+
+
+def extract_person_context_crop(
+    frame_bgr: np.ndarray,
+    bbox_norm: tuple[float, float, float, float],
+    max_dim: int = 384,
+) -> Optional[np.ndarray]:
+    """Extract a context-rich RGB crop around a tracked person (includes hands, desk, laptop & nearby coworker)."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return None
+    h, w = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = bbox_norm
+    bw = max(0.02, float(x2 - x1))
+    bh = max(0.02, float(y2 - y1))
+
+    # Expand generously horizontally & downward so desk, phone, laptop & speaking neighbor are visible
+    px1 = max(0, int(round((x1 - 0.28 * bw) * w)))
+    py1 = max(0, int(round((y1 - 0.12 * bh) * h)))
+    px2 = min(w, int(round((x2 + 0.28 * bw) * w)))
+    py2 = min(h, int(round((y2 + 0.26 * bh) * h)))
+    if (px2 - px1) < 32 or (py2 - py1) < 32:
+        return None
+
+    crop_bgr = frame_bgr[py1:py2, px1:px2]
+    ch, cw = crop_bgr.shape[:2]
+    scale = min(1.0, float(max(128, max_dim)) / float(max(ch, cw)))
+    if scale < 1.0:
+        crop_bgr = cv2.resize(
+            crop_bgr,
+            (max(32, int(round(cw * scale))), max(32, int(round(ch * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+
+
+def normalize_vlm_activity(raw_label: str) -> str:
+    """Map free-form VLM activity strings into the clean canonical taxonomy."""
+    s = re.sub(r"\s+", " ", str(raw_label or "").strip()).lower()
+    if not s:
+        return "Sitting"
+    if any(k in s for k in ("phone call", "calling on phone", "on call", "ear")):
+        return "On Phone Call"
+    if any(k in s for k in ("phone", "smartphone", "mobile", "texting", "scrolling")):
+        return "Using Phone"
+    if any(k in s for k in ("laptop", "computer", "monitor", "typing", "keyboard", "working", "coding", "desk work")):
+        return "Working on Laptop"
+    if any(k in s for k in ("talk", "speak", "chat", "convers", "discuss", "meeting")):
+        return "Talking"
+    if any(k in s for k in ("read", "writ", "book", "notebook", "paper", "document")):
+        return "Reading / Writing"
+    if any(k in s for k in ("eat", "drink", "coffee", "tea", "water", "bottle", "lunch", "snack")):
+        return "Eating / Drinking"
+    if any(k in s for k in ("groom", "hair", "face", "makeup", "scratch", "adjust")):
+        return "Grooming"
+    if any(k in s for k in ("sleep", "nap", "rest", "head down", "doz")):
+        return "Resting / Sleeping"
+    if any(k in s for k in ("walk", "moving", "entering", "exiting")):
+        return "Walking"
+    if "stand" in s:
+        return "Standing"
+    return "Sitting"
+
+
+def parse_vlm_activity_json(raw_text: str) -> Optional[dict[str, Any]]:
+    """Parse structured VLM JSON output safely even when wrapped in markdown fences or extra prose."""
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return None
+    # Strip markdown code fences if present
+    txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\s*```$", "", txt)
+
+    parsed: Optional[dict[str, Any]] = None
+    try:
+        val = json.loads(txt)
+        if isinstance(val, dict):
+            parsed = val
+    except Exception:
+        match = re.search(r"\{[^{}]*\}", txt, flags=re.DOTALL)
+        if match:
+            try:
+                val = json.loads(match.group(0))
+                if isinstance(val, dict):
+                    parsed = val
+            except Exception:
+                parsed = None
+
+    if parsed is None:
+        # Fallback keyword extraction so a plain text reply still resolves cleanly
+        act = normalize_vlm_activity(txt)
+        return {
+            "activity": act,
+            "detail": txt[:72],
+            "confidence": 0.62,
+            "desk_clutter_clothes": ("clutter" in txt.lower() and "cloth" in txt.lower() and "true" in txt.lower()),
+        }
+
+    act = normalize_vlm_activity(str(parsed.get("activity") or parsed.get("action") or ""))
+    detail = re.sub(r"\s+", " ", str(parsed.get("detail") or parsed.get("reason") or "")).strip()[:80]
+    try:
+        conf = float(parsed.get("confidence", 0.78))
+    except (TypeError, ValueError):
+        conf = 0.78
+    conf = max(0.0, min(1.0, conf))
+    clutter_val = parsed.get("desk_clutter_clothes", False)
+    if isinstance(clutter_val, str):
+        clutter_bool = clutter_val.strip().lower() in {"true", "yes", "1"}
+    else:
+        clutter_bool = bool(clutter_val)
+    return {
+        "activity": act,
+        "detail": detail,
+        "confidence": conf,
+        "desk_clutter_clothes": clutter_bool,
+    }
+
+
+class VLMActivityEngine:
+    """Thread-safe plug-and-play semantic VLM classifier (OpenVINO Local CPU or OpenAI-Compatible API)."""
+
+    def __init__(self, model_cache_dir: Path | str = "./models", threads: int = 4):
+        self.model_cache_dir = Path(model_cache_dir)
+        self.model_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.threads = max(1, int(threads))
+        self._lock = threading.Lock()
+        self._ov_pipe: Any = None
+        self._loaded_model_id: str = ""
+        self._load_failed_until: float = 0.0
+        self._last_error: str = ""
+
+    def _ensure_openvino_pipeline(self, model_id: str) -> Any:
+        now = time.monotonic()
+        if self._ov_pipe is not None and self._loaded_model_id == model_id:
+            return self._ov_pipe
+        if now < self._load_failed_until:
+            return None
+
+        with self._lock:
+            if self._ov_pipe is not None and self._loaded_model_id == model_id:
+                return self._ov_pipe
+            try:
+                import openvino_genai  # type: ignore
+                from huggingface_hub import snapshot_download  # type: ignore
+
+                safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", model_id.strip())
+                local_dir = self.model_cache_dir / "vlm" / safe_slug
+                local_dir.mkdir(parents=True, exist_ok=True)
+
+                has_model_files = any(local_dir.glob("*.xml")) or any(local_dir.glob("openvino_*.xml"))
+                if not has_model_files:
+                    logger.info(
+                        "Downloading OpenVINO VLM '%s' into %s (one-time cache)...",
+                        model_id,
+                        local_dir,
+                    )
+                    snapshot_download(repo_id=model_id.strip(), local_dir=str(local_dir))
+
+                logger.info("Loading OpenVINO GenAI VLMPipeline on CPU from %s ...", local_dir)
+                self._ov_pipe = openvino_genai.VLMPipeline(str(local_dir), "CPU")
+                self._loaded_model_id = model_id
+                self._last_error = ""
+                logger.info("OpenVINO GenAI VLM ready (%s)", model_id)
+                return self._ov_pipe
+            except Exception as exc:
+                self._last_error = str(exc)
+                self._load_failed_until = time.monotonic() + 120.0
+                logger.warning(
+                    "OpenVINO local VLM '%s' unavailable (%s); will retry in 120s (pose/object fallback active)",
+                    model_id,
+                    exc,
+                )
+                return None
+
+    def _infer_openvino_local(self, crop_rgb: np.ndarray, cfg: VLMConfig) -> Optional[dict[str, Any]]:
+        pipe = self._ensure_openvino_pipeline(cfg.model_id or DEFAULT_LOCAL_VLM_MODEL)
+        if pipe is None:
+            return None
+        try:
+            import openvino as ov
+
+            img_u8 = np.ascontiguousarray(crop_rgb, dtype=np.uint8)
+            ov_tensor = ov.Tensor(img_u8[None, ...])
+            with self._lock:
+                res = pipe.generate(VLM_ACTIVITY_PROMPT, image=ov_tensor, max_new_tokens=96)
+            raw_text = ""
+            if hasattr(res, "texts") and res.texts:
+                raw_text = str(res.texts[0])
+            else:
+                raw_text = str(res)
+            return parse_vlm_activity_json(raw_text)
+        except Exception as exc:
+            logger.debug("OpenVINO VLM inference error: %s", exc)
+            return None
+
+    def _infer_openai_compatible(self, crop_rgb: np.ndarray, cfg: VLMConfig) -> Optional[dict[str, Any]]:
+        base_url = (cfg.api_base_url or "").strip().rstrip("/")
+        if not base_url:
+            return None
+        endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+
+        bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
+        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return None
+        b64_img = base64.b64encode(bytes(enc)).decode("ascii")
+
+        body = {
+            "model": (cfg.model_id or "qwen2.5vl:3b").strip(),
+            "temperature": 0.1,
+            "max_tokens": 120,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": VLM_ACTIVITY_PROMPT},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+                    ],
+                }
+            ],
+        }
+        headers = {"Content-Type": "application/json", "User-Agent": "VisionOps-CCTV/1.0"}
+        if cfg.api_key.strip():
+            headers["Authorization"] = f"Bearer {cfg.api_key.strip()}"
+
+        try:
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(body).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            content = (
+                ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
+                or ""
+            )
+            if isinstance(content, list):
+                content = " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+            return parse_vlm_activity_json(str(content))
+        except Exception as exc:
+            logger.debug("OpenAI-compatible VLM request failed (%s): %s", endpoint, exc)
+            return None
+
+    def classify_person_crop(self, crop_rgb: np.ndarray, cfg: VLMConfig) -> Optional[dict[str, Any]]:
+        """Classify a single RGB person context crop using the configured VLM backend."""
+        if not cfg.enabled or cfg.backend == "off" or crop_rgb is None or crop_rgb.size == 0:
+            return None
+        backend = (cfg.backend or "openvino_local").strip().lower()
+        if backend == "openai_compatible":
+            return self._infer_openai_compatible(crop_rgb, cfg)
+        if backend == "openvino_local":
+            return self._infer_openvino_local(crop_rgb, cfg)
+        return None

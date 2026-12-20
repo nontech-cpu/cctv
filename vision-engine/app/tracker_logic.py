@@ -213,7 +213,7 @@ class DynamicThresholds:
     clutter_alert_seconds: float = 600.0
     clutter_confidence: float = 0.28
     clutter_scan_interval_seconds: float = 12.0
-    object_detect_model: str = "yolo11m"
+    object_detect_model: str = "rfdetr-small"
     object_detect_imgsz: int = 640
     object_detect_interval_seconds: float = 1.25
     phone_confidence: float = 0.22
@@ -221,6 +221,14 @@ class DynamicThresholds:
     show_object_boxes: bool = True
     phone_hold_grace_seconds: float = 1.5
     overlay_font_scale: float = 1.0
+    enable_vlm_activity: bool = True
+    vlm_backend: str = "openvino_local"
+    vlm_model_id: str = "llmware/Qwen2.5-VL-3B-Instruct-ov-int4"
+    vlm_api_base_url: str = ""
+    vlm_api_key: str = ""
+    vlm_interval_seconds: float = 4.0
+    vlm_ttl_seconds: float = 12.0
+    vlm_min_confidence: float = 0.55
 
 
 @dataclass
@@ -1267,6 +1275,7 @@ class CameraZoneAnalyzer:
             Callable[[tuple[float, float, float, float]], list[tuple[float, float, float, float, float]]]
         ] = None,
         extra_phone_boxes: Optional[list[tuple[float, float, float, float, float]]] = None,
+        vlm_activities: Optional[dict[int, dict[str, Any]]] = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Run tracking, anti-false-positive rules, object intelligence, and dishware counts for all zones."""
         now = now if now is not None else time.monotonic()
@@ -1304,7 +1313,11 @@ class CameraZoneAnalyzer:
         obj_cache_ttl = max(3.5, float(thresholds.object_detect_interval_seconds) * 3.0)
 
         if detect_result is not None and detect_result.boxes is not None and len(detect_result.boxes) > 0:
-            sv_det = sv.Detections.from_ultralytics(detect_result)
+            sv_det = (
+                detect_result.to_sv_detections()
+                if hasattr(detect_result, "to_sv_detections")
+                else sv.Detections.from_ultralytics(detect_result)
+            )
             # Scale detection xyxy into pose frame pixel coords when object_detect_imgsz != inference_imgsz
             if abs(scale_det_x - 1.0) > 1e-4 or abs(scale_det_y - 1.0) > 1e-4:
                 scaled_xyxy = sv_det.xyxy.astype(np.float32).copy()
@@ -2597,6 +2610,62 @@ class CameraZoneAnalyzer:
         for pk in list(self._talking_pair_start.keys()):
             if pk not in active_talk_pairs:
                 self._talking_pair_start.pop(pk, None)
+
+        # Layer 3 — Async Semantic VLM Activity & Desk Clutter Fusion (zero hardcoding):
+        # Overrides noisy seated/desk heuristics with true visual understanding while preserving
+        # instantaneous Layer 1/2 Waiter-Call and active Walking detections!
+        if vlm_activities and thresholds.enable_vlm_activity:
+            vlm_ttl = max(3.0, float(thresholds.vlm_ttl_seconds))
+            vlm_min_c = float(thresholds.vlm_min_confidence)
+            vlm_clutter_add: list[dict[str, Any]] = []
+            for tid, bbox, _ in tracked_persons:
+                verdict = vlm_activities.get(tid)
+                if not verdict:
+                    continue
+                age = now - float(verdict.get("updated_at", -1e9))
+                conf_v = float(verdict.get("confidence", 0.0))
+                if age > vlm_ttl or conf_v < vlm_min_c:
+                    continue
+                cur_tag = person_activity_tag.get(tid, "Sitting")
+                # Never suppress urgent Calling Waiter or active Walking
+                if cur_tag == "Calling Waiter" or (
+                    cur_tag == "Walking" and person_travel_span.get(tid, 0.0) >= 0.08
+                ):
+                    continue
+                v_act = str(verdict.get("activity") or "").strip()
+                if v_act:
+                    person_activity_tag[tid] = v_act
+                    person_action_label[tid] = v_act
+                    if v_act in {"Using Phone", "On Phone Call"}:
+                        if not person_on_phone.get(tid, False):
+                            self._person_phone_seconds[tid] = (
+                                self._person_phone_seconds.get(tid, 0.0) + observed_dt
+                            )
+                        person_on_phone[tid] = True
+                    elif v_act in {"Working on Laptop", "Talking", "Reading / Writing", "Eating / Drinking"}:
+                        person_on_phone[tid] = False
+                if bool(verdict.get("desk_clutter_clothes", False)):
+                    bx1 = max(0.0, float(bbox[0]) / max(1, frame_w))
+                    by1 = max(0.0, float(bbox[1]) / max(1, frame_h))
+                    bx2 = min(1.0, float(bbox[2]) / max(1, frame_w))
+                    by2 = min(1.0, float(bbox[3]) / max(1, frame_h))
+                    # Anchor desk-clothes clutter indicator near lower desk edge of this person's crop
+                    vlm_clutter_add.append(
+                        {
+                            "bbox_norm": (bx1, min(0.98, by1 + 0.55 * (by2 - by1)), bx2, min(1.0, by2 + 0.08)),
+                            "confidence": conf_v,
+                            "label": "clothes clutter (VLM)",
+                        }
+                    )
+            if vlm_clutter_add:
+                existing_boxes = list(self.last_clutter_boxes)
+                for vc in vlm_clutter_add:
+                    if not any(
+                        self._norm_box_iou(vc["bbox_norm"], ex.get("bbox_norm", (0, 0, 0, 0))) >= 0.35
+                        for ex in existing_boxes
+                    ):
+                        existing_boxes.append(vc)
+                self.last_clutter_boxes = existing_boxes
 
         # Prune stale tracker histories (> 2 minutes unseen)
         active_tids = {tid for tid, _, _ in tracked_persons}

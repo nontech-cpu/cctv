@@ -80,7 +80,10 @@ class SystemSettingsBase(BaseModel):
     clutter_alert_seconds: float = Field(default=600.0, ge=15.0, le=3600.0)
     clutter_confidence: float = Field(default=0.28, ge=0.10, le=0.85)
     clutter_scan_interval_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
-    object_detect_model: str = Field(default="yolo11m", pattern="^(yolo11m|yolo11s|yolo11n)$")
+    object_detect_model: str = Field(
+        default="rfdetr-small",
+        pattern="^(rfdetr-small|rfdetr-nano|rfdetr-medium|yolo11m|yolo11s|yolo11n)$",
+    )
     object_detect_imgsz: int = Field(default=640, ge=320, le=1280)
     object_detect_interval_seconds: float = Field(default=1.25, ge=0.2, le=5.0)
     phone_confidence: float = Field(default=0.22, ge=0.10, le=0.65)
@@ -88,6 +91,14 @@ class SystemSettingsBase(BaseModel):
     show_object_boxes: bool = True
     phone_hold_grace_seconds: float = Field(default=1.5, ge=0.3, le=5.0)
     overlay_font_scale: float = Field(default=1.0, ge=0.7, le=1.8)
+    enable_vlm_activity: bool = True
+    vlm_backend: str = Field(default="openvino_local", pattern="^(openvino_local|openai_compatible|off)$")
+    vlm_model_id: str = Field(default="llmware/Qwen2.5-VL-3B-Instruct-ov-int4", max_length=160)
+    vlm_api_base_url: str = Field(default="", max_length=512)
+    vlm_api_key: str = Field(default="", max_length=256)
+    vlm_interval_seconds: float = Field(default=4.0, ge=1.5, le=30.0)
+    vlm_ttl_seconds: float = Field(default=12.0, ge=4.0, le=60.0)
+    vlm_min_confidence: float = Field(default=0.55, ge=0.30, le=0.95)
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -153,7 +164,10 @@ class SystemSettingsUpdate(BaseModel):
     clutter_alert_seconds: Optional[float] = Field(default=None, ge=15.0, le=3600.0)
     clutter_confidence: Optional[float] = Field(default=None, ge=0.10, le=0.85)
     clutter_scan_interval_seconds: Optional[float] = Field(default=None, ge=2.0, le=60.0)
-    object_detect_model: Optional[str] = Field(default=None, pattern="^(yolo11m|yolo11s|yolo11n)$")
+    object_detect_model: Optional[str] = Field(
+        default=None,
+        pattern="^(rfdetr-small|rfdetr-nano|rfdetr-medium|yolo11m|yolo11s|yolo11n)$",
+    )
     object_detect_imgsz: Optional[int] = Field(default=None, ge=320, le=1280)
     object_detect_interval_seconds: Optional[float] = Field(default=None, ge=0.2, le=5.0)
     phone_confidence: Optional[float] = Field(default=None, ge=0.10, le=0.65)
@@ -161,6 +175,14 @@ class SystemSettingsUpdate(BaseModel):
     show_object_boxes: Optional[bool] = None
     phone_hold_grace_seconds: Optional[float] = Field(default=None, ge=0.3, le=5.0)
     overlay_font_scale: Optional[float] = Field(default=None, ge=0.7, le=1.8)
+    enable_vlm_activity: Optional[bool] = None
+    vlm_backend: Optional[str] = Field(default=None, pattern="^(openvino_local|openai_compatible|off)$")
+    vlm_model_id: Optional[str] = Field(default=None, max_length=160)
+    vlm_api_base_url: Optional[str] = Field(default=None, max_length=512)
+    vlm_api_key: Optional[str] = Field(default=None, max_length=256)
+    vlm_interval_seconds: Optional[float] = Field(default=None, ge=1.5, le=30.0)
+    vlm_ttl_seconds: Optional[float] = Field(default=None, ge=4.0, le=60.0)
+    vlm_min_confidence: Optional[float] = Field(default=None, ge=0.30, le=0.95)
 
 
 class SystemSettingsOut(SystemSettingsBase):
