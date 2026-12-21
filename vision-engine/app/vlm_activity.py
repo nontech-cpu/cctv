@@ -254,8 +254,8 @@ class VLMActivityEngine:
 
                 has_model_files = any(local_dir.glob("*.xml")) or any(local_dir.glob("openvino_*.xml"))
                 if not has_model_files:
-                    logger.info(
-                        "Downloading OpenVINO VLM '%s' into %s (one-time cache)...",
+                    logger.warning(
+                        "Local OpenVINO VLM '%s' is not yet cached at %s — attempting one-time download (pose + RF-DETR active meanwhile).",
                         model_id,
                         local_dir,
                     )

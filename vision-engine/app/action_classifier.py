@@ -765,7 +765,6 @@ class ActionSequenceClassifier:
             not is_waiter_call
             and (
                 holding_phone
-                or two_hand_phone_posture
                 or strict_ear_call
             )
         )
@@ -773,10 +772,6 @@ class ActionSequenceClassifier:
             phone_evidence = "box_in_hand"
         elif strict_ear_call:
             phone_evidence = "pose_ear_call"
-        elif elevated_two_hand_phone_hold:
-            phone_evidence = "pose_elevated_cup"
-        elif two_hand_phone_posture:
-            phone_evidence = "pose_cup"
         else:
             phone_evidence = "none"
         active_grooming = bool(
@@ -1037,16 +1032,12 @@ class ActionSequenceClassifier:
                     phone_confirmed = True
                 else:
                     phone_confirmed = held_s >= 0.40 or hits >= 2
-            elif evidence == "pose_elevated_cup":
-                # Both forearms clearly lifted UP + converged palms holding phone (even in front of an open laptop):
-                # confirm after 0.95s sustained hold (or >= 3 consistent ticks) so 1-frame hand clasps never false-trigger
-                phone_confirmed = held_s >= 0.95 or hits >= 3
             elif evidence == "pose_ear_call" and not eval_res.at_workstation and prev_confirmed not in {"Laptop Work", "Monitor Work"}:
-                # Unambiguous ear-level phone call away from any workstation confirms cleanly
-                phone_confirmed = True
+                # Without a visible phone object, require a sustained >= 2.0s tight ear-call hold
+                # so brief hair/cheek/glasses touches NEVER flash "On Phone".
+                phone_confirmed = held_s >= 2.00
             else:
-                # Pose-only near workstation or zero-box cupping: require sustained >= 1.8s continuous posture
-                phone_confirmed = held_s >= 1.80
+                phone_confirmed = held_s >= 2.50
         else:
             self._phone_onset_start.pop(track_id, None)
             self._phone_onset_hits.pop(track_id, None)

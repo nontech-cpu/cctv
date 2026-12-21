@@ -1352,55 +1352,72 @@ class FaceAttendanceMatcher:
                     return True
             return False
 
+        # Express Newcomer Fast Path: whenever brand-new unlocked arrivals enter the frame,
+        # dedicate this entire ~94ms cycle (38ms 320px head-ROI + 56ms raw ArcFace) exclusively
+        # to unlocked tracks so newcomers lock immediately instead of waiting behind locked staff!
+        has_express_newcomer = any(
+            st_c.locked_emp_id is None and st_c.last_roi_at < 0.0 and tid_c not in back_turned_tids
+            for tid_c, _, st_c in tracks_needing_check
+        )
+        if has_express_newcomer:
+            unlocked_only = [item for item in tracks_needing_check if item[2].locked_emp_id is None]
+            if unlocked_only:
+                for tid_lk, _, st_lk in tracks_needing_check:
+                    if st_lk.locked_emp_id is not None:
+                        st_lk.last_checked_at = -999.0  # recheck locked staff on the very next cycle
+                tracks_needing_check = unlocked_only
+
         # Layer 1: Full-context SCRFD pass (480x480) + Instant 320px native head-ROI fallback
         if tracks_needing_check:
-            work_frame = raw_frame_bgr
-            max_dim = max(rh, rw)
-            if max_dim > 1280:
-                scale = 1280.0 / float(max_dim)
-                work_frame = cv2.resize(
-                    raw_frame_bgr,
-                    (max(64, int(round(rw * scale))), max(64, int(round(rh * scale)))),
-                    interpolation=cv2.INTER_AREA,
-                )
-            wh, ww = work_frame.shape[:2]
+            skip_fullframe_pass = has_express_newcomer and len(tracks_needing_check) <= 3
+            if not skip_fullframe_pass:
+                work_frame = raw_frame_bgr
+                max_dim = max(rh, rw)
+                if max_dim > 1280:
+                    scale = 1280.0 / float(max_dim)
+                    work_frame = cv2.resize(
+                        raw_frame_bgr,
+                        (max(64, int(round(rw * scale))), max(64, int(round(rh * scale)))),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                wh, ww = work_frame.shape[:2]
 
-            faces = self._detector.detect(work_frame, input_size=(480, 480), score_threshold=0.40, max_num=24)
-            if len(faces) > 0:
-                candidate_pairs: list[tuple[float, int, int]] = []
-                for f_idx, f in enumerate(faces):
-                    if not _is_usable_face(f, min_face_px=max(10.0, min_face_px * 0.85)):
-                        continue
-                    fw_px, fh_px = float(f[2]), float(f[3])
-                    fcx = (float(f[0]) + fw_px * 0.5) / ww
-                    fcy = (float(f[1]) + fh_px * 0.5) / wh
-
-                    for tid, (nx1, ny1, nx2, ny2), _ in tracks_needing_check:
-                        if tid in back_turned_tids:
+                faces = self._detector.detect(work_frame, input_size=(480, 480), score_threshold=0.40, max_num=24)
+                if len(faces) > 0:
+                    candidate_pairs: list[tuple[float, int, int]] = []
+                    for f_idx, f in enumerate(faces):
+                        if not _is_usable_face(f, min_face_px=max(10.0, min_face_px * 0.85)):
                             continue
-                        bw_n = max(0.02, nx2 - nx1)
-                        bh_n = max(0.02, ny2 - ny1)
-                        if not (nx1 <= fcx <= nx2 and (ny1 - 0.04 * bh_n) <= fcy <= (ny1 + 0.50 * bh_n)):
-                            continue
-                        hx, hy = head_map.get(tid, ((nx1 + nx2) * 0.5, ny1 + 0.20 * bh_n))
-                        dist = math.hypot(fcx - hx, fcy - hy)
-                        max_head_radius = (
-                            max(0.065, 0.30 * max(bw_n, bh_n))
-                            if tid in head_map
-                            else max(0.085, 0.38 * max(bw_n, bh_n))
-                        )
-                        if dist <= max_head_radius and not _is_face_claimed_by_other_head(tid, fcx, fcy, dist):
-                            candidate_pairs.append((dist, f_idx, tid))
+                        fw_px, fh_px = float(f[2]), float(f[3])
+                        fcx = (float(f[0]) + fw_px * 0.5) / ww
+                        fcy = (float(f[1]) + fh_px * 0.5) / wh
 
-                candidate_pairs.sort(key=lambda item: item[0])
-                assigned_faces: set[int] = set()
-                assigned_tracks: set[int] = set()
-                for _, f_idx, tid in candidate_pairs:
-                    if f_idx in assigned_faces or tid in assigned_tracks:
-                        continue
-                    assigned_faces.add(f_idx)
-                    assigned_tracks.add(tid)
-                    track_to_face_ctx[tid] = (work_frame, faces[f_idx], 1.0)
+                        for tid, (nx1, ny1, nx2, ny2), _ in tracks_needing_check:
+                            if tid in back_turned_tids:
+                                continue
+                            bw_n = max(0.02, nx2 - nx1)
+                            bh_n = max(0.02, ny2 - ny1)
+                            if not (nx1 <= fcx <= nx2 and (ny1 - 0.04 * bh_n) <= fcy <= (ny1 + 0.50 * bh_n)):
+                                continue
+                            hx, hy = head_map.get(tid, ((nx1 + nx2) * 0.5, ny1 + 0.20 * bh_n))
+                            dist = math.hypot(fcx - hx, fcy - hy)
+                            max_head_radius = (
+                                max(0.065, 0.30 * max(bw_n, bh_n))
+                                if tid in head_map
+                                else max(0.085, 0.38 * max(bw_n, bh_n))
+                            )
+                            if dist <= max_head_radius and not _is_face_claimed_by_other_head(tid, fcx, fcy, dist):
+                                candidate_pairs.append((dist, f_idx, tid))
+
+                    candidate_pairs.sort(key=lambda item: item[0])
+                    assigned_faces: set[int] = set()
+                    assigned_tracks: set[int] = set()
+                    for _, f_idx, tid in candidate_pairs:
+                        if f_idx in assigned_faces or tid in assigned_tracks:
+                            continue
+                        assigned_faces.add(f_idx)
+                        assigned_tracks.add(tid)
+                        track_to_face_ctx[tid] = (work_frame, faces[f_idx], 1.0)
 
             # Pass 2: Instant 320px native head-ROI SCRFD for missed tracks OR weak/angled full-frame faces
             roi_cd = max(0.05, float(roi_recheck_seconds))
@@ -1673,8 +1690,8 @@ class FaceAttendanceMatcher:
 
                     native_fw = float(best_face[2]) / max(1.0, up_scale)
                     _, _, det_s, eye_sp, yaw_r, _ = _face_geometry(best_face)
-                    semi_frontal_1hit = native_fw >= max(min_face_px, 16.0) and det_s >= 0.56 and eye_sp >= 0.16 and yaw_r <= 1.05
-                    one_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= max(face_match_margin, 0.08))
+                    semi_frontal_1hit = native_fw >= max(min_face_px, 14.0) and det_s >= 0.48 and eye_sp >= 0.12 and yaw_r <= 1.25
+                    one_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= max(face_match_margin, 0.07))
                     multi_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= float(face_match_margin))
                     base_max_cand = float(np.max(matched_prof.base_embeddings @ best_eval_emb)) if matched_prof.centroid.shape[0] == best_eval_emb.shape[0] else 0.0
                     one_hit_lock = (
@@ -1682,14 +1699,14 @@ class FaceAttendanceMatcher:
                         and (
                             (
                                 semi_frontal_1hit
-                                and sim >= max(0.42, match_threshold + 0.03)
-                                and cent >= max(0.32, match_threshold - 0.04)
+                                and sim >= max(0.38, match_threshold + 0.04)
+                                and cent >= max(0.28, match_threshold - 0.05)
                             )
                             or (
-                                native_fw >= max(min_face_px, 16.0)
-                                and det_s >= 0.46
-                                and sim >= max(0.48, match_threshold + 0.08)
-                                and cent >= max(0.34, match_threshold)
+                                native_fw >= max(min_face_px, 14.0)
+                                and det_s >= 0.44
+                                and sim >= max(0.42, match_threshold + 0.08)
+                                and cent >= max(0.30, match_threshold - 0.02)
                             )
                         )
                     )

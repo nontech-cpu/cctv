@@ -1592,8 +1592,10 @@ class CameraZoneAnalyzer:
 
                 matched_dist: Optional[float] = None
                 pts_src = pg["raw_wrists"] if (is_stationary_desk and ws_typing) else pg["hands"]
+                # Reject flat desk/notebook phones resting clearly BELOW the person's wrists or weak (< 0.32) clutter
+                if float(po.get("conf", 0.0)) < 0.32 and not from_wrist_roi:
+                    continue
                 for hx, hy in pts_src:
-                    # Reject flat desk/notebook phones resting clearly BELOW the person's wrists when not cupped over them
                     if float(po.get("conf", 0.0)) < 0.35 and not pg["both_wrists_close"] and pcy > (hy + 0.035):
                         continue
                     if is_stationary_desk and ws_typing:
