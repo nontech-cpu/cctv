@@ -823,6 +823,7 @@ class CameraZoneAnalyzer:
         self._track_confirmed: set[int] = set()
         self._talking_pair_start: dict[tuple[int, int], float] = {}
         self._person_on_phone_nokps_hits: dict[int, int] = {}
+        self._vlm_phone_streak: dict[int, tuple[float, int]] = {}
         self._recent_verified_identities: dict[int, dict[str, Any]] = {}
         self.last_overlay_objects: list[dict[str, Any]] = []
         self._zone_occupied_seconds: dict[int, float] = {}
@@ -1584,9 +1585,10 @@ class CameraZoneAnalyzer:
                     pad_x = min(0.040, max(0.014, eff_sh * 0.28))
                     pad_y = min(0.046, max(0.016, eff_th * 0.24))
 
-                # Ignore dark laptop trackpad false-positives unless wrists are cupped or forearm is lifted holding phone
-                if inside_laptop and not (pg["both_wrists_close"] or (pg["has_raised_forearm"] and (from_wrist_roi or not is_stationary_desk))):
-                    continue
+                # Ignore dark laptop trackpad/screen false-positives unless wrists are cupped or a strong non-laptop phone is held
+                if inside_laptop and not pg["both_wrists_close"]:
+                    if float(po.get("conf", 0.0)) < 0.45 or not (pg["has_raised_forearm"] and (from_wrist_roi or not is_stationary_desk)):
+                        continue
 
                 matched_dist: Optional[float] = None
                 pts_src = pg["raw_wrists"] if (is_stationary_desk and ws_typing) else pg["hands"]
@@ -1754,7 +1756,7 @@ class CameraZoneAnalyzer:
                 contain_thresh=0.65,
             )
             raw_laptop_objs = self._dedup_object_list(
-                _extract_objs((63,), 0.40, "laptop"),
+                _extract_objs((63,), 0.28, "laptop"),
                 iou_thresh=0.25,
                 contain_thresh=0.55,
             )
@@ -1768,7 +1770,12 @@ class CameraZoneAnalyzer:
                     and ((lo["bbox_norm"][2] - lo["bbox_norm"][0]) * (lo["bbox_norm"][3] - lo["bbox_norm"][1])) <= 0.25
                     and not (
                         lo["conf"] < 0.60
-                        and any(self._norm_box_iou(lo["bbox_norm"], ko["bbox_norm"]) >= 0.45 for ko in raw_kb_mouse_objs)
+                        and any(
+                            ko["conf"] >= 0.35
+                            and ko["conf"] >= lo["conf"] + 0.03
+                            and self._norm_box_iou(lo["bbox_norm"], ko["bbox_norm"]) >= 0.45
+                            for ko in raw_kb_mouse_objs
+                        )
                     )
                 )
             ]
@@ -3004,7 +3011,26 @@ class CameraZoneAnalyzer:
 
         # Layer 3 — Async Semantic VLM Activity & Desk Clutter Fusion (zero hardcoding):
         # Overrides noisy seated/desk heuristics with true visual understanding while preserving
-        # instantaneous Layer 1/2 Waiter-Call and active Walking detections!
+        # instantaneous Layer 1/2 Waiter-Call, active Walking, and laptop chin-rest protection!
+        _vlm_to_canonical = {
+            "working on laptop": "Laptop Work",
+            "laptop work": "Laptop Work",
+            "monitor work": "Monitor Work",
+            "reading / writing": "Reading/Writing",
+            "reading/writing": "Reading/Writing",
+            "eating / drinking": "Eating/Drinking",
+            "eating/drinking": "Eating/Drinking",
+            "using phone": "On Phone",
+            "on phone call": "On Phone",
+            "on phone": "On Phone",
+            "resting / sleeping": "Resting",
+            "resting": "Resting",
+            "talking": "Talking",
+            "grooming": "Grooming",
+            "walking": "Walking",
+            "standing": "Standing",
+            "sitting": "Sitting",
+        }
         if vlm_activities and thresholds.enable_vlm_activity:
             vlm_ttl = max(3.0, float(thresholds.vlm_ttl_seconds))
             vlm_min_c = float(thresholds.vlm_min_confidence)
@@ -3013,7 +3039,8 @@ class CameraZoneAnalyzer:
                 verdict = vlm_activities.get(tid)
                 if not verdict:
                     continue
-                age = now - float(verdict.get("updated_at", -1e9))
+                verdict_ts = float(verdict.get("updated_at", -1e9))
+                age = now - verdict_ts
                 conf_v = float(verdict.get("confidence", 0.0))
                 if age > vlm_ttl or conf_v < vlm_min_c:
                     continue
@@ -3023,18 +3050,56 @@ class CameraZoneAnalyzer:
                     cur_tag == "Walking" and person_travel_span.get(tid, 0.0) >= 0.08
                 ):
                     continue
-                v_act = str(verdict.get("activity") or "").strip()
-                if v_act:
-                    person_activity_tag[tid] = v_act
-                    person_action_label[tid] = v_act
-                    if v_act in {"Using Phone", "On Phone Call"}:
-                        if not person_on_phone.get(tid, False):
-                            self._person_phone_seconds[tid] = (
-                                self._person_phone_seconds.get(tid, 0.0) + observed_dt
-                            )
-                        person_on_phone[tid] = True
-                    elif v_act in {"Working on Laptop", "Talking", "Reading / Writing", "Eating / Drinking"}:
-                        person_on_phone[tid] = False
+                v_act_raw = str(verdict.get("activity") or "").strip()
+                if v_act_raw:
+                    v_act_canon = _vlm_to_canonical.get(v_act_raw.lower(), v_act_raw)
+                    is_vlm_phone = v_act_canon == "On Phone"
+                    prev_ts_s, prev_streak = self._vlm_phone_streak.get(tid, (-1e9, 0))
+                    if abs(verdict_ts - prev_ts_s) > 1e-4:
+                        vlm_streak = (prev_streak + 1) if is_vlm_phone else 0
+                        self._vlm_phone_streak[tid] = (verdict_ts, vlm_streak)
+                    else:
+                        vlm_streak = prev_streak
+
+                    if is_vlm_phone:
+                        has_real_phone_evidence = bool(
+                            person_on_phone.get(tid, False)
+                            or person_phones_in_hand.get(tid)
+                        )
+                        at_workstation_now = bool(
+                            person_laptops.get(tid)
+                            or person_monitors.get(tid)
+                            or person_kb_mouse.get(tid)
+                            or cur_tag in {"Laptop Work", "Monitor Work", "Reading/Writing"}
+                        )
+                        # Guard against single-frame chin-rest-at-laptop false "Using Phone" verdicts:
+                        # when a person is at an open laptop/book with NO phone box in hand, require
+                        # >= 2 consecutive high-confidence (>= 0.80) VLM phone verdicts.
+                        allow_vlm_phone = (
+                            has_real_phone_evidence
+                            or (not at_workstation_now)
+                            or (conf_v >= 0.80 and vlm_streak >= 2)
+                            or (conf_v >= 0.90 and kps_by_tid.get(tid) is None)
+                        )
+                        if allow_vlm_phone:
+                            person_activity_tag[tid] = "On Phone"
+                            person_action_label[tid] = "On Phone"
+                            if not person_on_phone.get(tid, False):
+                                self._person_phone_seconds[tid] = (
+                                    self._person_phone_seconds.get(tid, 0.0) + observed_dt
+                                )
+                            person_on_phone[tid] = True
+                        else:
+                            # Keep confirmed desk work cleanly visible without adding fake phone time
+                            if cur_tag == "Sitting" and (person_laptops.get(tid) or person_kb_mouse.get(tid)):
+                                person_activity_tag[tid] = "Laptop Work"
+                                person_action_label[tid] = "Laptop Work"
+                            person_on_phone[tid] = False
+                    else:
+                        person_activity_tag[tid] = v_act_canon
+                        person_action_label[tid] = v_act_canon
+                        if v_act_canon in {"Laptop Work", "Monitor Work", "Talking", "Reading/Writing", "Eating/Drinking", "Resting"}:
+                            person_on_phone[tid] = False
                 if bool(verdict.get("desk_clutter_clothes", False)):
                     bx1 = max(0.0, float(bbox[0]) / max(1, frame_w))
                     by1 = max(0.0, float(bbox[1]) / max(1, frame_h))
@@ -3076,6 +3141,7 @@ class CameraZoneAnalyzer:
             self._track_seen_frames.pop(tid, None)
             self._track_confirmed.discard(tid)
             self._person_on_phone_nokps_hits.pop(tid, None)
+            self._vlm_phone_streak.pop(tid, None)
         self._hires_round_robin_cursor = (self._hires_round_robin_cursor + 1) % 1024
 
         # Un-zoned Floor Call fallback: when no table/seat zones exist on this camera yet,
@@ -3400,8 +3466,8 @@ class CameraZoneAnalyzer:
                 if person_on_phone.get(otid, False):
                     z_on_phone = True
                 act_o = person_activity_tag.get(otid, "Sitting")
-                if act_o == "On Phone" or z_best_act == "Empty":
-                    z_best_act = act_o
+                if act_o in {"On Phone", "Using Phone", "On Phone Call"} or z_best_act == "Empty":
+                    z_best_act = "On Phone" if act_o in {"Using Phone", "On Phone Call"} else act_o
                 elif z_best_act == "Sitting" and act_o not in {"Sitting", "Empty"}:
                     z_best_act = act_o
             if effective_occupied:
@@ -3825,12 +3891,21 @@ class CameraZoneAnalyzer:
             cv2.rectangle(out, (x1_px, y1_px), (x2_px, y2_px), box_col, b_thick, cv2.LINE_AA)
 
             act_tag = str(person.get("activity_tag") or "Sitting")
+            _display_map = {
+                "Working on Laptop": "Laptop Work",
+                "Reading / Writing": "Reading/Writing",
+                "Eating / Drinking": "Eating/Drinking",
+                "Resting / Sleeping": "Resting",
+                "Using Phone": "On Phone",
+                "On Phone Call": "On Phone",
+            }
+            act_tag = _display_map.get(act_tag, act_tag)
             who = emp_name if emp_name else f"Person {person['tid']}"
             if is_call:
                 short_lbl = f"{who}  •  CALLING WAITER"
-            elif on_phone:
+            elif on_phone or act_tag == "On Phone":
                 short_lbl = f"{who}  •  ON PHONE"
-            elif act_tag in {"Laptop Work", "Monitor Work", "Reading/Writing", "Eating/Drinking", "Talking", "Walking", "Grooming"}:
+            elif act_tag in {"Laptop Work", "Monitor Work", "Reading/Writing", "Eating/Drinking", "Talking", "Walking", "Grooming", "Resting"}:
                 short_lbl = f"{who}  •  {act_tag}"
             elif person["is_staff"]:
                 short_lbl = f"{who}  •  Staff"

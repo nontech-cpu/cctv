@@ -196,7 +196,7 @@ def test_tracker_fusion_rfdetr_compat_and_vlm_semantic_override():
             }
         },
     )
-    assert analyzer.last_overlay_persons[0]["activity_tag"] == "Using Phone"
+    assert analyzer.last_overlay_persons[0]["activity_tag"] == "On Phone"
     assert any("VLM" in str(c.get("label", "")) for c in analyzer.last_clutter_boxes)
 
     # Tick 3 with expired VLM verdict (age > 12s): cleanly reverts without getting stuck
@@ -214,7 +214,7 @@ def test_tracker_fusion_rfdetr_compat_and_vlm_semantic_override():
             }
         },
     )
-    assert analyzer.last_overlay_persons[0]["activity_tag"] != "Using Phone"
+    assert analyzer.last_overlay_persons[0]["activity_tag"] != "On Phone"
 
 
 def test_rfdetr_small_live_openvino_smoke():
@@ -322,4 +322,148 @@ def test_botsort_reid_encoder_and_frameless_fallback():
     assert abs(float(np.linalg.norm(feats[0])) - 1.0) < 1e-3
     # Dimension is either 304 (OSNet-AIN 256 + HSV 48) or 48 (HSV fallback)
     assert feats[0].shape[0] in (48, 304)
+
+
+def test_rfdetr_laptop_035_retained_and_suppresses_screen_phone_ghost():
+    """Verify Mitali's real RF-DETR laptop (conf=0.35) is kept and blocks low-conf screen phone ghosts."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    thresholds = DynamicThresholds(enable_vlm_activity=False)
+    det_res = _CompatResult(
+        _CompatBoxes(
+            xyxy=np.array(
+                [
+                    [332, 153, 408, 276],  # Person (Mitali)
+                    [298, 214, 353, 255],  # Open laptop (conf=0.35, exact screenshot value!)
+                    [296, 199, 321, 212],  # Weak phone ghost inside laptop screen (conf=0.25)
+                ],
+                dtype=np.float32,
+            ),
+            conf=np.array([0.82, 0.35, 0.25], dtype=np.float32),
+            cls=np.array([0.0, 63.0, 67.0], dtype=np.float32),
+        )
+    )
+    analyzer.process_frame(
+        frame_shape=(480, 640),
+        pose_result=None,
+        detect_result=det_res,
+        thresholds=thresholds,
+        now=10.0,
+    )
+    assert any(o.get("category") == "laptop" for o in analyzer.last_overlay_objects)
+    assert not any(o.get("category") == "phone" and o.get("state") == "in_hand" for o in analyzer.last_overlay_objects)
+
+
+def test_vlm_chin_rest_at_laptop_does_not_fake_using_phone():
+    """Verify single noisy VLM 'Using Phone' verdict with pose+laptop & no phone box does NOT flip on_phone."""
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self._arr = arr
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    class _FakeBoxes:
+        def __init__(self, xyxy, conf, cls):
+            self.xyxy = _FakeTensor(xyxy)
+            self.conf = _FakeTensor(conf)
+            self.cls = _FakeTensor(cls)
+            self.id = None
+
+        def __len__(self):
+            return len(self.conf._arr)
+
+    class _FakeKeypoints:
+        def __init__(self, data):
+            self.data = _FakeTensor(data)
+
+    class _FakePoseResult:
+        def __init__(self, xyxy, kps):
+            self.boxes = _FakeBoxes(xyxy, np.array([0.92], dtype=np.float32), np.array([0.0], dtype=np.float32))
+            self.keypoints = _FakeKeypoints(kps)
+            self.obb = None
+            self.masks = None
+            self.orig_shape = (480, 640)
+            self.names = {0: "person"}
+
+    # Seated person facing open laptop: left wrist resting on laptop keyboard, right wrist under chin
+    kps = np.zeros((1, 17, 3), dtype=np.float32)
+    kps[0, 0] = [380, 195, 0.90]   # nose
+    kps[0, 1] = [372, 185, 0.85]   # l_eye
+    kps[0, 2] = [388, 185, 0.85]   # r_eye
+    kps[0, 3] = [362, 192, 0.70]   # l_ear
+    kps[0, 4] = [398, 192, 0.70]   # r_ear
+    kps[0, 5] = [350, 232, 0.95]   # l_shoulder
+    kps[0, 6] = [405, 232, 0.95]   # r_shoulder
+    kps[0, 7] = [330, 285, 0.90]   # l_elbow
+    kps[0, 8] = [410, 278, 0.90]   # r_elbow
+    kps[0, 9] = [325, 255, 0.90]   # l_wrist (on laptop keyboard!)
+    kps[0, 10] = [378, 212, 0.90]  # r_wrist (resting under chin!)
+    kps[0, 11] = [360, 315, 0.80]  # l_hip
+    kps[0, 12] = [402, 315, 0.80]  # r_hip
+
+    pose_res = _FakePoseResult(np.array([[325, 165, 425, 340]], dtype=np.float32), kps)
+    det_res = _CompatResult(
+        _CompatBoxes(
+            xyxy=np.array([[325, 165, 425, 340], [295, 230, 355, 280]], dtype=np.float32),
+            conf=np.array([0.85, 0.35], dtype=np.float32),
+            cls=np.array([0.0, 63.0], dtype=np.float32),
+        )
+    )
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    thresholds = DynamicThresholds(enable_vlm_activity=True, vlm_ttl_seconds=12.0, vlm_min_confidence=0.55)
+
+    # Tick 1: Establish track
+    analyzer.process_frame(frame_shape=(480, 640), pose_result=pose_res, detect_result=det_res, thresholds=thresholds, now=100.0)
+    tid = int(analyzer.last_overlay_persons[0]["tid"])
+
+    # Tick 2: Single noisy VLM "Using Phone" (0.76) -> must NOT flip on_phone=True or add phone_seconds!
+    analyzer.process_frame(
+        frame_shape=(480, 640),
+        pose_result=pose_res,
+        detect_result=det_res,
+        thresholds=thresholds,
+        now=101.0,
+        vlm_activities={tid: {"activity": "Using Phone", "confidence": 0.76, "updated_at": 100.8}},
+    )
+    assert analyzer.last_overlay_persons[0]["on_phone"] is False
+    assert analyzer.last_overlay_persons[0]["phone_seconds"] == 0.0
+    assert analyzer.last_overlay_persons[0]["activity_tag"] == "Laptop Work"
+
+    # Tick 3: VLM "Working on Laptop" normalizes cleanly to canonical "Laptop Work"
+    analyzer.process_frame(
+        frame_shape=(480, 640),
+        pose_result=pose_res,
+        detect_result=det_res,
+        thresholds=thresholds,
+        now=103.0,
+        vlm_activities={tid: {"activity": "Working on Laptop", "confidence": 0.88, "updated_at": 102.8}},
+    )
+    assert analyzer.last_overlay_persons[0]["activity_tag"] == "Laptop Work"
+    assert analyzer.last_overlay_persons[0]["on_phone"] is False
+
+    # Tick 4 & 5: Two DISTINCT consecutive high-conf (>= 0.80) VLM phone verdicts DO override to On Phone
+    analyzer.process_frame(
+        frame_shape=(480, 640),
+        pose_result=pose_res,
+        detect_result=det_res,
+        thresholds=thresholds,
+        now=105.0,
+        vlm_activities={tid: {"activity": "Using Phone", "confidence": 0.86, "updated_at": 104.8}},
+    )
+    assert analyzer.last_overlay_persons[0]["on_phone"] is False  # 1st verdict alone blocked
+    analyzer.process_frame(
+        frame_shape=(480, 640),
+        pose_result=pose_res,
+        detect_result=det_res,
+        thresholds=thresholds,
+        now=108.0,
+        vlm_activities={tid: {"activity": "Using Phone", "confidence": 0.88, "updated_at": 107.8}},
+    )
+    assert analyzer.last_overlay_persons[0]["on_phone"] is True
+    assert analyzer.last_overlay_persons[0]["activity_tag"] == "On Phone"
+
 
