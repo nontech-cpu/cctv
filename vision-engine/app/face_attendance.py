@@ -1275,6 +1275,13 @@ class FaceAttendanceMatcher:
         head_map = head_norms or {}
         bbox_map = {tid: bbox_norm for tid, bbox_norm in tracked_norms}
         back_turned_tids = {tid for tid, kp in kps_map.items() if _is_back_turned_pose(kp)}
+        overlapping_tids: set[int] = set()
+        for idx_a, (tid_a, box_a) in enumerate(tracked_norms):
+            for idx_b in range(idx_a + 1, len(tracked_norms)):
+                tid_b, box_b = tracked_norms[idx_b]
+                if _bbox_norm_iou(box_a, box_b) >= 0.15:
+                    overlapping_tids.add(tid_a)
+                    overlapping_tids.add(tid_b)
         track_to_face_ctx: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
 
         for tid, bbox_norm in tracked_norms:
@@ -1294,14 +1301,13 @@ class FaceAttendanceMatcher:
             # can NEVER permanently block fast Re-ID / track stitching recovery.
             if st.had_face_mismatch and (now - st.had_face_mismatch_at) > 6.0:
                 st.had_face_mismatch = False
-            # Auto-expire unverified locks (anchor/torso/low-conf) after 45s; keep continuous
-            # same-day OSNet body Re-ID locks alive while ByteTrack holds the track uninterrupted
-            # (only mismatch strikes or leaving the frame end the lock — eliminates mid-desk OUT splits).
+            # Auto-expire unverified body_reid locks after 12s and anchor/torso locks after 45s without face confirmation;
+            # confirmed Re-ID/face locks stay active as long as last_verified_at stays fresh.
             if (
                 st.locked_emp_id is not None
                 and not st.strong_face_verified
                 and (
-                    (st.locked_by_body_reid and (now - st.last_verified_at) > 25.0)
+                    (st.locked_by_body_reid and (now - st.last_verified_at) > 12.0)
                     or (not st.locked_by_body_reid and (now - st.last_verified_at) > 45.0)
                 )
             ):
@@ -1326,7 +1332,7 @@ class FaceAttendanceMatcher:
                 tracks_needing_check.append((tid, bbox_norm, st))
 
         # Capture any newly dropped verified tracks into occlusion-safe stitch cache before ByteTrack gaps break identity
-        stitch_win = max(45.0, float(track_stitch_window_seconds))
+        stitch_win = max(5.0, min(15.0, float(track_stitch_window_seconds)))
         for prev_tid, prev_st in self._track_states.items():
             if (
                 prev_tid not in active_tids
@@ -1851,6 +1857,7 @@ class FaceAttendanceMatcher:
                 st = self._track_states.get(tid)
                 if (
                     st is None
+                    or tid in overlapping_tids
                     or st.locked_emp_id is not None
                     or st.candidate_emp_id is not None
                     or st.had_face_mismatch
@@ -1985,14 +1992,6 @@ class FaceAttendanceMatcher:
                     self._record_torso_signature(st.locked_emp_id, tsig)
 
         if enable_body_reid and self._body_reid is not None:
-            overlapping_tids: set[int] = set()
-            for idx_a, (tid_a, box_a) in enumerate(tracked_norms):
-                for idx_b in range(idx_a + 1, len(tracked_norms)):
-                    tid_b, box_b = tracked_norms[idx_b]
-                    if _bbox_norm_iou(box_a, box_b) >= 0.15:
-                        overlapping_tids.add(tid_a)
-                        overlapping_tids.add(tid_b)
-
             for tid, bbox_norm in tracked_norms:
                 st = self._track_states.get(tid)
                 if st is None or st.locked_emp_id is None:
@@ -2227,6 +2226,7 @@ class FaceAttendanceMatcher:
                     winner_tid,
                 )
                 self._clear_lock(loser_st)
+                self._recently_cleared_tids.add(loser_tid)
 
         track_identities: dict[int, dict[str, Any]] = {}
         present_employees: dict[int, dict[str, Any]] = {}

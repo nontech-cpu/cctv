@@ -286,3 +286,109 @@ def test_office_mode_never_renders_staff_waiter_pill():
     labels = [lbl for lbl, _ in analyzer.last_placed_person_pills]
     assert labels == ["Parul"]
     assert th.enable_waiter_call_alerts is False
+
+
+def test_layer4_mutual_exclusivity_populates_recently_cleared_and_blocks_dual_clones(tmp_path):
+    """Clone track unlock MUST populate pop_recently_cleared_tids AND tracker_logic must deduplicate track_identities."""
+    from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    rng = np.random.default_rng(11)
+    v_parul = rng.standard_normal(512).astype(np.float32)
+    v_parul /= np.linalg.norm(v_parul)
+    matcher.reload_employees(
+        [{"id": 5, "name": "Parul", "role": "employee", "active": True, "face_embeddings": [v_parul.tolist()]}]
+    )
+
+    class _NoDet:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._detector = _NoDet()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+
+    # Two tracks both claim Parul: Track 1 (low-conf anchor) and Track 2 (strong face verified)
+    matcher._track_states[1] = _TrackIdentityState(
+        locked_emp_id=5,
+        locked_name="Parul",
+        locked_role="employee",
+        locked_conf=0.45,
+        locked_by_anchor=True,
+        strong_face_verified=False,
+        first_seen_at=10.0,
+        last_verified_at=10.0,
+        last_seen_at=10.0,
+    )
+    matcher._track_states[2] = _TrackIdentityState(
+        locked_emp_id=5,
+        locked_name="Parul",
+        locked_role="employee",
+        locked_conf=0.78,
+        strong_face_verified=True,
+        first_seen_at=10.0,
+        last_verified_at=12.0,
+        last_seen_at=12.0,
+    )
+    frame = np.full((720, 1280, 3), 180, dtype=np.uint8)
+    ids, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[
+            (1, (0.40, 0.65, 0.62, 0.96)),
+            (2, (0.58, 0.38, 0.76, 0.85)),
+        ],
+        now=13.0,
+        enable_body_reid=False,
+    )
+    assert 2 in ids and 1 not in ids
+    cleared = matcher.pop_recently_cleared_tids()
+    assert 1 in cleared
+
+    # Even if an upstream map erroneously passes duplicate employee_id=5 on two tracks,
+    # CameraZoneAnalyzer.process_frame MUST keep only the highest-confidence track.
+    import torch
+
+    analyzer = CameraZoneAnalyzer(camera_id=9)
+
+    class _Boxes:
+        def __init__(self):
+            self.xyxy = torch.tensor(
+                [[500.0, 450.0, 750.0, 690.0], [740.0, 260.0, 960.0, 610.0]],
+                dtype=torch.float32,
+            )
+            self.conf = torch.tensor([0.92, 0.93], dtype=torch.float32)
+            self.cls = torch.tensor([0.0, 0.0], dtype=torch.float32)
+            self.id = torch.tensor([1, 2], dtype=torch.int64)
+
+        def __len__(self):
+            return 2
+
+    class _Kps:
+        def __init__(self):
+            arr = np.zeros((2, 17, 3), dtype=np.float32)
+            arr[0, 0] = [625.0, 500.0, 0.9]
+            arr[1, 0] = [850.0, 320.0, 0.9]
+            self.data = torch.tensor(arr, dtype=torch.float32)
+
+    class _Pose:
+        boxes = _Boxes()
+        keypoints = _Kps()
+        names = {0: "person"}
+        masks = None
+        orig_shape = (720, 1280)
+
+    analyzer.process_frame(
+        (720, 1280),
+        _Pose(),
+        None,
+        DynamicThresholds(enable_vlm_activity=False, enable_waiter_call_alerts=False),
+        now=20.0,
+        track_identities={
+            1: {"employee_id": 5, "name": "Parul", "role": "employee", "confidence": 0.45},
+            2: {"employee_id": 5, "name": "Parul", "role": "employee", "confidence": 0.78},
+        },
+    )
+    parul_rows = [p for p in analyzer.last_overlay_persons if p.get("employee_id") == 5]
+    assert len(parul_rows) == 1
+    assert parul_rows[0]["tid"] == 2

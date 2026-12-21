@@ -14,7 +14,7 @@ if str(VISION_DIR) not in sys.path:
 from app.camera_stream import CameraStream  # noqa: E402
 from app.config import DEFAULT_MODELS_DIR, VisionSettings  # noqa: E402
 from app.hardware_detector import AdaptiveModelManager  # noqa: E402
-from app.vlm_activity import VLMConfig, VLMActivityEngine  # noqa: E402
+from app.vlm_activity import CLIP_PROMPT_VERSION, VLMConfig, VLMActivityEngine  # noqa: E402
 
 
 def test_recommend_preset_for_pc_specs_and_camera_scaling():
@@ -127,7 +127,7 @@ def test_clip_fast_prompt_cache_and_inference(tmp_path, monkeypatch):
     feats[2, 2] = 1.0
     np.savez(
         eng.clip_fast_pe_path(),
-        version=np.array([1], dtype=np.int32),
+        version=np.array([CLIP_PROMPT_VERSION], dtype=np.int32),
         labels=np.array(labels),
         features=feats,
     )

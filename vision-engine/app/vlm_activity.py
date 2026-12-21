@@ -36,7 +36,7 @@ logger = logging.getLogger("vision-engine.vlm")
 
 DEFAULT_CLIP_FAST_MODEL = "CLIP-ViT-B/32-OV"
 DEFAULT_LOCAL_VLM_MODEL = "llmware/Qwen2.5-VL-3B-Instruct-ov-int4"
-CLIP_PROMPT_VERSION = 1
+CLIP_PROMPT_VERSION = 2
 _CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
 _CLIP_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
 
@@ -44,63 +44,53 @@ _CLIP_PROMPT_GROUPS: list[tuple[str, list[str]]] = [
     (
         "Using Phone",
         [
-            "an office worker holding and looking at a smartphone in their hands",
-            "a person texting or scrolling on a mobile phone while sitting at a desk",
-            "a person holding a phone near their lap while seated in an office chair",
+            "a photo of a person holding and looking down at a mobile phone in their hands",
+            "someone texting or scrolling on a smartphone in their lap or hands",
         ],
     ),
     (
         "On Phone Call",
         [
-            "a person holding a smartphone up to their ear on a phone call",
-            "an office worker talking on a mobile phone held beside their head",
+            "someone holding a smartphone up to their ear talking on a call",
         ],
     ),
     (
         "Working on Laptop",
         [
-            "an office worker typing on an open laptop keyboard on a desk",
-            "a person sitting in front of a laptop computer screen and working",
-            "a person looking at a desktop computer monitor while working at an office desk",
-        ],
-    ),
-    (
-        "Talking",
-        [
-            "two people sitting near a desk facing each other and having a conversation",
-            "a person turned toward a coworker speaking and discussing without looking at a laptop",
+            "a photo of an office worker typing on an open laptop keyboard",
+            "someone sitting at a desk looking at a computer monitor screen",
         ],
     ),
     (
         "Reading / Writing",
         [
-            "a person writing notes on a paper notebook with a pen at a desk",
-            "a person reading a printed book or paper document at a table",
+            "someone writing notes on a paper notebook with a pen",
+            "someone reading a printed book or paper document",
         ],
     ),
     (
         "Eating / Drinking",
         [
-            "a person eating lunch from a bowl, plate, or lunchbox with a spoon or fork at a table",
-            "a person holding a cup, mug, or water bottle and drinking at a desk",
+            "a photo of someone eating food or lunch from a lunchbox or bowl at a table",
+            "someone drinking from a cup or water bottle",
         ],
     ),
     (
         "Grooming",
         [
-            "a person adjusting their hair, glasses, or touching their face",
+            "someone adjusting their hair or glasses with their hand",
         ],
     ),
     (
         "Resting / Sleeping",
         [
-            "a person resting with their head down on a desk or sleeping in a chair",
+            "someone resting with their head down on a table or sleeping",
         ],
     ),
     (
         "Sitting",
         [
-            "a person sitting idle in an office chair without using a phone, laptop, or food",
+            "someone sitting quietly at a table with empty hands doing nothing",
         ],
     ),
 ]
@@ -166,12 +156,11 @@ def extract_person_context_crop(
     bbox_norm: tuple[float, float, float, float],
     max_dim: int = 512,
     spotlight: bool = True,
+    pad_x_ratio: float = 0.55,
+    pad_y_top: float = 0.14,
+    pad_y_bottom: float = 0.28,
 ) -> Optional[np.ndarray]:
-    """Extract a wide, sharp RGB crop around a tracked person with a cyan target spotlight.
-
-    The outer ±55% horizontal context stays visible (dimmed ~22%) so talking coworkers and nearby
-    objects remain legible, while the bright cyan box prevents VLM confusion on overlapping desks.
-    """
+    """Extract a sharp RGB crop around a tracked person with optional cyan target spotlight."""
     if frame_bgr is None or frame_bgr.size == 0:
         return None
     h, w = frame_bgr.shape[:2]
@@ -179,11 +168,10 @@ def extract_person_context_crop(
     bw = max(0.02, float(x2 - x1))
     bh = max(0.02, float(y2 - y1))
 
-    # Wide horizontal context (±55% width) ensures talking coworkers remain clearly visible inside the crop
-    px1 = max(0, int(round((x1 - 0.55 * bw) * w)))
-    py1 = max(0, int(round((y1 - 0.14 * bh) * h)))
-    px2 = min(w, int(round((x2 + 0.55 * bw) * w)))
-    py2 = min(h, int(round((y2 + 0.28 * bh) * h)))
+    px1 = max(0, int(round((x1 - pad_x_ratio * bw) * w)))
+    py1 = max(0, int(round((y1 - pad_y_top * bh) * h)))
+    px2 = min(w, int(round((x2 + pad_x_ratio * bw) * w)))
+    py2 = min(h, int(round((y2 + pad_y_bottom * bh) * h)))
     if (px2 - px1) < 32 or (py2 - py1) < 32:
         return None
 
@@ -496,7 +484,15 @@ class VLMActivityEngine:
 
         allow_dl = str(os.environ.get("VLM_ALLOW_RUNTIME_DOWNLOAD", "")).strip().lower() in {"1", "true", "yes"}
         try:
-            if not self.is_clip_fast_cached():
+            need_prepare = not self.is_clip_fast_cached()
+            if not need_prepare:
+                try:
+                    pe_chk = np.load(self.clip_fast_pe_path(), allow_pickle=False)
+                    if int(pe_chk["version"][0]) != CLIP_PROMPT_VERSION:
+                        self.prepare_clip_fast(allow_download=allow_dl)
+                except Exception:
+                    pass
+            if need_prepare:
                 prepared = self.prepare_clip_fast(allow_download=allow_dl)
                 if not prepared:
                     self._clip_failed_until = time.monotonic() + 300.0

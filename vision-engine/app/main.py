@@ -857,15 +857,15 @@ class VisionEngineService:
                                 cw_c, ch_c = cx1 - cx0, cy1 - cy0
                                 if cw_c >= 40 and ch_c >= 40:
                                     up_sc = 2.0 if min(cw_c, ch_c) < 220 else 1.0
-                                    wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc))
+                                    wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, prio_m))
                         raw_crops_data = []
-                        for (cx0, cy0, cx1, cy1, up_sc) in wrist_crops_spec:
+                        for (cx0, cy0, cx1, cy1, up_sc, is_prio) in wrist_crops_spec:
                             c_raw = frame[cy0:cy1, cx0:cx1]
                             if up_sc > 1.0:
                                 c_raw = cv2.resize(c_raw, (0, 0), fx=up_sc, fy=up_sc, interpolation=cv2.INTER_CUBIC)
                             else:
                                 c_raw = c_raw.copy()
-                            raw_crops_data.append((cx0, cy0, up_sc, c_raw))
+                            raw_crops_data.append((cx0, cy0, up_sc, c_raw, is_prio))
                         obj_model_name_snap = str(thresholds.object_detect_model or "rfdetr-small")
                         wrist_phone_conf_snap = max(0.15, float(thresholds.phone_confidence) - 0.08)
 
@@ -899,17 +899,32 @@ class VisionEngineService:
                                         model_name=mname,
                                         imgsz=320,
                                     )
-                                    for cx0, cy0, up_sc, cimg in wcrops:
-                                        with self._obj_infer_lock:
-                                            wr = roi_m.predict(
-                                                cimg,
-                                                imgsz=320,
-                                                conf=wconf,
-                                                classes=[67],
-                                                device=dv,
-                                                half=hf,
-                                                verbose=False,
-                                            )
+                                    use_rfdetr_prio = str(mname).lower().startswith("rfdetr-")
+                                    rf_prio_used = 0
+                                    for cx0, cy0, up_sc, cimg, is_prio in wcrops:
+                                        use_dm = bool(use_rfdetr_prio and is_prio and rf_prio_used < 2)
+                                        if use_dm:
+                                            rf_prio_used += 1
+                                            with self._obj_infer_lock:
+                                                wr = dm.predict(
+                                                    cimg,
+                                                    imgsz=dsz,
+                                                    conf=max(0.18, float(wconf)),
+                                                    device=dv,
+                                                    half=hf,
+                                                    verbose=False,
+                                                )
+                                        else:
+                                            with self._obj_infer_lock:
+                                                wr = roi_m.predict(
+                                                    cimg,
+                                                    imgsz=320,
+                                                    conf=wconf,
+                                                    classes=[67],
+                                                    device=dv,
+                                                    half=hf,
+                                                    verbose=False,
+                                                )
                                         if wr and wr[0].boxes is not None and len(wr[0].boxes) > 0:
                                             bxy = wr[0].boxes.xyxy.cpu().numpy()
                                             bcf = wr[0].boxes.conf.cpu().numpy()
@@ -1320,7 +1335,20 @@ class VisionEngineService:
                     if due_candidates:
                         due_candidates.sort(key=lambda item: (item[0], item[1]))
                         _, _, target_tid, target_bbox, target_p = due_candidates[0]
-                        crop_rgb = extract_person_context_crop(frame, target_bbox, max_dim=512)
+                        is_clip_fast = str(thresholds.vlm_backend or "clip_fast").strip().lower() == "clip_fast"
+                        crop_rgb = (
+                            extract_person_context_crop(
+                                frame,
+                                target_bbox,
+                                max_dim=384,
+                                spotlight=False,
+                                pad_x_ratio=0.06,
+                                pad_y_top=0.06,
+                                pad_y_bottom=0.08,
+                            )
+                            if is_clip_fast
+                            else extract_person_context_crop(frame, target_bbox, max_dim=512)
+                        )
                         if crop_rgb is not None:
                             cam_checked[target_tid] = now_proc
                             # Only pass neutral viewing angle — NEVER inject biased laptop_at_desk/phone_box hints!
@@ -1387,17 +1415,27 @@ class VisionEngineService:
                                 if ctid not in f_identities:
                                     merged_ids.pop(ctid, None)
                             for k_id, v_id in f_identities.items():
+                                new_emp = v_id.get("employee_id")
+                                if new_emp is not None:
+                                    for prev_k in [
+                                        pk
+                                        for pk, pv in list(merged_ids.items())
+                                        if pk != k_id and pv.get("employee_id") == new_emp
+                                    ]:
+                                        merged_ids.pop(prev_k, None)
                                 merged_ids[k_id] = v_id
                             active_now_tids = {int(p["tid"]) for p in analyzer.last_overlay_persons}
                             merged_ids = {k_m: v_m for k_m, v_m in merged_ids.items() if k_m in active_now_tids}
                             self._last_identities[cid] = merged_ids
                         for p in analyzer.last_overlay_persons:
                             ptid = int(p["tid"])
-                            if ptid in f_identities:
-                                ident = f_identities[ptid]
+                            if ptid in merged_ids:
+                                ident = merged_ids[ptid]
+                                p["employee_id"] = ident.get("employee_id")
                                 p["employee_name"] = ident["name"]
                                 p["employee_role"] = ident["role"]
-                            elif ptid in f_cleared_tids:
+                            elif ptid in f_cleared_tids or p.get("employee_name") is not None:
+                                p["employee_id"] = None
                                 p["employee_name"] = None
                                 p["employee_role"] = None
                     except Exception as exc:

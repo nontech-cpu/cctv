@@ -3596,10 +3596,23 @@ class CameraZoneAnalyzer:
                 }
             )
 
-        # Cache normalized overlay data for on-demand Watch Live ?overlay=true rendering
-        # + Zero-frame spatial identity carryover for already-verified employees during brief ByteTrack ID hops
+        # Enforce strict 1-Employee-to-1-Track invariant on incoming identity map (zero duplicate name pills!)
         overlay_persons: list[dict[str, Any]] = []
-        id_map = dict(track_identities or {})
+        raw_id_map = dict(track_identities or {})
+        id_map: dict[int, dict[str, Any]] = {}
+        active_tids_set = {tid for tid, _, _ in tracked_persons}
+        best_tid_by_emp: dict[int, tuple[float, int]] = {}
+        for tid_k, ident_v in raw_id_map.items():
+            if tid_k not in active_tids_set or not ident_v or ident_v.get("employee_id") is None:
+                continue
+            eid_k = int(ident_v["employee_id"])
+            conf_k = float(ident_v.get("confidence", 0.0))
+            prev_best = best_tid_by_emp.get(eid_k)
+            if prev_best is None or conf_k > prev_best[0]:
+                if prev_best is not None:
+                    id_map.pop(prev_best[1], None)
+                best_tid_by_emp[eid_k] = (conf_k, tid_k)
+                id_map[tid_k] = ident_v
         zone_name_by_id = {z.id: z.name for z in self.zones}
         active_emp_ids_now: set[int] = set()
         for tid_v, bbox_v, _ in tracked_persons:

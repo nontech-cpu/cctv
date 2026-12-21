@@ -158,3 +158,24 @@ def test_adaptive_vlm_ttl_keeps_verdict_alive_for_slow_cpu_round_robin():
     assert p["activity_tag"] == "On Phone"
     assert p["phone_evidence"] == "vlm"
     assert "VLM: On Phone" in p["activity_reason"]
+
+
+def test_clip_fast_tight_crop_has_no_neighbor_distraction():
+    """Tight clip_fast crop avoids neighboring desk clutter/coworkers while spotlight preserves wide VLM crop."""
+    from app.vlm_activity import _CLIP_PROMPT_GROUPS, CLIP_PROMPT_VERSION, extract_person_context_crop
+
+    assert CLIP_PROMPT_VERSION >= 2
+    assert all(lbl != "Talking" for lbl, _ in _CLIP_PROMPT_GROUPS)
+    frame = np.full((720, 1280, 3), 180, dtype=np.uint8)
+    tight = extract_person_context_crop(
+        frame,
+        (0.45, 0.25, 0.60, 0.70),
+        max_dim=384,
+        spotlight=False,
+        pad_x_ratio=0.06,
+        pad_y_top=0.06,
+        pad_y_bottom=0.08,
+    )
+    wide = extract_person_context_crop(frame, (0.45, 0.25, 0.60, 0.70), max_dim=512, spotlight=True)
+    assert tight is not None and wide is not None
+    assert tight.shape[1] < wide.shape[1]
