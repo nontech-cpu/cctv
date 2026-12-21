@@ -512,12 +512,12 @@ class ActionSequenceClassifier:
         wrists_occluded = all(curr[wi, 2] < conf_th for wi in (9, 10))
         any_wrist_occluded = any(curr[wi, 2] < conf_th for wi in (9, 10))
         pose_view = _estimate_pose_view(curr)
-        # Own-laptop fallback: (a) both wrists occluded behind screen, (b) back/side-facing person centered
-        # at an open laptop whose torso blocks one or both hands, OR (c) external keyboard typing spread
+        # Own-laptop fallback: require genuine screen-facing / typing posture rather than
+        # blindly assuming side-view + hidden wrist == Laptop Work (which breaks lap-phone & Talking!).
         facing_laptop = False
+        ear_xs_f = [float(curr[i, 0]) for i in (3, 4) if curr[i, 2] >= 0.25]
+        head_dir_x = (float(curr[0, 0]) - (sum(ear_xs_f) / len(ear_xs_f))) if (curr[0, 2] >= 0.25 and ear_xs_f) else 0.0
         if laptop_boxes_norm and not arms_hanging_in_lap and not phone_in_hand_confirmed:
-            ear_xs_f = [float(curr[i, 0]) for i in (3, 4) if curr[i, 2] >= 0.25]
-            head_dir_x = (float(curr[0, 0]) - (sum(ear_xs_f) / len(ear_xs_f))) if (curr[0, 2] >= 0.25 and ear_xs_f) else 0.0
             both_wrists_vis = curr[9, 2] >= conf_th and curr[10, 2] >= conf_th
             typing_spread = bool(
                 both_wrists_vis
@@ -526,19 +526,19 @@ class ActionSequenceClassifier:
             )
             for lx1, ly1, lx2, ly2 in laptop_boxes_norm:
                 lcx, lcy = (lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5
+                head_facing_lap = (abs(head_dir_x) < 0.010) or ((head_dir_x * (lcx - sh_cx)) >= 0.0)
                 if wrists_occluded:
-                    if abs(lcx - sh_cx) <= max(0.11, eff_sh_w * 1.15) and 0.0 <= (lcy - sh_mid_y) <= max(0.16, eff_torso_h * 1.15):
+                    if head_facing_lap and abs(lcx - sh_cx) <= max(0.11, eff_sh_w * 1.15) and 0.0 <= (lcy - sh_mid_y) <= max(0.16, eff_torso_h * 1.15):
                         facing_laptop = True
                         break
-                elif pose_view in {"back", "side"} and (any_wrist_occluded or pose_view == "back"):
+                elif pose_view == "back" and (any_wrist_occluded or head_facing_lap):
                     if (
-                        abs(lcx - sh_cx) <= max(0.14, eff_sh_w * 1.35)
-                        and (sh_mid_y - 0.12) <= lcy <= (sh_mid_y + max(0.20, eff_torso_h * 1.25))
+                        abs(lcx - sh_cx) <= max(0.13, eff_sh_w * 1.25)
+                        and (sh_mid_y - 0.10) <= lcy <= (sh_mid_y + max(0.18, eff_torso_h * 1.15))
                     ):
                         facing_laptop = True
                         break
                 elif typing_spread and wrists_at_desk:
-                    head_facing_lap = (abs(head_dir_x) < 0.008) or ((head_dir_x * (lcx - sh_cx)) >= 0.0)
                     if head_facing_lap:
                         any_between = any(
                             max(0.0, lx1 - float(curr[wi_f, 0]), float(curr[wi_f, 0]) - lx2) <= 0.11
@@ -549,17 +549,17 @@ class ActionSequenceClassifier:
                         if any_between:
                             facing_laptop = True
                             break
-        # Detect sitting directly in front of a desktop monitor even when keyboard/mouse is occluded by desk edge
-        # or when person faces away/sideways toward the screen
+        # Detect sitting directly in front of a desktop monitor with gaze/hands aligned to that monitor
         facing_monitor = False
         if monitor_boxes_norm and not phone_in_hand_confirmed and (
-            at_kb_mouse or wrists_at_desk or wrists_occluded or pose_view in {"back", "side"}
+            at_kb_mouse or wrists_at_desk or wrists_occluded or pose_view == "back"
         ):
-            max_mx = max(0.10, eff_sh_w * 1.90)
-            max_my = max(0.10, eff_torso_h * 1.45)
+            max_mx = max(0.10, eff_sh_w * 1.75)
+            max_my = max(0.10, eff_torso_h * 1.35)
             for mx1, my1, mx2, my2 in monitor_boxes_norm:
                 mcx, mcy = (mx1 + mx2) * 0.5, (my1 + my2) * 0.5
-                if abs(mcx - sh_cx) <= max_mx and abs(mcy - sh_mid_y) <= max_my:
+                head_facing_mon = (abs(head_dir_x) < 0.010) or ((head_dir_x * (mcx - sh_cx)) >= 0.0)
+                if (at_kb_mouse or head_facing_mon or pose_view == "back") and abs(mcx - sh_cx) <= max_mx and abs(mcy - sh_mid_y) <= max_my:
                     facing_monitor = True
                     break
         at_monitor_desk = bool((at_monitor_hands or facing_monitor) and not (at_laptop or facing_laptop))

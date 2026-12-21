@@ -63,6 +63,7 @@ if exist ".venv\Scripts\python.exe" (
 if exist "frontend\package.json" (
     pushd frontend
     call "%NPM_EXE%" install --no-audit --no-fund
+    call "%NPM_EXE%" run build
     popd
 )
 

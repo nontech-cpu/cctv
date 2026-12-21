@@ -48,5 +48,6 @@ logs/
 Thumbs.db
 *.tmp
 *.zip
+release/
 backend/tryon_media/
 tryon_media/

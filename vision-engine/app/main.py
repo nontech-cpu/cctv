@@ -1204,6 +1204,11 @@ class VisionEngineService:
                             op_log.get("activity_reason") or "pose",
                         )
                     self._last_logged_activity[key_l] = new_act_l
+                active_cam_keys = {(cid, int(opl["tid"])) for opl in analyzer.last_overlay_persons}
+                for old_lk in [k for k in list(self._last_logged_activity.keys()) if k[0] == cid and k not in active_cam_keys]:
+                    self._last_logged_activity.pop(old_lk, None)
+                for old_mk in [k for k in list(self._prev_roi_motion_gray.keys()) if k[0] == cid and k not in active_cam_keys]:
+                    self._prev_roi_motion_gray.pop(old_mk, None)
 
                 # Submit next round-robin person crop to async VLM worker (strictly 1 person in-flight/cam)
                 if (

@@ -295,9 +295,42 @@ export function FloorPlanDashboard({
   };
 
   const activeAlerts = alerts.filter((a) => a.status === "ACTIVE");
+  const needsCameraSetup =
+    cameras.length === 0 ||
+    (hardware.active_cameras === 0 && cameras.every((c) => !c.enabled || c.source === "0"));
 
   return (
     <div className="space-y-6">
+      {needsCameraSetup && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-500/40 bg-indigo-950/30 px-4 py-3 text-sm">
+          <div className="flex items-center gap-3">
+            <Video className="h-5 w-5 shrink-0 text-indigo-400" />
+            <div>
+              <div className="font-semibold text-white">
+                Welcome to VisionOps — Connect Your CCTV Camera to Start
+              </div>
+              <div className="text-xs text-slate-300">
+                Add your camera RTSP URL (e.g. rtsp://user:pass@192.168.1.50:554/stream1) or a local video path in Settings, then upload team photos in Attendance.
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <Link
+              to="/settings"
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+            >
+              Configure Camera
+            </Link>
+            <Link
+              to="/attendance"
+              className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+            >
+              Add Employees
+            </Link>
+          </div>
+        </div>
+      )}
+
       {/* Daily KPI Row */}
       <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">

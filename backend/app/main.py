@@ -19,7 +19,8 @@ import cv2
 import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, selectinload
 
@@ -1464,3 +1465,26 @@ async def vision_websocket(websocket: WebSocket):
     except Exception as ws_exc:
         logging.getLogger("backend.ws").warning("Vision WS closed: %s", ws_exc)
         await ws_manager.disconnect_vision(websocket)
+
+
+def _mount_frontend_spa(target_app: FastAPI) -> None:
+    """Serve built React SPA from frontend/dist on port 8000 for 1-port production installs."""
+    dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    index_html = dist_dir / "index.html"
+    if not index_html.is_file():
+        return
+    assets_dir = dist_dir / "assets"
+    if assets_dir.is_dir():
+        target_app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend_assets")
+
+    @target_app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa_fallback(full_path: str):
+        if full_path.startswith(("api/", "ws/", "tryon_media/", "docs", "redoc", "openapi.json", "health")):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = (dist_dir / full_path).resolve()
+        if full_path and candidate.is_file() and str(candidate).startswith(str(dist_dir.resolve())):
+            return FileResponse(str(candidate))
+        return FileResponse(str(index_html))
+
+
+_mount_frontend_spa(app)

@@ -2589,7 +2589,7 @@ class CameraZoneAnalyzer:
 
         _assign_device_1to1(laptop_boxes_norm, person_laptops, max_anchor_dist=0.14, hand_pad_mult=0.68, allow_facing_front=False, one_per_person=True)
         _assign_device_1to1(keyboard_mouse_boxes_norm, person_kb_mouse, max_anchor_dist=0.16, hand_pad_mult=0.45, allow_facing_front=False, one_per_person=False)
-        _assign_device_1to1(monitor_boxes_norm, person_monitors, max_anchor_dist=0.22, hand_pad_mult=0.55, allow_facing_front=True, one_per_person=True)
+        _assign_device_1to1(monitor_boxes_norm, person_monitors, max_anchor_dist=0.16, hand_pad_mult=0.50, allow_facing_front=True, one_per_person=True)
 
         # 3. Movement history, walkway exclusion, 5-class action eval & exclusive seat assignment
         person_hip_norm: dict[int, tuple[float, float]] = {}
@@ -3035,13 +3035,14 @@ class CameraZoneAnalyzer:
                     person_activity_tag[tid] = "Sitting"
                     person_action_label[tid] = "Sitting"
 
-        # Smart multi-person Discussion / Talking enrichment (zero hardcoding):
-        # nearby upright idle tracks NOT facing away from each other, sustained >= 1.5s -> Talking
+        # Smart multi-person Discussion / Talking enrichment (works across Seated/Standing AND Desk Workers!):
+        # nearby coworkers NOT holding phones, NOT looking down into phones/notes, turned toward each other >= 1.5s -> Talking
         kps_by_tid = {tid: kps for tid, _, kps in tracked_persons}
         idle_for_talk = [
             tid
             for tid, _, _ in tracked_persons
-            if person_activity_tag.get(tid) in {"Sitting", "Standing"}
+            if person_activity_tag.get(tid) in {"Sitting", "Standing", "Laptop Work", "Monitor Work"}
+            and not person_on_phone.get(tid, False)
             and not person_looking_down.get(tid, False)
             and tid in person_torso_norm
         ]
@@ -3052,8 +3053,14 @@ class CameraZoneAnalyzer:
                 tb = person_torso_norm[tid_b]
                 if math.hypot(ta[0] - tb[0], ta[1] - tb[1]) > 0.26:
                     continue
-                # Orientation guard: reject two people facing opposite directions (nose pointing away from neighbor)
+                # Orientation guard: reject two people facing opposite directions; for Laptop/Monitor Work
+                # require clear mutual head turn toward coworker so quiet parallel workers stay Laptop Work!
                 facing_away = False
+                mutual_turn = False
+                either_at_ws = (
+                    person_activity_tag.get(tid_a) in {"Laptop Work", "Monitor Work"}
+                    or person_activity_tag.get(tid_b) in {"Laptop Work", "Monitor Work"}
+                )
                 ka, kb = kps_by_tid.get(tid_a), kps_by_tid.get(tid_b)
                 if ka is not None and kb is not None and len(ka) >= 5 and len(kb) >= 5:
                     def _head_x_dir(kp_arr: np.ndarray) -> Optional[float]:
@@ -3066,19 +3073,22 @@ class CameraZoneAnalyzer:
                     da, db = _head_x_dir(ka), _head_x_dir(kb)
                     dx_ab = tb[0] - ta[0]
                     if da is not None and db is not None and abs(dx_ab) >= 0.03:
-                        # If both noses point away from each other (> 0.008 norm offset in opposite sign)
                         if (da * dx_ab < -0.00025) and (db * (-dx_ab) < -0.00025):
                             facing_away = True
-                if facing_away:
+                        if (da * dx_ab > 0.00020) or (db * (-dx_ab) > 0.00020):
+                            mutual_turn = True
+                if facing_away or (either_at_ws and not mutual_turn):
                     continue
                 pair_key = (min(tid_a, tid_b), max(tid_a, tid_b))
                 active_talk_pairs.add(pair_key)
                 t_start = self._talking_pair_start.setdefault(pair_key, now)
-                if (now - t_start) >= 1.2:
+                if (now - t_start) >= (1.5 if either_at_ws else 1.2):
                     person_activity_tag[tid_a] = "Talking"
                     person_activity_tag[tid_b] = "Talking"
                     person_action_label[tid_a] = "Talking"
                     person_action_label[tid_b] = "Talking"
+                    person_activity_reason[tid_a] = "turned toward coworker"
+                    person_activity_reason[tid_b] = "turned toward coworker"
         for pk in list(self._talking_pair_start.keys()):
             if pk not in active_talk_pairs:
                 self._talking_pair_start.pop(pk, None)

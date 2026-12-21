@@ -6,6 +6,18 @@ if /I "%~1"=="--worker-backend" goto :WORKER_BACKEND
 if /I "%~1"=="--worker-frontend" goto :WORKER_FRONTEND
 if /I "%~1"=="--worker-vision" goto :WORKER_VISION
 
+set "_MODE_DEV=0"
+set "_NO_BROWSER=0"
+set "_AUTOSTART=0"
+for %%A in (%*) do (
+    if /I "%%~A"=="--dev" set "_MODE_DEV=1"
+    if /I "%%~A"=="--no-browser" set "_NO_BROWSER=1"
+    if /I "%%~A"=="--autostart" (
+        set "_AUTOSTART=1"
+        set "_NO_BROWSER=1"
+    )
+)
+
 title VisionOps Always-On Office Server
 
 echo ============================================================
@@ -61,47 +73,67 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
-if not exist "frontend\node_modules" (
+if not exist "frontend\dist\index.html" if not exist "frontend\node_modules" (
     echo [Setup] Installing Frontend npm dependencies...
     pushd frontend
     call "%NPM_CMD%" install
     if errorlevel 1 (
         popd
         echo [Error] Frontend npm install failed.
-        if /I not "%~1"=="--autostart" pause
+        if "%_AUTOSTART%"=="0" pause
         exit /b 1
     )
+    call "%NPM_CMD%" run build >nul 2>&1
     popd
 )
 
 if not exist "logs" mkdir "logs"
 
-:: Auto-kick off one-time local Qwen2.5-VL-3B OpenVINO download in background if not yet cached
+:: Auto-kick off one-time local Qwen2.5-VL-3B download in background ONLY on >= 12 GB RAM PCs
 if not exist "vision-engine\models\vlm\llmware_Qwen2.5-VL-3B-Instruct-ov-int4\*.xml" (
-    echo [Setup] Starting one-time local Qwen2.5-VL-3B download in background (logs\vlm_download.log^)...
-    start "VisionOps VLM One-Time Download" /min cmd /c call "%~dp0.venv\Scripts\python.exe" "%~dp0vision-engine\scripts\download_vlm_model.py" --threads 2 ^>^> "%~dp0logs\vlm_download.log" 2^>^&1
+    powershell -NoProfile -Command "if ((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB -ge 11.5) { exit 0 } else { exit 1 }" >nul 2>&1
+    if !errorlevel!==0 (
+        echo [Setup] Starting one-time local Qwen2.5-VL-3B download in background (logs\vlm_download.log^)...
+        start "VisionOps VLM One-Time Download" /min cmd /c call "%~dp0.venv\Scripts\python.exe" "%~dp0vision-engine\scripts\download_vlm_model.py" --threads 2 ^>^> "%~dp0logs\vlm_download.log" 2^>^&1
+    )
 )
 
-echo [Launch] Starting auto-restarting Backend (port 8000) minimized...
+echo [Launch] Starting auto-restarting Unified Server (port 8000) minimized...
 start "VisionOps Office Backend" /min cmd /c call "%~f0" --worker-backend
 
-ping -n 5 127.0.0.1 >nul
+ping -n 4 127.0.0.1 >nul
 
-echo [Launch] Starting auto-restarting Frontend Dashboard (port 5173) minimized...
-start "VisionOps Office Frontend" /min cmd /c call "%~f0" --worker-frontend
+if "%_MODE_DEV%"=="1" (
+    echo [Launch] Starting Vite Dev Server ^(port 5173^) minimized...
+    start "VisionOps Office Frontend" /min cmd /c call "%~f0" --worker-frontend
+) else if not exist "frontend\dist\index.html" (
+    echo [Launch] Starting Frontend Dashboard ^(port 5173 fallback^) minimized...
+    start "VisionOps Office Frontend" /min cmd /c call "%~f0" --worker-frontend
+)
 
 echo [Launch] Starting auto-restarting Vision Engine minimized...
 start "VisionOps Office Vision Engine" /min cmd /c call "%~f0" --worker-vision
+
+:: Wait cleanly until backend /health responds OK before opening browser
+if "%_NO_BROWSER%"=="0" (
+    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+      "for ($i=0; $i -lt 30; $i++) { try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8000/health' -UseBasicParsing -TimeoutSec 2; if ($r.StatusCode -eq 200) { break } } catch {}; Start-Sleep -Seconds 1 }" >nul 2>&1
+    if exist "frontend\dist\index.html" if "%_MODE_DEV%"=="0" (
+        start "" "http://localhost:8000"
+    ) else (
+        start "" "http://localhost:5173"
+    )
+)
 
 :SHOW_URLS
 echo.
 echo ============================================================
 echo   Office Server is Running! Open these URLs from ANY laptop/phone:
 echo ============================================================
-powershell -NoProfile -Command "$ips = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.PrefixOrigin -ne 'WellKnown' -and $_.InterfaceAlias -notlike 'vEthernet*' -and $_.InterfaceAlias -notlike 'VMware*' }; if (-not $ips) { Write-Host '  Local: http://localhost:5173' } else { foreach ($row in $ips) { $ip = $row.IPAddress; Write-Host ('  [' + $row.InterfaceAlias + ']'); Write-Host ('    Dashboard:  http://' + $ip + ':5173'); Write-Host ('    Attendance: http://' + $ip + ':5173/attendance'); Write-Host ('    API Docs:   http://' + $ip + ':8000/docs'); Write-Host '' } }"
+powershell -NoProfile -Command "$uiPort = if ((Test-Path 'frontend\dist\index.html') -and ('%_MODE_DEV%' -ne '1')) { '8000' } else { '5173' }; $ips = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.PrefixOrigin -ne 'WellKnown' -and $_.InterfaceAlias -notlike 'vEthernet*' -and $_.InterfaceAlias -notlike 'VMware*' }; if (-not $ips) { Write-Host ('  Local App: http://localhost:' + $uiPort) } else { foreach ($row in $ips) { $ip = $row.IPAddress; Write-Host ('  [' + $row.InterfaceAlias + ']'); Write-Host ('    Dashboard:  http://' + $ip + ':' + $uiPort); Write-Host ('    Attendance: http://' + $ip + ':' + $uiPort + '/attendance'); Write-Host ('    API Docs:   http://' + $ip + ':8000/docs'); Write-Host '' } }"
 echo   Logs folder: %~dp0logs
 echo ============================================================
-if /I not "%~1"=="--autostart" ping -n 11 127.0.0.1 >nul
+if "%_AUTOSTART%"=="0" ping -n 8 127.0.0.1 >nul
 exit /b 0
 
 :WORKER_BACKEND

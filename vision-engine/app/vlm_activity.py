@@ -49,16 +49,17 @@ CANONICAL_ACTIVITIES: tuple[str, ...] = (
 
 VLM_ACTIVITY_PROMPT = (
     "You are an office CCTV behavioral analyst. Judge strictly from the REAL IMAGE — ignore assumptions.\n"
-    "Look closely at the main person in the center of this crop: their hands, smartphone, gaze direction, "
-    "mouth/body orientation, desk items, and any nearby coworker talking with them.\n"
+    "Look closely ONLY at the target person inside the bright CYAN highlighted box (the outer dimmed area is only context):\n"
+    "inspect their hands, smartphone, gaze direction, mouth/body orientation, desk items, and any coworker they are looking at.\n"
     "CRITICAL RULES:\n"
+    "- Ignore other people outside the cyan target box unless the target person is actively turned toward and talking with them.\n"
     "- An open laptop on the desk does NOT mean \"Laptop Work\"!\n"
-    "- If the person is talking/listening to or looking toward a nearby coworker (even next to an open laptop), choose \"Talking\" (using_phone: false).\n"
-    "- If the person is holding or looking at a smartphone in their hand (even while sitting at or glancing toward an open laptop), choose \"Using Phone\" (using_phone: true).\n"
-    "- If the person holds a phone to their ear, choose \"On Phone Call\" (using_phone: true).\n"
+    "- If the target person is talking/listening to or turned toward a nearby coworker (even next to an open laptop), choose \"Talking\" (using_phone: false).\n"
+    "- If the target person is holding or looking at a smartphone in their hand (even while sitting at or glancing toward an open laptop), choose \"Using Phone\" (using_phone: true).\n"
+    "- If the target person holds a phone to their ear, choose \"On Phone Call\" (using_phone: true).\n"
     "- Resting a chin/cheek on an empty hand while looking at an open laptop or notebook (NO phone visible in hand) is \"Laptop Work\" or \"Writing Notes\" (using_phone: false).\n"
     "- Back/side view: hunched over open laptop typing -> \"Laptop Work\"; elbow flared with hand behind ear -> \"On Phone Call\" (using_phone: true); head tilted down & elbows tucked in lap -> \"Using Phone\"; facing/turned toward coworker -> \"Talking\".\n"
-    "- Otherwise describe what they are ACTUALLY doing in a concise 2-3 word label (e.g. \"Laptop Work\", \"Drinking Tea\", \"Writing Notes\", \"Fixing Glasses\", \"Resting\", \"Walking\", \"Standing\", \"Sitting\").\n"
+    "- Otherwise describe what the target person is ACTUALLY doing in a concise 2-3 word label (e.g. \"Laptop Work\", \"Drinking Tea\", \"Writing Notes\", \"Fixing Glasses\", \"Resting\", \"Walking\", \"Standing\", \"Sitting\").\n"
     "Also set \"desk_clutter_clothes\": true ONLY if unworn/folded/scattered clothes lie on a desk, table, or floor.\n"
     "Reply ONLY with valid JSON: "
     "{\"activity\":\"...\",\"using_phone\":false,\"detail\":\"short 3-6 word summary\",\"confidence\":0.0,\"desk_clutter_clothes\":false}"
@@ -92,8 +93,13 @@ def extract_person_context_crop(
     frame_bgr: np.ndarray,
     bbox_norm: tuple[float, float, float, float],
     max_dim: int = 512,
+    spotlight: bool = True,
 ) -> Optional[np.ndarray]:
-    """Extract a wide, sharp RGB crop around a tracked person (shows hands, phone, desk & nearby coworkers)."""
+    """Extract a wide, sharp RGB crop around a tracked person with a cyan target spotlight.
+
+    The outer ±55% horizontal context stays visible (dimmed ~22%) so talking coworkers and nearby
+    objects remain legible, while the bright cyan box prevents VLM confusion on overlapping desks.
+    """
     if frame_bgr is None or frame_bgr.size == 0:
         return None
     h, w = frame_bgr.shape[:2]
@@ -109,7 +115,18 @@ def extract_person_context_crop(
     if (px2 - px1) < 32 or (py2 - py1) < 32:
         return None
 
-    crop_bgr = frame_bgr[py1:py2, px1:px2]
+    crop_bgr = frame_bgr[py1:py2, px1:px2].copy()
+    if spotlight:
+        tx1 = max(0, min(crop_bgr.shape[1] - 2, int(round(x1 * w)) - px1))
+        ty1 = max(0, min(crop_bgr.shape[0] - 2, int(round(y1 * h)) - py1))
+        tx2 = max(tx1 + 2, min(crop_bgr.shape[1], int(round(x2 * w)) - px1))
+        ty2 = max(ty1 + 2, min(crop_bgr.shape[0], int(round(y2 * h)) - py1))
+        # Subtle 22% darken outside the target box, leaving the target person crisp & bright
+        dimmed = (crop_bgr.astype(np.float32) * 0.78).astype(np.uint8)
+        dimmed[ty1:ty2, tx1:tx2] = crop_bgr[ty1:ty2, tx1:tx2]
+        crop_bgr = dimmed
+        cv2.rectangle(crop_bgr, (tx1, ty1), (tx2 - 1, ty2 - 1), (255, 255, 0), 2, cv2.LINE_AA)
+
     ch, cw = crop_bgr.shape[:2]
     scale = min(1.0, float(max(128, max_dim)) / float(max(ch, cw)))
     if scale < 1.0:
