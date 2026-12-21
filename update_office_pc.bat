@@ -56,9 +56,21 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [4/5] Syncing Python and Frontend dependencies if updated...
-if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" -m pip install -r backend\requirements.txt -r vision-engine\requirements.txt --quiet
+echo [4/5] Syncing Python, Frontend ^& CLIP AI Models...
+if not exist ".venv\Scripts\python.exe" (
+    "%VISION_PYTHON_CMD%" -m venv .venv
+    if errorlevel 1 (
+        echo [Error] Failed to create Python virtual environment.
+        if /I not "%~1"=="--silent" pause
+        exit /b 1
+    )
+    ".venv\Scripts\python.exe" -m pip install --upgrade pip --quiet
+)
+".venv\Scripts\python.exe" -m pip install -r backend\requirements.txt -r vision-engine\requirements.txt --quiet
+if errorlevel 1 (
+    echo [Error] Python dependency sync failed. Check internet and retry.
+    if /I not "%~1"=="--silent" pause
+    exit /b 1
 )
 if exist "frontend\package.json" (
     pushd frontend
@@ -66,13 +78,17 @@ if exist "frontend\package.json" (
     call "%NPM_EXE%" run build
     popd
 )
+if not exist "vision-engine\models\clip_fast_vitb32_ov\clip_visual.xml" (
+    echo [4b/5] Preparing Fast CLIP ViT-B/32 OpenVINO cache ^(~338 MB once^)...
+    ".venv\Scripts\python.exe" "vision-engine\scripts\bootstrap_all_models.py" --write-env
+)
 
 echo [5/5] Restarting VisionOps Office Server...
 call "%~dp0start_office_server.bat"
 
 echo.
 echo ============================================================
-echo   Update Complete! Latest code is now live.
+echo   Update Complete! Latest code ^& CLIP AI are now live.
 echo ============================================================
-if /I not "%~1"=="--silent" pause
+if /I not "%~1"=="--silent" ping -n 6 127.0.0.1 >nul
 endlocal

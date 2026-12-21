@@ -66,25 +66,40 @@ if not exist ".venv\Scripts\python.exe" (
         exit /b 1
     )
 ) else (
-    ".venv\Scripts\python.exe" -c "import rfdetr, openvino_genai, huggingface_hub" >nul 2>&1
+    ".venv\Scripts\python.exe" -c "import rfdetr, openvino_genai, huggingface_hub, clip, ftfy, regex" >nul 2>&1
     if errorlevel 1 (
-        echo [Setup] Installing newly added RF-DETR ^& OpenVINO VLM dependencies...
+        echo [Setup] Installing newly added RF-DETR, OpenVINO ^& CLIP dependencies...
         ".venv\Scripts\python.exe" -m pip install -r vision-engine\requirements.txt --quiet
     )
 )
 
-if not exist "frontend\dist\index.html" if not exist "frontend\node_modules" (
-    echo [Setup] Installing Frontend npm dependencies...
-    pushd frontend
-    call "%NPM_CMD%" install
-    if errorlevel 1 (
+if not exist "frontend\dist\index.html" (
+    if not exist "frontend\node_modules" (
+        echo [Setup] Installing Frontend npm dependencies...
+        pushd frontend
+        call "%NPM_CMD%" install
+        if errorlevel 1 (
+            popd
+            echo [Error] Frontend npm install failed.
+            if "%_AUTOSTART%"=="0" pause
+            exit /b 1
+        )
+        call "%NPM_CMD%" run build >nul 2>&1
         popd
-        echo [Error] Frontend npm install failed.
-        if "%_AUTOSTART%"=="0" pause
-        exit /b 1
+    ) else (
+        echo [Setup] Building Frontend dashboard bundle...
+        pushd frontend
+        call "%NPM_CMD%" run build >nul 2>&1
+        popd
     )
-    call "%NPM_CMD%" run build >nul 2>&1
-    popd
+) else if exist "frontend\node_modules" (
+    powershell -NoProfile -Command "$distTs = (Get-Item 'frontend\dist\index.html').LastWriteTimeUtc; $newer = Get-ChildItem 'frontend\src' -Recurse -File | Where-Object { $_.LastWriteTimeUtc -gt $distTs } | Select-Object -First 1; if ($newer) { exit 0 } else { exit 1 }" >nul 2>&1
+    if !errorlevel!==0 (
+        echo [Setup] Frontend source changed — refreshing dashboard bundle...
+        pushd frontend
+        call "%NPM_CMD%" run build >nul 2>&1
+        popd
+    )
 )
 
 if not exist "logs" mkdir "logs"
