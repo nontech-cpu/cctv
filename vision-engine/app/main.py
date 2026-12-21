@@ -1123,17 +1123,34 @@ class VisionEngineService:
                         for old_t in [k for k in list(cam_vlm_cache.keys()) if k not in active_p_tids]:
                             cam_vlm_cache.pop(old_t, None)
 
-                    due_candidates = [
-                        (cam_checked.get(int(p["tid"]), 0.0), int(p["tid"]), tuple(p["bbox_norm"]))
-                        for p in analyzer.last_overlay_persons
-                        if (now_proc - cam_checked.get(int(p["tid"]), 0.0)) >= vlm_cd
-                    ]
+                    due_candidates = []
+                    for p in analyzer.last_overlay_persons:
+                        p_tid = int(p["tid"])
+                        last_ts = cam_checked.get(p_tid, 0.0)
+                        if (now_proc - last_ts) < vlm_cd:
+                            continue
+                        p_view = str(p.get("pose_view") or "front")
+                        p_act = str(p.get("activity_tag") or "Sitting")
+                        # Prioritize back-facing, side-facing, and ambiguous idle tracks first
+                        # while aging guarantees no track starves past 2x vlm_interval_seconds.
+                        is_urgent = (p_view in {"back", "side"}) or (p_act in {"Sitting", "Standing"})
+                        prio_rank = 0 if (is_urgent and (now_proc - last_ts) < (vlm_cd * 2.0)) else (
+                            0 if (now_proc - last_ts) >= (vlm_cd * 2.0) else 1
+                        )
+                        due_candidates.append((prio_rank, last_ts, p_tid, tuple(p["bbox_norm"]), p))
                     if due_candidates:
-                        due_candidates.sort(key=lambda item: item[0])
-                        _, target_tid, target_bbox = due_candidates[0]
+                        due_candidates.sort(key=lambda item: (item[0], item[1]))
+                        _, _, target_tid, target_bbox, target_p = due_candidates[0]
                         crop_rgb = extract_person_context_crop(frame, target_bbox, max_dim=384)
                         if crop_rgb is not None:
                             cam_checked[target_tid] = now_proc
+                            scene_ctx_snap = {
+                                "pose_view": str(target_p.get("pose_view") or "front"),
+                                "laptop_attached": bool(target_p.get("laptop_attached", False)),
+                                "monitor_attached": bool(target_p.get("monitor_attached", False)),
+                                "phone_in_hand": bool(target_p.get("phone_in_hand", False)),
+                                "book_nearby": bool(target_p.get("book_nearby", False)),
+                            }
                             vlm_cfg_snap = VLMConfig(
                                 enabled=bool(thresholds.enable_vlm_activity),
                                 backend=str(thresholds.vlm_backend or "openvino_local"),
@@ -1149,9 +1166,10 @@ class VisionEngineService:
                                 eng=self.vlm_engine,
                                 cr=crop_rgb,
                                 vc=vlm_cfg_snap,
+                                sc=scene_ctx_snap,
                                 t_id=target_tid,
                             ) -> tuple[int, Optional[dict[str, Any]], float]:
-                                res_v = eng.classify_person_crop(cr, vc)
+                                res_v = eng.classify_person_crop(cr, vc, scene_context=sc)
                                 return t_id, res_v, time.monotonic()
 
                             self._vlm_futures[cid] = self._vlm_executor.submit(_run_vlm_job)

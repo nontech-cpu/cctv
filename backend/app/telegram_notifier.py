@@ -58,6 +58,94 @@ def format_telegram_alert(alert: dict[str, Any]) -> str:
     return f"{icon} {header}\n{msg}" if msg else f"{icon} {header}"
 
 
+def _fetch_bot_username(token: str, timeout: float = 5.0) -> str:
+    """Lookup bot @username via Telegram getMe so error hints tell the owner exactly which bot to open."""
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/getMe",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if data.get("ok"):
+                return str((data.get("result") or {}).get("username") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def detect_telegram_chats_sync(bot_token: str, timeout: float = 6.0) -> tuple[bool, dict[str, Any]]:
+    """Query Telegram getMe + getUpdates to discover verified chat IDs that already started this bot."""
+    token = (bot_token or "").strip()
+    if not token:
+        return False, {"detail": "Bot token is required.", "bot_username": "", "chats": []}
+
+    bot_username = _fetch_bot_username(token, timeout=timeout)
+    if not bot_username:
+        return False, {
+            "detail": "Invalid Bot Token (Telegram getMe failed). Please double-check the token from @BotFather.",
+            "bot_username": "",
+            "chats": [],
+        }
+
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/getUpdates?limit=50",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return False, {"detail": f"Could not fetch updates: {exc}", "bot_username": bot_username, "chats": []}
+
+    if not parsed.get("ok"):
+        return False, {
+            "detail": str(parsed.get("description") or "Telegram rejected getUpdates."),
+            "bot_username": bot_username,
+            "chats": [],
+        }
+
+    chats_by_id: dict[str, dict[str, str]] = {}
+    for upd in parsed.get("result") or []:
+        for container_key in ("message", "edited_message", "channel_post", "my_chat_member"):
+            node = upd.get(container_key)
+            if not isinstance(node, dict):
+                continue
+            chat = node.get("chat") or {}
+            if not isinstance(chat, dict) or chat.get("id") is None:
+                continue
+            cid = str(chat["id"])
+            title = str(
+                chat.get("title")
+                or " ".join(p for p in [str(chat.get("first_name") or ""), str(chat.get("last_name") or "")] if p)
+                or chat.get("username")
+                or cid
+            ).strip()
+            chats_by_id[cid] = {
+                "id": cid,
+                "title": title,
+                "type": str(chat.get("type") or "private"),
+            }
+
+    chats = list(chats_by_id.values())
+    if not chats:
+        return True, {
+            "detail": (
+                f"No chats found yet for @{bot_username}. "
+                f"Open Telegram, search @{bot_username}, tap Start (or send /start), then click Detect Chat ID again."
+            ),
+            "bot_username": bot_username,
+            "chats": [],
+        }
+    return True, {
+        "detail": f"Found {len(chats)} chat(s) for @{bot_username}.",
+        "bot_username": bot_username,
+        "chats": chats,
+    }
+
+
 def send_telegram_message_sync(
     bot_token: str,
     chat_id: str,
@@ -92,6 +180,19 @@ def send_telegram_message_sync(
             detail = str(detail_json.get("description") or detail)
         except Exception:
             pass
+        if exc.code == 400 and "chat not found" in detail.lower():
+            bot_un = _fetch_bot_username(token, timeout=4.0)
+            if bot_un:
+                return (
+                    False,
+                    f"HTTP 400: chat not found. Open @{bot_un} in Telegram and tap Start (send /start) first — "
+                    f"or click 'Detect Chat ID' after messaging @{bot_un}.",
+                )
+            return (
+                False,
+                "HTTP 400: chat not found. Open your bot in Telegram and tap Start (/start) first, "
+                "or verify the Bot Token & Chat ID (group IDs start with '-' / '-100').",
+            )
         return False, f"HTTP {exc.code}: {detail}"
     except Exception as exc:
         return False, str(exc)

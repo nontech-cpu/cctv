@@ -55,6 +55,11 @@ VLM_ACTIVITY_PROMPT = (
     "- If they clearly hold a smartphone to their ear, choose \"On Phone Call\".\n"
     "- IMPORTANT: Resting a hand under the chin, cheek, jaw, or head while looking at an open laptop or notebook "
     "(with NO clearly visible phone in hand) is \"Working on Laptop\" or \"Reading / Writing\", NOT \"Using Phone\"!\n"
+    "- Back/side view cues (when the person's face is turned away or partially hidden):\n"
+    "  * Hunched/centered toward an open laptop or monitor with arms angled forward to desk -> \"Working on Laptop\".\n"
+    "  * Elbow flared sideways with hand tucked behind ear/cheek -> \"On Phone Call\".\n"
+    "  * Head tilted down with shoulders rounded inward and elbows tucked toward lap/chest (no hands on keyboard) -> \"Using Phone\".\n"
+    "  * Head turned toward a neighboring coworker -> \"Talking\".\n"
     "- If hands are typing/using mouse or one hand rests near an open laptop screen/keyboard, choose \"Working on Laptop\".\n"
     "- If they are speaking/listening face-to-face with a coworker, choose \"Talking\".\n"
     "- Other allowed activities: \"Reading / Writing\", \"Eating / Drinking\", \"Grooming\", \"Resting / Sleeping\", "
@@ -64,6 +69,28 @@ VLM_ACTIVITY_PROMPT = (
     "Reply ONLY with valid JSON: "
     "{\"activity\":\"...\",\"detail\":\"short 3-6 word summary\",\"confidence\":0.0,\"desk_clutter_clothes\":false}"
 )
+
+
+def build_vlm_activity_prompt(scene_context: Optional[dict[str, Any]] = None) -> str:
+    """Append live RF-DETR & YOLO11-Pose sensor context (orientation + nearby devices) without hardcoding."""
+    if not scene_context:
+        return VLM_ACTIVITY_PROMPT
+    parts: list[str] = []
+    pose_view = str(scene_context.get("pose_view") or "").strip().lower()
+    if pose_view in {"front", "side", "back"}:
+        parts.append(f"camera_view={pose_view}")
+    for key, label in (
+        ("laptop_attached", "laptop_at_desk"),
+        ("monitor_attached", "monitor_at_desk"),
+        ("phone_in_hand", "phone_box_in_hand"),
+        ("book_nearby", "book_nearby"),
+    ):
+        if key in scene_context:
+            parts.append(f"{label}={'yes' if scene_context[key] else 'no'}")
+    if not parts:
+        return VLM_ACTIVITY_PROMPT
+    ctx_line = f"\nLive sensor hints for this person: {', '.join(parts)}."
+    return f"{VLM_ACTIVITY_PROMPT}{ctx_line}"
 
 
 @dataclass(frozen=True)
@@ -263,7 +290,12 @@ class VLMActivityEngine:
                 )
                 return None
 
-    def _infer_openvino_local(self, crop_rgb: np.ndarray, cfg: VLMConfig) -> Optional[dict[str, Any]]:
+    def _infer_openvino_local(
+        self,
+        crop_rgb: np.ndarray,
+        cfg: VLMConfig,
+        scene_context: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
         pipe = self._ensure_openvino_pipeline(cfg.model_id or DEFAULT_LOCAL_VLM_MODEL)
         if pipe is None:
             return None
@@ -272,8 +304,9 @@ class VLMActivityEngine:
 
             img_u8 = np.ascontiguousarray(crop_rgb, dtype=np.uint8)
             ov_tensor = ov.Tensor(img_u8[None, ...])
+            prompt = build_vlm_activity_prompt(scene_context)
             with self._lock:
-                res = pipe.generate(VLM_ACTIVITY_PROMPT, image=ov_tensor, max_new_tokens=96)
+                res = pipe.generate(prompt, image=ov_tensor, max_new_tokens=96)
             raw_text = ""
             if hasattr(res, "texts") and res.texts:
                 raw_text = str(res.texts[0])
@@ -284,7 +317,12 @@ class VLMActivityEngine:
             logger.debug("OpenVINO VLM inference error: %s", exc)
             return None
 
-    def _infer_openai_compatible(self, crop_rgb: np.ndarray, cfg: VLMConfig) -> Optional[dict[str, Any]]:
+    def _infer_openai_compatible(
+        self,
+        crop_rgb: np.ndarray,
+        cfg: VLMConfig,
+        scene_context: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
         base_url = (cfg.api_base_url or "").strip().rstrip("/")
         if not base_url:
             return None
@@ -295,6 +333,7 @@ class VLMActivityEngine:
         if not ok:
             return None
         b64_img = base64.b64encode(bytes(enc)).decode("ascii")
+        prompt = build_vlm_activity_prompt(scene_context)
 
         body = {
             "model": (cfg.model_id or "qwen2.5vl:3b").strip(),
@@ -304,7 +343,7 @@ class VLMActivityEngine:
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": VLM_ACTIVITY_PROMPT},
+                        {"type": "text", "text": prompt},
                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
                     ],
                 }
@@ -334,13 +373,18 @@ class VLMActivityEngine:
             logger.debug("OpenAI-compatible VLM request failed (%s): %s", endpoint, exc)
             return None
 
-    def classify_person_crop(self, crop_rgb: np.ndarray, cfg: VLMConfig) -> Optional[dict[str, Any]]:
+    def classify_person_crop(
+        self,
+        crop_rgb: np.ndarray,
+        cfg: VLMConfig,
+        scene_context: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
         """Classify a single RGB person context crop using the configured VLM backend."""
         if not cfg.enabled or cfg.backend == "off" or crop_rgb is None or crop_rgb.size == 0:
             return None
         backend = (cfg.backend or "openvino_local").strip().lower()
         if backend == "openai_compatible":
-            return self._infer_openai_compatible(crop_rgb, cfg)
+            return self._infer_openai_compatible(crop_rgb, cfg, scene_context=scene_context)
         if backend == "openvino_local":
-            return self._infer_openvino_local(crop_rgb, cfg)
+            return self._infer_openvino_local(crop_rgb, cfg, scene_context=scene_context)
         return None

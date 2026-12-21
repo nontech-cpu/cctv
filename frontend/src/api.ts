@@ -121,6 +121,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(data || {}),
     }),
+  detectTelegramChat: (data?: { bot_token?: string }) =>
+    request<{
+      ok: boolean;
+      detail: string;
+      bot_username: string;
+      chats: Array<{ id: string; title: string; type: string }>;
+    }>("/api/settings/telegram-detect-chat", {
+      method: "POST",
+      body: JSON.stringify(data || {}),
+    }),
 
   listCameras: () => request<Camera[]>("/api/cameras"),
   getCameraMonitor: (cameraId: number) =>

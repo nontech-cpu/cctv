@@ -2538,6 +2538,7 @@ class CameraZoneAnalyzer:
         person_on_phone: dict[int, bool] = {}
         person_looking_down: dict[int, bool] = {}
         person_travel_span: dict[int, float] = {}
+        person_pose_view: dict[int, str] = {}
         hires_crops_this_frame = 0
 
         for tid, bbox, kps in tracked_persons:
@@ -2881,6 +2882,7 @@ class CameraZoneAnalyzer:
             person_zones_inside[tid] = inside_ids
             person_looking_down[tid] = bool(action_eval and action_eval.looking_down)
             person_travel_span[tid] = recent_travel_span
+            person_pose_view[tid] = str(getattr(action_eval, "pose_view", "front") or "front")
 
             # Single unified phone state (no duplicate hold-timer stacking when action_eval already smoothed it)
             if action_eval is not None:
@@ -3593,6 +3595,11 @@ class CameraZoneAnalyzer:
                     "dwell_seconds": round(float(self._person_dwell_seconds.get(tid, 0.0)), 1),
                     "zone_name": z_name_p,
                     "action_is_call": person_action_is_call.get(tid, False),
+                    "pose_view": person_pose_view.get(tid, "front"),
+                    "laptop_attached": bool(person_laptops.get(tid) or person_kb_mouse.get(tid)),
+                    "monitor_attached": bool(person_monitors.get(tid)),
+                    "phone_in_hand": bool(person_phones_in_hand.get(tid)),
+                    "book_nearby": bool(book_boxes_norm),
                     "kps_norm": kps_norm,
                 }
             )

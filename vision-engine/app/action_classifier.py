@@ -54,8 +54,30 @@ class ActionEvaluation:
     at_workstation: bool = False
     phone_evidence: str = "none"
     phone_box_conf: float = 0.0
+    pose_view: str = "front"
     rejection_reason: Optional[str] = None
     pose_sequence: Optional[list[list[list[float]]]] = None
+
+
+def _estimate_pose_view(curr: np.ndarray) -> str:
+    """Estimate coarse camera-relative head/body orientation: 'front' | 'side' | 'back'."""
+    if curr is None or len(curr) < 7:
+        return "front"
+    nose_vis = float(curr[0, 2])
+    eyes_vis = max(float(curr[1, 2]), float(curr[2, 2]))
+    l_ear_vis = float(curr[3, 2])
+    r_ear_vis = float(curr[4, 2])
+    ears_vis = max(l_ear_vis, r_ear_vis)
+    if nose_vis < 0.14 and eyes_vis < 0.14 and ears_vis < 0.25:
+        return "back"
+    if nose_vis < 0.35 or abs(l_ear_vis - r_ear_vis) >= 0.30:
+        return "side"
+    if nose_vis >= 0.25 and l_ear_vis >= 0.25 and r_ear_vis >= 0.25:
+        ear_mid_x = 0.5 * (float(curr[3, 0]) + float(curr[4, 0]))
+        ear_span = max(0.015, abs(float(curr[3, 0]) - float(curr[4, 0])))
+        if abs(float(curr[0, 0]) - ear_mid_x) / ear_span > 0.42:
+            return "side"
+    return "front"
 
 
 class ActionSequenceClassifier:
@@ -485,10 +507,12 @@ class ActionSequenceClassifier:
             for wi in (9, 10)
         )
         wrists_occluded = all(curr[wi, 2] < conf_th for wi in (9, 10))
-        # Own-laptop fallback: (a) both wrists occluded behind screen, OR (b) external keyboard in front of owned laptop
-        # proven by BOTH forearms flat/down at desk height + hands spread at typing width + head facing laptop
+        any_wrist_occluded = any(curr[wi, 2] < conf_th for wi in (9, 10))
+        pose_view = _estimate_pose_view(curr)
+        # Own-laptop fallback: (a) both wrists occluded behind screen, (b) back/side-facing person centered
+        # at an open laptop whose torso blocks one or both hands, OR (c) external keyboard typing spread
         facing_laptop = False
-        if laptop_boxes_norm and not arms_hanging_in_lap:
+        if laptop_boxes_norm and not arms_hanging_in_lap and not phone_in_hand_confirmed:
             ear_xs_f = [float(curr[i, 0]) for i in (3, 4) if curr[i, 2] >= 0.25]
             head_dir_x = (float(curr[0, 0]) - (sum(ear_xs_f) / len(ear_xs_f))) if (curr[0, 2] >= 0.25 and ear_xs_f) else 0.0
             both_wrists_vis = curr[9, 2] >= conf_th and curr[10, 2] >= conf_th
@@ -501,6 +525,13 @@ class ActionSequenceClassifier:
                 lcx, lcy = (lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5
                 if wrists_occluded:
                     if abs(lcx - sh_cx) <= max(0.11, eff_sh_w * 1.15) and 0.0 <= (lcy - sh_mid_y) <= max(0.16, eff_torso_h * 1.15):
+                        facing_laptop = True
+                        break
+                elif pose_view in {"back", "side"} and (any_wrist_occluded or pose_view == "back"):
+                    if (
+                        abs(lcx - sh_cx) <= max(0.14, eff_sh_w * 1.35)
+                        and (sh_mid_y - 0.12) <= lcy <= (sh_mid_y + max(0.20, eff_torso_h * 1.25))
+                    ):
                         facing_laptop = True
                         break
                 elif typing_spread and wrists_at_desk:
@@ -516,8 +547,11 @@ class ActionSequenceClassifier:
                             facing_laptop = True
                             break
         # Detect sitting directly in front of a desktop monitor even when keyboard/mouse is occluded by desk edge
+        # or when person faces away/sideways toward the screen
         facing_monitor = False
-        if monitor_boxes_norm and (at_kb_mouse or wrists_at_desk or wrists_occluded):
+        if monitor_boxes_norm and not phone_in_hand_confirmed and (
+            at_kb_mouse or wrists_at_desk or wrists_occluded or pose_view in {"back", "side"}
+        ):
             max_mx = max(0.10, eff_sh_w * 1.90)
             max_my = max(0.10, eff_torso_h * 1.45)
             for mx1, my1, mx2, my2 in monitor_boxes_norm:
@@ -796,6 +830,7 @@ class ActionSequenceClassifier:
             at_workstation=at_any_workstation,
             phone_evidence=phone_evidence,
             phone_box_conf=round(float(phone_in_hand_conf), 3),
+            pose_view=pose_view,
             rejection_reason=rejection_reason,
             pose_sequence=seq_snapshot,
         )

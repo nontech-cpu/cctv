@@ -65,6 +65,7 @@ from app.schemas import (
     RetrainActionResponse,
     SystemSettingsOut,
     SystemSettingsUpdate,
+    TelegramDetectChatResponse,
     TelegramTestRequest,
     TelegramTestResponse,
     VisionConfigOut,
@@ -76,6 +77,7 @@ from app.schemas import (
     ZoneUpdate,
 )
 from app.telegram_notifier import (
+    detect_telegram_chats_sync,
     dispatch_telegram_alerts_async,
     resolve_telegram_config,
     send_telegram_message_sync,
@@ -374,6 +376,26 @@ async def send_test_telegram_alert(
     if not ok:
         raise HTTPException(status_code=400, detail=detail)
     return TelegramTestResponse(ok=True, detail=detail)
+
+
+@app.post("/api/settings/telegram-detect-chat", response_model=TelegramDetectChatResponse)
+async def detect_telegram_chat_id(
+    payload: Optional[TelegramTestRequest] = None,
+    db: Session = Depends(get_db),
+):
+    """Discover verified Telegram chat IDs that have already tapped /start on the configured bot."""
+    row = _get_or_create_settings(db)
+    _, saved_token, _, _ = resolve_telegram_config(row)
+    token = ((payload.bot_token if payload else None) or saved_token or "").strip()
+    ok, res = await asyncio.to_thread(detect_telegram_chats_sync, token)
+    if not ok:
+        raise HTTPException(status_code=400, detail=res["detail"])
+    return TelegramDetectChatResponse(
+        ok=True,
+        detail=res["detail"],
+        bot_username=res.get("bot_username", ""),
+        chats=res.get("chats", []),
+    )
 
 
 @app.get("/api/cameras", response_model=list[CameraOut])

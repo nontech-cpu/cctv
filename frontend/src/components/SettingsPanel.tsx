@@ -21,6 +21,7 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
   const [retraining, setRetraining] = useState(false);
   const [retrainResult, setRetrainResult] = useState<RetrainActionResponse | null>(null);
   const [testingTelegram, setTestingTelegram] = useState(false);
+  const [detectingTelegram, setDetectingTelegram] = useState(false);
   const [telegramTestStatus, setTelegramTestStatus] = useState<string | null>(null);
 
   useEffect(() => {
@@ -937,30 +938,64 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                           Receive instant arrival alerts directly on your phone via Telegram Bot
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        disabled={testingTelegram || !form.telegram_bot_token || !form.telegram_chat_id}
-                        onClick={() => {
-                          setTestingTelegram(true);
-                          setTelegramTestStatus(null);
-                          void api
-                            .sendTestTelegram({
-                              bot_token: form.telegram_bot_token,
-                              chat_id: form.telegram_chat_id,
-                            })
-                            .then((res) => setTelegramTestStatus(`Sent: ${res.detail}`))
-                            .catch((err) =>
-                              setTelegramTestStatus(
-                                `Failed: ${err instanceof Error ? err.message : "Error"}`
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={detectingTelegram || !form.telegram_bot_token}
+                          onClick={() => {
+                            setDetectingTelegram(true);
+                            setTelegramTestStatus(null);
+                            void api
+                              .detectTelegramChat({ bot_token: form.telegram_bot_token })
+                              .then((res) => {
+                                if (res.chats.length > 0) {
+                                  const first = res.chats[0];
+                                  setForm((prev) =>
+                                    prev ? { ...prev, telegram_chat_id: first.id } : prev
+                                  );
+                                  setTelegramTestStatus(
+                                    `Detected: ${first.title} (${first.id}) for @${res.bot_username}. Click "Save & Sync Rules" then "Send Test Alert".`
+                                  );
+                                } else {
+                                  setTelegramTestStatus(`Action needed: ${res.detail}`);
+                                }
+                              })
+                              .catch((err) =>
+                                setTelegramTestStatus(
+                                  `Failed: ${err instanceof Error ? err.message : "Error"}`
+                                )
                               )
-                            )
-                            .finally(() => setTestingTelegram(false));
-                        }}
-                        className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-600/20 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-600/30 disabled:opacity-40"
-                      >
-                        <Send className="h-3 w-3" />
-                        {testingTelegram ? "Sending..." : "Send Test Alert"}
-                      </button>
+                              .finally(() => setDetectingTelegram(false));
+                          }}
+                          className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-40"
+                        >
+                          {detectingTelegram ? "Detecting..." : "Detect Chat ID"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={testingTelegram || !form.telegram_bot_token || !form.telegram_chat_id}
+                          onClick={() => {
+                            setTestingTelegram(true);
+                            setTelegramTestStatus(null);
+                            void api
+                              .sendTestTelegram({
+                                bot_token: form.telegram_bot_token,
+                                chat_id: form.telegram_chat_id,
+                              })
+                              .then((res) => setTelegramTestStatus(`Sent: ${res.detail}`))
+                              .catch((err) =>
+                                setTelegramTestStatus(
+                                  `Failed: ${err instanceof Error ? err.message : "Error"}`
+                                )
+                              )
+                              .finally(() => setTestingTelegram(false));
+                          }}
+                          className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-600/20 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-600/30 disabled:opacity-40"
+                        >
+                          <Send className="h-3 w-3" />
+                          {testingTelegram ? "Sending..." : "Send Test Alert"}
+                        </button>
+                      </div>
                     </div>
 
                     <div className="grid gap-3 sm:grid-cols-2">
@@ -1032,7 +1067,7 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                     {telegramTestStatus && (
                       <div
                         className={`rounded-md px-2.5 py-1.5 text-[11px] ${
-                          telegramTestStatus.startsWith("Sent:")
+                          telegramTestStatus.startsWith("Sent:") || telegramTestStatus.startsWith("Detected:")
                             ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                             : "border border-rose-500/30 bg-rose-500/10 text-rose-300"
                         }`}

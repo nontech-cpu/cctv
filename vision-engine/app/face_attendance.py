@@ -949,7 +949,7 @@ class FaceAttendanceMatcher:
                 if arr.shape[0] == BODY_REID_DIM and np.linalg.norm(arr) > 1e-6:
                     nv = _normalize_vec(arr)
                     if not preserved_bodies or float(np.max(np.stack(preserved_bodies, axis=0) @ nv)) < 0.94:
-                        if len(preserved_bodies) < 12:
+                        if len(preserved_bodies) < 18:
                             preserved_bodies.append(nv)
             # Outlier-trim daily torso signatures so mixed chair/background crops cannot hijack coworkers
             if len(preserved_torsos) >= 3:
@@ -1046,17 +1046,17 @@ class FaceAttendanceMatcher:
             self._dirty_cache_emp_ids.add(emp_id)
 
     def _record_body_embedding(self, emp_id: int, bvec: Optional[np.ndarray]) -> None:
-        """Store up to 12 diverse same-day OSNet 360 embeddings (front/side/back) from a verified track."""
+        """Store up to 18 diverse same-day OSNet 360 embeddings (front/left/right/back/seated/standing)."""
         if bvec is None or bvec.shape[0] != BODY_REID_DIM:
             return
         with self._lock:
             live_prof = self._profiles.get(emp_id)
-            if live_prof is None or len(live_prof.body_embeddings) >= 12:
+            if live_prof is None or len(live_prof.body_embeddings) >= 18:
                 return
             if live_prof.body_embeddings:
                 sim_existing = float(np.max(np.stack(live_prof.body_embeddings, axis=0) @ bvec))
-                # Reject near-duplicates (>=0.92) while allowing front/back & upper/full diversity (>=0.30)
-                if sim_existing >= 0.92 or sim_existing < 0.30:
+                # Reject near-duplicates (>=0.92) while accepting dissimilar dark-back/bright-front turns (>=0.22)
+                if sim_existing >= 0.92 or sim_existing < 0.22:
                     return
             live_prof.body_embeddings.append(bvec.copy())
             self._dirty_cache_emp_ids.add(emp_id)
@@ -1121,9 +1121,9 @@ class FaceAttendanceMatcher:
             return {
                 "employee_id": emp_id,
                 "date_str": self._cache_date_str,
-                "daily_face_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.session_embeddings[-6:]],
+                "daily_face_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.session_embeddings[-8:]],
                 "daily_torso_signatures": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.torso_signatures[-6:]],
-                "daily_body_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.body_embeddings[-12:]],
+                "daily_body_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.body_embeddings[-18:]],
             }
 
     def pop_dirty_daily_caches(self) -> list[dict[str, Any]]:
@@ -1943,7 +1943,7 @@ class FaceAttendanceMatcher:
                 st = self._track_states.get(tid)
                 if st is None or st.locked_emp_id is None:
                     continue
-                sample_cd = 0.50 if tid in back_turned_tids else 1.0
+                sample_cd = 0.35 if tid in back_turned_tids else 0.80
                 if (now - st.last_body_sample_at) < sample_cd:
                     continue
                 st.last_body_sample_at = now

@@ -572,6 +572,19 @@ class TelegramTestResponse(BaseModel):
     detail: str
 
 
+class TelegramChatCandidate(BaseModel):
+    id: str
+    title: str
+    type: str = "private"
+
+
+class TelegramDetectChatResponse(BaseModel):
+    ok: bool
+    detail: str
+    bot_username: str = ""
+    chats: list[TelegramChatCandidate] = []
+
+
 class AttendanceLogOut(BaseModel):
     id: int
     employee_id: int
