@@ -127,7 +127,7 @@ def test_360_body_embedding_accepts_dissimilar_back_view_and_18_slots(tmp_path):
 
 
 def test_vlm_prompt_injects_multimodal_360_context():
-    """Verify build_vlm_activity_prompt includes back-view cues and live RF-DETR/Pose hints."""
+    """Verify build_vlm_activity_prompt stays UNBIASED (passes only camera_view, never biased device flags)."""
     p = build_vlm_activity_prompt(
         {
             "pose_view": "back",
@@ -137,8 +137,8 @@ def test_vlm_prompt_injects_multimodal_360_context():
             "book_nearby": True,
         }
     )
-    assert "Back/side view cues" in p
-    assert "camera_view=back" in p
-    assert "laptop_at_desk=yes" in p
-    assert "phone_box_in_hand=no" in p
-    assert "book_nearby=yes" in p
+    assert "Back/side view" in p
+    assert "camera viewing angle" in p.lower() and "back" in p
+    # Must NOT poison the VLM with biased laptop_at_desk=yes / phone_box_in_hand=no hints!
+    assert "laptop_at_desk=yes" not in p
+    assert "phone_box_in_hand=no" not in p

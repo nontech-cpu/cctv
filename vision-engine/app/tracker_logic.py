@@ -3066,44 +3066,19 @@ class CameraZoneAnalyzer:
                         vlm_streak = prev_streak
 
                     if is_vlm_phone:
-                        has_real_phone_evidence = bool(
-                            person_on_phone.get(tid, False)
-                            or person_phones_in_hand.get(tid)
-                        )
-                        at_workstation_now = bool(
-                            person_laptops.get(tid)
-                            or person_monitors.get(tid)
-                            or person_kb_mouse.get(tid)
-                            or cur_tag in {"Laptop Work", "Monitor Work", "Reading/Writing"}
-                        )
-                        # Guard against single-frame chin-rest-at-laptop false "Using Phone" verdicts:
-                        # when a person is at an open laptop/book with NO phone box in hand, require
-                        # >= 2 consecutive high-confidence (>= 0.80) VLM phone verdicts.
-                        allow_vlm_phone = (
-                            has_real_phone_evidence
-                            or (not at_workstation_now)
-                            or (conf_v >= 0.80 and vlm_streak >= 2)
-                            or (conf_v >= 0.90 and kps_by_tid.get(tid) is None)
-                        )
-                        if allow_vlm_phone:
-                            person_activity_tag[tid] = "On Phone"
-                            person_action_label[tid] = "On Phone"
-                            if not person_on_phone.get(tid, False):
-                                self._person_phone_seconds[tid] = (
-                                    self._person_phone_seconds.get(tid, 0.0) + observed_dt
-                                )
-                            person_on_phone[tid] = True
-                        else:
-                            # Keep confirmed desk work cleanly visible without adding fake phone time
-                            if cur_tag == "Sitting" and (person_laptops.get(tid) or person_kb_mouse.get(tid)):
-                                person_activity_tag[tid] = "Laptop Work"
-                                person_action_label[tid] = "Laptop Work"
-                            person_on_phone[tid] = False
+                        # Trust the real VLM directly — never block a genuine "Using Phone" / "Talking"
+                        # verdict just because an open laptop sits on the desk!
+                        person_activity_tag[tid] = "On Phone"
+                        person_action_label[tid] = "On Phone"
+                        if not person_on_phone.get(tid, False):
+                            self._person_phone_seconds[tid] = (
+                                self._person_phone_seconds.get(tid, 0.0) + observed_dt
+                            )
+                        person_on_phone[tid] = True
                     else:
                         person_activity_tag[tid] = v_act_canon
                         person_action_label[tid] = v_act_canon
-                        if v_act_canon in {"Laptop Work", "Monitor Work", "Talking", "Reading/Writing", "Eating/Drinking", "Resting"}:
-                            person_on_phone[tid] = False
+                        person_on_phone[tid] = False
                 if bool(verdict.get("desk_clutter_clothes", False)):
                     bx1 = max(0.0, float(bbox[0]) / max(1, frame_w))
                     by1 = max(0.0, float(bbox[1]) / max(1, frame_h))

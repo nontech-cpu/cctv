@@ -1141,15 +1141,12 @@ class VisionEngineService:
                     if due_candidates:
                         due_candidates.sort(key=lambda item: (item[0], item[1]))
                         _, _, target_tid, target_bbox, target_p = due_candidates[0]
-                        crop_rgb = extract_person_context_crop(frame, target_bbox, max_dim=384)
+                        crop_rgb = extract_person_context_crop(frame, target_bbox, max_dim=512)
                         if crop_rgb is not None:
                             cam_checked[target_tid] = now_proc
+                            # Only pass neutral viewing angle — NEVER inject biased laptop_at_desk/phone_box hints!
                             scene_ctx_snap = {
                                 "pose_view": str(target_p.get("pose_view") or "front"),
-                                "laptop_attached": bool(target_p.get("laptop_attached", False)),
-                                "monitor_attached": bool(target_p.get("monitor_attached", False)),
-                                "phone_in_hand": bool(target_p.get("phone_in_hand", False)),
-                                "book_nearby": bool(target_p.get("book_nearby", False)),
                             }
                             vlm_cfg_snap = VLMConfig(
                                 enabled=bool(thresholds.enable_vlm_activity),
@@ -1168,8 +1165,20 @@ class VisionEngineService:
                                 vc=vlm_cfg_snap,
                                 sc=scene_ctx_snap,
                                 t_id=target_tid,
+                                cam_id_v=cid,
                             ) -> tuple[int, Optional[dict[str, Any]], float]:
+                                tv0 = time.perf_counter()
                                 res_v = eng.classify_person_crop(cr, vc, scene_context=sc)
+                                if res_v is not None:
+                                    logger.info(
+                                        "VLM cam=%d tid=%d -> %s (phone=%s, conf=%.2f, %.2fs)",
+                                        cam_id_v,
+                                        t_id,
+                                        res_v.get("open_activity") or res_v.get("activity"),
+                                        res_v.get("using_phone"),
+                                        float(res_v.get("confidence", 0.0)),
+                                        time.perf_counter() - tv0,
+                                    )
                                 return t_id, res_v, time.monotonic()
 
                             self._vlm_futures[cid] = self._vlm_executor.submit(_run_vlm_job)

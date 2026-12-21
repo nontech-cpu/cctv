@@ -48,46 +48,31 @@ CANONICAL_ACTIVITIES: tuple[str, ...] = (
 )
 
 VLM_ACTIVITY_PROMPT = (
-    "You are an office CCTV behavioral analyst. Look closely at the main person in this cropped camera view "
-    "(pay special attention to their hands, gaze direction, smartphone, laptop, mug/bottle, notebook, nearby coworkers, and desk surface).\n"
-    "Describe what the person is ACTUALLY doing right now in a SHORT 2-3 word label (open vocabulary — e.g. "
-    "\"Laptop Work\", \"Using Phone\", \"On Phone Call\", \"Writing Notes\", \"Drinking Tea\", \"Talking\", "
-    "\"Fixing Glasses\", \"Resting\", \"Walking\", \"Standing\", \"Sitting\", or any other real action you see).\n"
-    "Set \"using_phone\": true ONLY if they are CLEARLY holding/looking at a visible smartphone or holding a phone to their ear.\n"
-    "- IMPORTANT: Resting a hand under the chin, cheek, jaw, or head while looking at an open laptop or notebook "
-    "(with NO clearly visible phone in hand) is \"Laptop Work\" (using_phone: false), NOT \"Using Phone\"!\n"
-    "- Back/side view cues (when the person's face is turned away or partially hidden):\n"
-    "  * Hunched/centered toward an open laptop or monitor with arms angled forward to desk -> \"Laptop Work\".\n"
-    "  * Elbow flared sideways with hand tucked behind ear/cheek -> \"On Phone Call\" (using_phone: true).\n"
-    "  * Head tilted down with shoulders rounded inward and elbows tucked toward lap/chest (no hands on keyboard) -> \"Using Phone\".\n"
-    "  * Head turned toward a neighboring coworker -> \"Talking\".\n"
-    "Also set \"desk_clutter_clothes\" to true ONLY if unworn/folded/scattered clothes or garments are lying on a desk, "
-    "table, or floor (NOT clothes being worn by people).\n"
+    "You are an office CCTV behavioral analyst. Judge strictly from the REAL IMAGE — ignore assumptions.\n"
+    "Look closely at the main person in the center of this crop: their hands, smartphone, gaze direction, "
+    "mouth/body orientation, desk items, and any nearby coworker talking with them.\n"
+    "CRITICAL RULES:\n"
+    "- An open laptop on the desk does NOT mean \"Laptop Work\"!\n"
+    "- If the person is talking/listening to or looking toward a nearby coworker (even next to an open laptop), choose \"Talking\" (using_phone: false).\n"
+    "- If the person is holding or looking at a smartphone in their hand (even while sitting at or glancing toward an open laptop), choose \"Using Phone\" (using_phone: true).\n"
+    "- If the person holds a phone to their ear, choose \"On Phone Call\" (using_phone: true).\n"
+    "- Resting a chin/cheek on an empty hand while looking at an open laptop or notebook (NO phone visible in hand) is \"Laptop Work\" or \"Writing Notes\" (using_phone: false).\n"
+    "- Back/side view: hunched over open laptop typing -> \"Laptop Work\"; elbow flared with hand behind ear -> \"On Phone Call\" (using_phone: true); head tilted down & elbows tucked in lap -> \"Using Phone\"; facing/turned toward coworker -> \"Talking\".\n"
+    "- Otherwise describe what they are ACTUALLY doing in a concise 2-3 word label (e.g. \"Laptop Work\", \"Drinking Tea\", \"Writing Notes\", \"Fixing Glasses\", \"Resting\", \"Walking\", \"Standing\", \"Sitting\").\n"
+    "Also set \"desk_clutter_clothes\": true ONLY if unworn/folded/scattered clothes lie on a desk, table, or floor.\n"
     "Reply ONLY with valid JSON: "
     "{\"activity\":\"...\",\"using_phone\":false,\"detail\":\"short 3-6 word summary\",\"confidence\":0.0,\"desk_clutter_clothes\":false}"
 )
 
 
 def build_vlm_activity_prompt(scene_context: Optional[dict[str, Any]] = None) -> str:
-    """Append live RF-DETR & YOLO11-Pose sensor context (orientation + nearby devices) without hardcoding."""
+    """Return unbiased human-eye VLM prompt (only passes neutral camera_view, never biased device flags)."""
     if not scene_context:
         return VLM_ACTIVITY_PROMPT
-    parts: list[str] = []
     pose_view = str(scene_context.get("pose_view") or "").strip().lower()
     if pose_view in {"front", "side", "back"}:
-        parts.append(f"camera_view={pose_view}")
-    for key, label in (
-        ("laptop_attached", "laptop_at_desk"),
-        ("monitor_attached", "monitor_at_desk"),
-        ("phone_in_hand", "phone_box_in_hand"),
-        ("book_nearby", "book_nearby"),
-    ):
-        if key in scene_context:
-            parts.append(f"{label}={'yes' if scene_context[key] else 'no'}")
-    if not parts:
-        return VLM_ACTIVITY_PROMPT
-    ctx_line = f"\nLive sensor hints for this person: {', '.join(parts)}."
-    return f"{VLM_ACTIVITY_PROMPT}{ctx_line}"
+        return f"{VLM_ACTIVITY_PROMPT}\nCamera viewing angle of the person: {pose_view}."
+    return VLM_ACTIVITY_PROMPT
 
 
 @dataclass(frozen=True)
@@ -106,9 +91,9 @@ class VLMConfig:
 def extract_person_context_crop(
     frame_bgr: np.ndarray,
     bbox_norm: tuple[float, float, float, float],
-    max_dim: int = 384,
+    max_dim: int = 512,
 ) -> Optional[np.ndarray]:
-    """Extract a context-rich RGB crop around a tracked person (includes hands, desk, laptop & nearby coworker)."""
+    """Extract a wide, sharp RGB crop around a tracked person (shows hands, phone, desk & nearby coworkers)."""
     if frame_bgr is None or frame_bgr.size == 0:
         return None
     h, w = frame_bgr.shape[:2]
@@ -116,11 +101,11 @@ def extract_person_context_crop(
     bw = max(0.02, float(x2 - x1))
     bh = max(0.02, float(y2 - y1))
 
-    # Expand generously horizontally & downward so desk, phone, laptop & speaking neighbor are visible
-    px1 = max(0, int(round((x1 - 0.28 * bw) * w)))
-    py1 = max(0, int(round((y1 - 0.12 * bh) * h)))
-    px2 = min(w, int(round((x2 + 0.28 * bw) * w)))
-    py2 = min(h, int(round((y2 + 0.26 * bh) * h)))
+    # Wide horizontal context (±55% width) ensures talking coworkers remain clearly visible inside the crop
+    px1 = max(0, int(round((x1 - 0.55 * bw) * w)))
+    py1 = max(0, int(round((y1 - 0.14 * bh) * h)))
+    px2 = min(w, int(round((x2 + 0.55 * bw) * w)))
+    py2 = min(h, int(round((y2 + 0.28 * bh) * h)))
     if (px2 - px1) < 32 or (py2 - py1) < 32:
         return None
 

@@ -420,18 +420,18 @@ def test_vlm_chin_rest_at_laptop_does_not_fake_using_phone():
     analyzer.process_frame(frame_shape=(480, 640), pose_result=pose_res, detect_result=det_res, thresholds=thresholds, now=100.0)
     tid = int(analyzer.last_overlay_persons[0]["tid"])
 
-    # Tick 2: Single noisy VLM "Using Phone" (0.76) -> must NOT flip on_phone=True or add phone_seconds!
+    # Tick 2: VLM directly trusts real visual verdict ("Talking" next to open laptop -> Talking immediately!)
     analyzer.process_frame(
         frame_shape=(480, 640),
         pose_result=pose_res,
         detect_result=det_res,
         thresholds=thresholds,
         now=101.0,
-        vlm_activities={tid: {"activity": "Using Phone", "confidence": 0.76, "updated_at": 100.8}},
+        vlm_activities={tid: {"activity": "Talking", "using_phone": False, "confidence": 0.80, "updated_at": 100.8}},
     )
     assert analyzer.last_overlay_persons[0]["on_phone"] is False
     assert analyzer.last_overlay_persons[0]["phone_seconds"] == 0.0
-    assert analyzer.last_overlay_persons[0]["activity_tag"] == "Laptop Work"
+    assert analyzer.last_overlay_persons[0]["activity_tag"] == "Talking"
 
     # Tick 3: VLM "Working on Laptop" normalizes cleanly to canonical "Laptop Work"
     analyzer.process_frame(
@@ -440,28 +440,19 @@ def test_vlm_chin_rest_at_laptop_does_not_fake_using_phone():
         detect_result=det_res,
         thresholds=thresholds,
         now=103.0,
-        vlm_activities={tid: {"activity": "Working on Laptop", "confidence": 0.88, "updated_at": 102.8}},
+        vlm_activities={tid: {"activity": "Working on Laptop", "using_phone": False, "confidence": 0.88, "updated_at": 102.8}},
     )
     assert analyzer.last_overlay_persons[0]["activity_tag"] == "Laptop Work"
     assert analyzer.last_overlay_persons[0]["on_phone"] is False
 
-    # Tick 4 & 5: Two DISTINCT consecutive high-conf (>= 0.80) VLM phone verdicts DO override to On Phone
+    # Tick 4: Fresh high-conf VLM "Using Phone" right next to open laptop IMMEDIATELY shows On Phone (zero veto!)
     analyzer.process_frame(
         frame_shape=(480, 640),
         pose_result=pose_res,
         detect_result=det_res,
         thresholds=thresholds,
         now=105.0,
-        vlm_activities={tid: {"activity": "Using Phone", "confidence": 0.86, "updated_at": 104.8}},
-    )
-    assert analyzer.last_overlay_persons[0]["on_phone"] is False  # 1st verdict alone blocked
-    analyzer.process_frame(
-        frame_shape=(480, 640),
-        pose_result=pose_res,
-        detect_result=det_res,
-        thresholds=thresholds,
-        now=108.0,
-        vlm_activities={tid: {"activity": "Using Phone", "confidence": 0.88, "updated_at": 107.8}},
+        vlm_activities={tid: {"activity": "Using Phone", "using_phone": True, "confidence": 0.86, "updated_at": 104.8}},
     )
     assert analyzer.last_overlay_persons[0]["on_phone"] is True
     assert analyzer.last_overlay_persons[0]["activity_tag"] == "On Phone"
