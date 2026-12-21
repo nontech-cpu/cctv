@@ -914,20 +914,28 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                           VLM Backend
                         </label>
                         <select
-                          value={form.vlm_backend || "openvino_local"}
+                          value={form.vlm_backend || "clip_fast"}
                           onChange={(e) =>
                             setForm((prev) =>
                               prev
                                 ? {
                                     ...prev,
                                     vlm_backend: e.target.value as SystemSettings["vlm_backend"],
+                                    vlm_model_id:
+                                      e.target.value === "clip_fast"
+                                        ? "CLIP-ViT-B/32-OV"
+                                        : e.target.value === "openvino_local" &&
+                                          (!prev.vlm_model_id || prev.vlm_model_id === "CLIP-ViT-B/32-OV")
+                                        ? "llmware/Qwen2.5-VL-3B-Instruct-ov-int4"
+                                        : prev.vlm_model_id,
                                   }
                                 : prev
                             )
                           }
                           className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
                         >
-                          <option value="openvino_local">Local OpenVINO CPU (Qwen2.5-VL-3B INT4 — Free)</option>
+                          <option value="clip_fast">Fast CLIP ViT-B/32 (OpenVINO / CUDA — 122 ms CPU, Free Recommended)</option>
+                          <option value="openvino_local">Heavy Local VLM (Qwen2.5-VL-3B INT4 — 2.8 GB)</option>
                           <option value="openai_compatible">OpenAI-Compatible Endpoint (Ollama / Cloud API)</option>
                           <option value="off">Off (Use RF-DETR + Pose Only)</option>
                         </select>
@@ -945,7 +953,7 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                               prev ? { ...prev, vlm_model_id: e.target.value } : prev
                             )
                           }
-                          placeholder="llmware/Qwen2.5-VL-3B-Instruct-ov-int4"
+                          placeholder="CLIP-ViT-B/32-OV"
                           className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
                         />
                       </div>
@@ -991,7 +999,7 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                         "VLM Scan Interval per Person (s)",
                         "vlm_interval_seconds",
                         "0.5",
-                        "Background round-robin refresh per tracked person (default 4.0s)"
+                        "Background round-robin refresh per tracked person (default 1.5s)"
                       )}
                       {numField(
                         "VLM Verdict Hold TTL (s)",

@@ -39,6 +39,7 @@ from app.furniture_vision import (
 from app.hardware_detector import AdaptiveModelManager
 from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds, ZoneConfig
 from app.vlm_activity import (
+    DEFAULT_CLIP_FAST_MODEL,
     DEFAULT_LOCAL_VLM_MODEL,
     VLMActivityEngine,
     VLMConfig,
@@ -244,11 +245,11 @@ class VisionEngineService:
             phone_hold_grace_seconds=float(s.get("phone_hold_grace_seconds", 1.5)),
             overlay_font_scale=float(s.get("overlay_font_scale", 1.0)),
             enable_vlm_activity=bool(s.get("enable_vlm_activity", True)),
-            vlm_backend=str(s.get("vlm_backend", "openvino_local") or "openvino_local"),
-            vlm_model_id=str(s.get("vlm_model_id", DEFAULT_LOCAL_VLM_MODEL) or DEFAULT_LOCAL_VLM_MODEL),
+            vlm_backend=str(s.get("vlm_backend", "clip_fast") or "clip_fast"),
+            vlm_model_id=str(s.get("vlm_model_id", DEFAULT_CLIP_FAST_MODEL) or DEFAULT_CLIP_FAST_MODEL),
             vlm_api_base_url=str(s.get("vlm_api_base_url", "") or ""),
             vlm_api_key=str(s.get("vlm_api_key", "") or ""),
-            vlm_interval_seconds=float(s.get("vlm_interval_seconds", 4.0)),
+            vlm_interval_seconds=float(s.get("vlm_interval_seconds", 1.5)),
             vlm_ttl_seconds=float(s.get("vlm_ttl_seconds", 12.0)),
             vlm_min_confidence=float(s.get("vlm_min_confidence", 0.55)),
             pose_model_name=str(s.get("pose_model_name", "yolo11n-pose") or "yolo11n-pose"),
@@ -1328,8 +1329,8 @@ class VisionEngineService:
                             }
                             vlm_cfg_snap = VLMConfig(
                                 enabled=bool(thresholds.enable_vlm_activity),
-                                backend=str(thresholds.vlm_backend or "openvino_local"),
-                                model_id=str(thresholds.vlm_model_id or DEFAULT_LOCAL_VLM_MODEL),
+                                backend=str(thresholds.vlm_backend or "clip_fast"),
+                                model_id=str(thresholds.vlm_model_id or DEFAULT_CLIP_FAST_MODEL),
                                 api_base_url=str(thresholds.vlm_api_base_url or ""),
                                 api_key=str(thresholds.vlm_api_key or ""),
                                 interval_seconds=float(thresholds.vlm_interval_seconds),
@@ -1528,8 +1529,8 @@ class VisionEngineService:
                 vlm_st = self.vlm_engine.get_status(
                     VLMConfig(
                         enabled=bool(thresholds.enable_vlm_activity),
-                        backend=str(thresholds.vlm_backend or "openvino_local"),
-                        model_id=str(thresholds.vlm_model_id or DEFAULT_LOCAL_VLM_MODEL),
+                        backend=str(thresholds.vlm_backend or "clip_fast"),
+                        model_id=str(thresholds.vlm_model_id or DEFAULT_CLIP_FAST_MODEL),
                         api_base_url=str(thresholds.vlm_api_base_url or ""),
                     )
                 )

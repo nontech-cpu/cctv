@@ -14,7 +14,7 @@ if str(VISION_DIR) not in sys.path:
 from app.camera_stream import CameraStream  # noqa: E402
 from app.config import DEFAULT_MODELS_DIR, VisionSettings  # noqa: E402
 from app.hardware_detector import AdaptiveModelManager  # noqa: E402
-from app.vlm_activity import VLMActivityEngine  # noqa: E402
+from app.vlm_activity import VLMConfig, VLMActivityEngine  # noqa: E402
 
 
 def test_recommend_preset_for_pc_specs_and_camera_scaling():
@@ -30,8 +30,8 @@ def test_recommend_preset_for_pc_specs_and_camera_scaling():
     assert lite.object_detect_imgsz == 640
     assert lite.capture_width == 960
     assert lite.capture_height == 540
-    assert lite.vlm_backend == "off"
-    assert lite.enable_vlm_activity is False
+    assert lite.vlm_backend == "clip_fast"
+    assert lite.enable_vlm_activity is True
     assert lite.stream_max_width == 768
 
     # Even on a 16 GB laptop, if Docker/Hyper-V/apps leave < 6.5 GB free RAM -> must force LITE!
@@ -45,8 +45,8 @@ def test_recommend_preset_for_pc_specs_and_camera_scaling():
         available_ram_gb=5.4,
     )
     assert constrained_16g.tier == "lite"
-    assert constrained_16g.vlm_backend == "off"
-    assert constrained_16g.enable_vlm_activity is False
+    assert constrained_16g.vlm_backend == "clip_fast"
+    assert constrained_16g.enable_vlm_activity is True
     assert constrained_16g.inference_imgsz == 480
 
     bal_1 = AdaptiveModelManager.recommend_preset_for_specs(
@@ -66,7 +66,7 @@ def test_recommend_preset_for_pc_specs_and_camera_scaling():
         available_ram_gb=10.5,
     )
     assert bal_1.tier == "balanced"
-    assert bal_1.vlm_backend == "openvino_local"
+    assert bal_1.vlm_backend == "clip_fast"
     assert bal_1.enable_vlm_activity is True
     assert bal_4.target_fps < bal_1.target_fps
     assert bal_4.capture_width <= 960
@@ -91,6 +91,57 @@ def test_vlm_never_downloads_silently_at_runtime_without_opt_in(tmp_path, monkey
     vlm = VLMActivityEngine(model_cache_dir=tmp_path)
     pipe = vlm._ensure_openvino_pipeline("llmware/Qwen2.5-VL-3B-Instruct-ov-int4")
     assert pipe is None
+    if not (Path.home() / ".cache" / "clip" / "ViT-B-32.pt").exists():
+        assert vlm.prepare_clip_fast(allow_download=False) is False
+
+
+def test_clip_fast_prompt_cache_and_inference(tmp_path, monkeypatch):
+    import openvino as ov
+    import torch
+
+    monkeypatch.setenv("CLIP_PREFER_CUDA", "0")
+    eng = VLMActivityEngine(model_cache_dir=tmp_path, threads=4)
+    clip_dir = eng.clip_fast_dir()
+    clip_dir.mkdir(parents=True, exist_ok=True)
+
+    class _TinyVisual(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pool = torch.nn.AdaptiveAvgPool2d((1, 1))
+            self.proj = torch.nn.Linear(3, 512, bias=False)
+            with torch.no_grad():
+                self.proj.weight.zero_()
+                self.proj.weight[0, 0] = 1.0  # red channel -> dim 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            v = self.pool(x).flatten(1)
+            return self.proj(v)
+
+    ov_mod = ov.convert_model(_TinyVisual().eval(), example_input=torch.zeros(1, 3, 224, 224))
+    ov.save_model(ov_mod, str(eng.clip_fast_ir_path()))
+
+    labels = ["Using Phone", "Eating / Drinking", "Working on Laptop"]
+    feats = np.zeros((3, 512), dtype=np.float32)
+    feats[0, 0] = 1.0
+    feats[1, 1] = 1.0
+    feats[2, 2] = 1.0
+    np.savez(
+        eng.clip_fast_pe_path(),
+        version=np.array([1], dtype=np.int32),
+        labels=np.array(labels),
+        features=feats,
+    )
+    assert eng.is_clip_fast_cached() is True
+
+    crop_rgb = np.full((120, 96, 3), 240, dtype=np.uint8)
+    out = eng.classify_person_crop(crop_rgb, VLMConfig(enabled=True, backend="clip_fast"))
+    assert out is not None
+    assert out["activity"] == "Using Phone"
+    assert out["using_phone"] is True
+    assert out["confidence"] > 0.55
+    st = eng.get_status(VLMConfig(enabled=True, backend="clip_fast"))
+    assert st["state"] == "ready"
+    assert "CLIP ViT-B/32 Active" in st["detail"]
 
 
 def test_camera_stream_downscales_oversized_4k_frames_and_reports_health():

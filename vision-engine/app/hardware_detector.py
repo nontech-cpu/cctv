@@ -252,25 +252,25 @@ class AdaptiveModelManager:
             base_fps, inf_sz, obj_sz = 4.5, 480, 640
             cap_w, cap_h, cap_fps = 960, 540, 8.0
             stream_w, jpeg_q = 768, 72
-            vlm_backend, vlm_on, vlm_int = "off", False, 6.0
+            vlm_backend, vlm_on, vlm_int = "clip_fast", True, 2.0
         elif backend == "pytorch_cuda" and vram_gb >= 6.0 and total_ram_gb >= 16.0:
             tier = "high_gpu"
             base_fps, inf_sz, obj_sz = 12.0, 640, 960
             cap_w, cap_h, cap_fps = 1280, 720, 15.0
             stream_w, jpeg_q = 1024, 82
-            vlm_backend, vlm_on, vlm_int = "openvino_local", True, 2.5
+            vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         elif total_ram_gb >= 12.0 and cpu_logical_cores >= 4 and backend in {"openvino", "pytorch_cuda", "pytorch_mps"}:
             tier = "balanced"
             base_fps, inf_sz, obj_sz = 8.0, 640, 960
             cap_w, cap_h, cap_fps = 1280, 720, 10.0
             stream_w, jpeg_q = 960, 78
-            vlm_backend, vlm_on, vlm_int = "openvino_local", True, 4.5
+            vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         else:
             tier = "lite"
             base_fps, inf_sz, obj_sz = 4.5, 480, 640
             cap_w, cap_h, cap_fps = 960, 540, 8.0
             stream_w, jpeg_q = 768, 72
-            vlm_backend, vlm_on, vlm_int = "off", False, 6.0
+            vlm_backend, vlm_on, vlm_int = "clip_fast", True, 2.0
 
         # Scale FPS & capture bandwidth gracefully across multiple concurrent cameras
         scale = 1.0 if cams == 1 else (0.65 if cams == 2 else max(0.35, 1.4 / cams))

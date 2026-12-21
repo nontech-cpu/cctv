@@ -80,8 +80,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Pre-flight download & export all VisionOps AI models.")
     parser.add_argument("--models-dir", default=str(VISION_DIR / "models"), help="Target models cache directory")
     parser.add_argument("--pose-imgsz", type=int, default=0, help="Override OpenVINO Pose export resolution (0 = auto by PC specs)")
-    parser.add_argument("--skip-vlm", action="store_true", help="Skip 2.5 GB local Qwen2.5-VL-3B download")
-    parser.add_argument("--with-vlm", action="store_true", help="Force local Qwen2.5-VL-3B download even on <12 GB RAM")
+    parser.add_argument("--skip-vlm", action="store_true", help="Skip 338 MB CLIP ViT-B/32 cache build")
+    parser.add_argument("--with-qwen", action="store_true", help="Also download 2.5 GB optional Qwen2.5-VL-3B")
+    parser.add_argument("--with-vlm", action="store_true", help="Alias for --with-qwen (optional 2.5 GB Qwen2.5-VL-3B)")
     parser.add_argument("--print-profile", action="store_true", help="Print detailed recommended camera & inference preset")
     parser.add_argument("--write-env", action="store_true", help="Persist recommended FORCE_DEVICE & AUTO_HARDWARE_TUNE into .env")
     parser.add_argument("--dry-run", action="store_true", help="Print hardware & cache status without downloading")
@@ -110,7 +111,8 @@ def main() -> int:
         num_cameras=1,
         available_ram_gb=avail_ram_gb,
     )
-    want_vlm = bool(args.with_vlm) or (not args.skip_vlm and preset.vlm_capable and free_disk_gb >= 6.0)
+    want_clip = not bool(args.skip_vlm)
+    want_qwen = (bool(args.with_qwen) or bool(args.with_vlm)) and free_disk_gb >= 6.0
     pose_imgsz = int(args.pose_imgsz) if args.pose_imgsz > 0 else preset.inference_imgsz
     rec_force_dev = "cuda" if preset.tier == "high_gpu" else "auto"
 
@@ -121,7 +123,7 @@ def main() -> int:
     print(
         f"[PreFlight] Selected Tier: {preset.tier.upper()} | Camera Cap: {preset.capture_res_label} | "
         f"Infer/Obj: {pose_imgsz}/{preset.object_detect_imgsz}px | Target FPS: {preset.target_fps} | "
-        f"Stream Width: {preset.stream_max_width}px | VLM: {want_vlm}"
+        f"Stream Width: {preset.stream_max_width}px | Activity Engine: {preset.vlm_backend} (CLIP={want_clip}, Qwen={want_qwen})"
     )
 
     if args.write_env:
@@ -132,7 +134,7 @@ def main() -> int:
         return 0
 
     from app.face_attendance import ensure_face_models, ensure_reid_model
-    from app.vlm_activity import DEFAULT_LOCAL_VLM_MODEL
+    from app.vlm_activity import DEFAULT_CLIP_FAST_MODEL, DEFAULT_LOCAL_VLM_MODEL, VLMActivityEngine
 
     mgr = AdaptiveModelManager(force_device=rec_force_dev, model_cache_dir=str(models_dir))
     print(
@@ -156,8 +158,19 @@ def main() -> int:
     print("[4/5] Downloading & verifying OSNet-AIN 360° Person Re-ID...")
     ensure_reid_model(models_dir)
 
-    if want_vlm:
-        print(f"[5/5] Preparing Local OpenVINO VLM ({DEFAULT_LOCAL_VLM_MODEL})...")
+    if want_clip:
+        print(f"[5/5] Exporting & caching Fast CLIP ({DEFAULT_CLIP_FAST_MODEL}) OpenVINO activity classifier...")
+        try:
+            clip_eng = VLMActivityEngine(model_cache_dir=models_dir, threads=min(4, max(2, cpu_cores // 2)))
+            ok_clip = clip_eng.prepare_clip_fast(allow_download=True)
+            print(f"[5/5] CLIP Fast cache ready: {ok_clip} ({clip_eng.clip_fast_dir()})")
+        except Exception as exc:
+            print(f"[Warn] CLIP Fast cache skipped/deferred ({exc}); Pose + RF-DETR fallback remains active.")
+    else:
+        print("[5/5] Skipping CLIP Fast cache build (--skip-vlm); Pose + RF-DETR fallback active.")
+
+    if want_qwen:
+        print(f"[Optional] Preparing Local OpenVINO Qwen2.5-VL-3B ({DEFAULT_LOCAL_VLM_MODEL})...")
         from scripts.download_vlm_model import main as vlm_main  # type: ignore
 
         old_argv = sys.argv
@@ -165,11 +178,9 @@ def main() -> int:
             sys.argv = ["download_vlm_model.py", "--models-dir", str(models_dir), "--threads", "2"]
             vlm_main()
         except Exception as exc:
-            print(f"[Warn] Local VLM setup skipped/deferred ({exc}); fast CV + API VLM still work cleanly.")
+            print(f"[Warn] Optional Qwen VLM setup deferred ({exc}).")
         finally:
             sys.argv = old_argv
-    else:
-        print("[5/5] Skipping 2.5 GB Local VLM (RAM < 12 GB or --skip-vlm); fast RF-DETR + Pose active.")
 
     print("[PreFlight] All VisionOps models are cached and ready!")
     return 0

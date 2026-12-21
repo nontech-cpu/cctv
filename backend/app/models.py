@@ -90,13 +90,13 @@ class SystemSettings(Base):
     phone_hold_grace_seconds: Mapped[float] = mapped_column(Float, default=1.5, nullable=False)
     overlay_font_scale: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
     enable_vlm_activity: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    vlm_backend: Mapped[str] = mapped_column(String(32), default="openvino_local", nullable=False)
+    vlm_backend: Mapped[str] = mapped_column(String(32), default="clip_fast", nullable=False)
     vlm_model_id: Mapped[str] = mapped_column(
-        String(160), default="llmware/Qwen2.5-VL-3B-Instruct-ov-int4", nullable=False
+        String(160), default="CLIP-ViT-B/32-OV", nullable=False
     )
     vlm_api_base_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     vlm_api_key: Mapped[str] = mapped_column(String(256), default="", nullable=False)
-    vlm_interval_seconds: Mapped[float] = mapped_column(Float, default=4.0, nullable=False)
+    vlm_interval_seconds: Mapped[float] = mapped_column(Float, default=1.5, nullable=False)
     vlm_ttl_seconds: Mapped[float] = mapped_column(Float, default=12.0, nullable=False)
     vlm_min_confidence: Mapped[float] = mapped_column(Float, default=0.55, nullable=False)
     phone_alert_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

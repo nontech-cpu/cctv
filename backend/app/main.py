@@ -1398,7 +1398,7 @@ class HardwarePresetApplyBody(BaseModel):
     target_fps: Optional[float] = Field(default=None, ge=0.5, le=30.0)
     inference_imgsz: Optional[int] = Field(default=None, ge=320, le=1280)
     object_detect_imgsz: Optional[int] = Field(default=None, ge=320, le=1280)
-    vlm_backend: Optional[str] = Field(default=None, pattern="^(openvino_local|openai_compatible|off)$")
+    vlm_backend: Optional[str] = Field(default=None, pattern="^(clip_fast|openvino_local|openai_compatible|off)$")
     enable_vlm_activity: Optional[bool] = None
     vlm_interval_seconds: Optional[float] = Field(default=None, ge=1.5, le=30.0)
     max_stream_width: Optional[int] = Field(default=None, ge=480, le=1920)
@@ -1432,19 +1432,19 @@ def _probe_host_hardware_preset(active_cameras: int = 1) -> dict:
         tier = "high_gpu"
         base_fps, base_inf, base_obj = 12.0, 640, 960
         cap_w, cap_h, cap_fps = 1280, 720, 15.0
-        vlm_backend, vlm_on, vlm_int = "openvino_local", True, 2.5
+        vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         stream_w, jpeg_q = 1024, 82
     elif ram_gb >= 12.0 and cpu_cores >= 4:
         tier = "balanced"
         base_fps, base_inf, base_obj = 8.0, 640, 960
         cap_w, cap_h, cap_fps = 1280, 720, 10.0
-        vlm_backend, vlm_on, vlm_int = "openvino_local", True, 4.5
+        vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         stream_w, jpeg_q = 960, 78
     else:
         tier = "lite"
         base_fps, base_inf, base_obj = 4.5, 480, 640
         cap_w, cap_h, cap_fps = 960, 540, 8.0
-        vlm_backend, vlm_on, vlm_int = "off", False, 6.0
+        vlm_backend, vlm_on, vlm_int = "clip_fast", True, 2.0
         stream_w, jpeg_q = 768, 72
 
     scale = 1.0 if cams == 1 else (0.65 if cams == 2 else max(0.35, 1.4 / cams))

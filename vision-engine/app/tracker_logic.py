@@ -136,6 +136,8 @@ RIGHT_ANKLE = 16
 
 # COCO Dishware class IDs (bottle, wine glass, cup, bowl)
 DISHWARE_CLASS_IDS = {39, 40, 41, 45}
+# COCO Eating Props for person activity classification (bottles, cups, cutlery, bowls, food/lunch items)
+EATING_PROP_CLASS_IDS = {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55}
 # COCO Bag / Luggage class IDs (backpack, handbag, suitcase) - must never fake person occupancy
 BAG_CLASS_IDS = {24, 26, 28}
 # COCO Furniture + Bag class IDs used for cross-model person-vs-furniture authenticity verification
@@ -222,11 +224,11 @@ class DynamicThresholds:
     phone_hold_grace_seconds: float = 1.5
     overlay_font_scale: float = 1.0
     enable_vlm_activity: bool = True
-    vlm_backend: str = "openvino_local"
-    vlm_model_id: str = "llmware/Qwen2.5-VL-3B-Instruct-ov-int4"
+    vlm_backend: str = "clip_fast"
+    vlm_model_id: str = "CLIP-ViT-B/32-OV"
     vlm_api_base_url: str = ""
     vlm_api_key: str = ""
-    vlm_interval_seconds: float = 4.0
+    vlm_interval_seconds: float = 1.5
     vlm_ttl_seconds: float = 12.0
     vlm_min_confidence: float = 0.55
     pose_model_name: str = "yolo11n-pose"
@@ -817,6 +819,7 @@ class CameraZoneAnalyzer:
             "keyboard_mouse": [],
             "book": [],
             "dishware": [],
+            "eating_props": [],
             "furniture": [],
             "obj_persons": [],
         }
@@ -1912,6 +1915,11 @@ class CameraZoneAnalyzer:
                 contain_thresh=0.75,
             )
             dishware_objs = _extract_objs(tuple(DISHWARE_CLASS_IDS), float(thresholds.object_confidence), "dishware")
+            eating_prop_objs = _extract_objs(
+                tuple(sorted(EATING_PROP_CLASS_IDS)),
+                max(0.28, float(thresholds.object_confidence) * 0.85),
+                "eating_prop",
+            )
 
             self._cached_objects = {
                 "laptop": laptop_objs,
@@ -1922,6 +1930,7 @@ class CameraZoneAnalyzer:
                 "keyboard_mouse": kb_mouse_objs,
                 "book": book_objs,
                 "dishware": dishware_objs,
+                "eating_props": eating_prop_objs,
                 "furniture": furniture_objs,
                 "obj_persons": obj_person_objs,
             }
@@ -2008,6 +2017,7 @@ class CameraZoneAnalyzer:
         keyboard_mouse_boxes_norm = [o["bbox_norm"] for o in self._cached_objects.get("keyboard_mouse", [])]
         book_boxes_norm = [o["bbox_norm"] for o in self._cached_objects.get("book", [])]
         dishware_boxes_norm = [o["bbox_norm"] for o in self._cached_objects.get("dishware", [])]
+        eating_prop_boxes_norm = [o["bbox_norm"] for o in self._cached_objects.get("eating_props", [])] or dishware_boxes_norm
         if not bag_boxes_px and bag_objs_live:
             for bo in bag_objs_live:
                 bx1_n, by1_n, bx2_n, by2_n = bo["bbox_norm"]
@@ -2698,7 +2708,7 @@ class CameraZoneAnalyzer:
                     monitor_boxes_norm=tid_monitor_boxes,
                     book_boxes_norm=book_boxes_norm,
                     keyboard_mouse_boxes_norm=tid_kb_mouse_boxes,
-                    dishware_boxes_norm=dishware_boxes_norm,
+                    dishware_boxes_norm=eating_prop_boxes_norm,
                     phone_in_hand_confirmed=tid_phone_in_hand,
                     phone_in_hand_conf=tid_phone_conf,
                     phone_hold_grace_seconds=thresholds.phone_hold_grace_seconds,
@@ -2754,7 +2764,7 @@ class CameraZoneAnalyzer:
                     monitor_boxes_norm=tid_monitor_boxes,
                     book_boxes_norm=book_boxes_norm,
                     keyboard_mouse_boxes_norm=tid_kb_mouse_boxes,
-                    dishware_boxes_norm=dishware_boxes_norm,
+                    dishware_boxes_norm=eating_prop_boxes_norm,
                     phone_in_hand_confirmed=tid_phone_in_hand,
                     phone_in_hand_conf=tid_phone_conf,
                     phone_hold_grace_seconds=thresholds.phone_hold_grace_seconds,

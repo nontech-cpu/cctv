@@ -177,11 +177,11 @@ def _ensure_settings_columns() -> None:
         "overlay_font_scale": "ALTER TABLE system_settings ADD COLUMN overlay_font_scale FLOAT NOT NULL DEFAULT 1.0",
         "tryon_gpu_dispatch_url": "ALTER TABLE system_settings ADD COLUMN tryon_gpu_dispatch_url VARCHAR(512) NOT NULL DEFAULT ''",
         "enable_vlm_activity": "ALTER TABLE system_settings ADD COLUMN enable_vlm_activity BOOLEAN NOT NULL DEFAULT 1",
-        "vlm_backend": "ALTER TABLE system_settings ADD COLUMN vlm_backend VARCHAR(32) NOT NULL DEFAULT 'openvino_local'",
-        "vlm_model_id": "ALTER TABLE system_settings ADD COLUMN vlm_model_id VARCHAR(160) NOT NULL DEFAULT 'llmware/Qwen2.5-VL-3B-Instruct-ov-int4'",
+        "vlm_backend": "ALTER TABLE system_settings ADD COLUMN vlm_backend VARCHAR(32) NOT NULL DEFAULT 'clip_fast'",
+        "vlm_model_id": "ALTER TABLE system_settings ADD COLUMN vlm_model_id VARCHAR(160) NOT NULL DEFAULT 'CLIP-ViT-B/32-OV'",
         "vlm_api_base_url": "ALTER TABLE system_settings ADD COLUMN vlm_api_base_url VARCHAR(512) NOT NULL DEFAULT ''",
         "vlm_api_key": "ALTER TABLE system_settings ADD COLUMN vlm_api_key VARCHAR(256) NOT NULL DEFAULT ''",
-        "vlm_interval_seconds": "ALTER TABLE system_settings ADD COLUMN vlm_interval_seconds FLOAT NOT NULL DEFAULT 4.0",
+        "vlm_interval_seconds": "ALTER TABLE system_settings ADD COLUMN vlm_interval_seconds FLOAT NOT NULL DEFAULT 1.5",
         "vlm_ttl_seconds": "ALTER TABLE system_settings ADD COLUMN vlm_ttl_seconds FLOAT NOT NULL DEFAULT 12.0",
         "vlm_min_confidence": "ALTER TABLE system_settings ADD COLUMN vlm_min_confidence FLOAT NOT NULL DEFAULT 0.55",
         "phone_alert_enabled": "ALTER TABLE system_settings ADD COLUMN phone_alert_enabled BOOLEAN NOT NULL DEFAULT 1",
@@ -288,6 +288,14 @@ def _ensure_settings_columns() -> None:
             text(
                 "UPDATE system_settings SET phone_confidence = 0.22 "
                 "WHERE ABS(phone_confidence - 0.18) < 0.001"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE system_settings SET vlm_backend = 'clip_fast', "
+                "vlm_model_id = 'CLIP-ViT-B/32-OV', "
+                "vlm_interval_seconds = 1.5 "
+                "WHERE vlm_backend = 'openvino_local' AND vlm_model_id = 'llmware/Qwen2.5-VL-3B-Instruct-ov-int4'"
             )
         )
 

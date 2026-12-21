@@ -150,3 +150,37 @@ def test_office_mode_suppresses_calling_waiter_and_unassigned_calls():
     assert p["action_is_call"] is False
     assert "Calling Waiter" not in p["activity_tag"]
     assert "Calling Waiter" not in p["action_label"]
+
+
+def test_eating_props_fork_spoon_triggers_eating_activity():
+    """Cutlery/food (e.g. COCO spoon 44 / fork 42) trigger Eating/Drinking on person without polluting table dishware cleanup."""
+    from app.tracker_logic import ZoneConfig
+
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    desk = ZoneConfig(
+        id=1,
+        camera_id=1,
+        name="Lunch Table",
+        zone_type="table",
+        points=[[0.30, 0.30], [0.75, 0.30], [0.75, 0.85], [0.30, 0.85]],
+    )
+    analyzer.update_zones([desk])
+    th = DynamicThresholds(
+        enable_vlm_activity=False,
+        enable_waiter_call_alerts=False,
+        object_confidence=0.30,
+    )
+    kp = _desk_worker_kps(0.50, 0.50, 0.0)
+    # Move wrists over a lunch spoon on the table
+    kp[9] = [0.47 * 1280, 0.56 * 720, 0.95]
+    kp[10] = [0.51 * 1280, 0.56 * 720, 0.95]
+    p_box = [0.40 * 1280, 0.20 * 720, 0.60 * 1280, 0.78 * 720]
+    spoon_box = [0.46 * 1280, 0.54 * 720, 0.52 * 1280, 0.60 * 720]
+    pose_res = _FakePoseResult(_FakeBoxes([p_box], [0.92], [0]), _FakeKeypoints([kp]))
+    # COCO class 44 = spoon (excluded from empty-table cleaning DISHWARE_CLASS_IDS, included in EATING_PROP_CLASS_IDS)
+    det_res = _FakeDetResult([p_box, spoon_box], [0.92, 0.55], [0, 44])
+    det_res.names[44] = "spoon"
+
+    obs, _ = analyzer.process_frame((720, 1280), pose_res, det_res, th, now=1.0)
+    assert analyzer.last_overlay_persons[0]["activity_tag"] == "Eating/Drinking"
+    assert obs[0]["dishware_count"] == 0

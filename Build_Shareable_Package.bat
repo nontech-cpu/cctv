@@ -74,7 +74,7 @@ echo Controls:
 echo    start_office_server.bat            ^(Start Dashboard ^& AI Engine^)
 echo    Stop_VisionOps.bat                 ^(Stop all VisionOps background tasks^)
 echo    Uninstall_VisionOps.bat            ^(Cleanly remove .venv, models, shortcuts ^& rules^)
-echo    Install_VisionOps.bat --skip-vlm   ^(Force Lite CPU mode, skip 2.5 GB VLM^)
+echo    Install_VisionOps.bat --skip-vlm   ^(Skip 338 MB CLIP activity cache, Pose + RF-DETR only^)
 ) > "%STAGE_DIR%\HOW_TO_INSTALL.txt"
 
 echo [4/4] Creating shareable ZIP: %ZIP_PATH% ...

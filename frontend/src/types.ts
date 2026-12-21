@@ -84,7 +84,7 @@ export interface SystemSettings {
   phone_hold_grace_seconds: number;
   overlay_font_scale: number;
   enable_vlm_activity: boolean;
-  vlm_backend: "openvino_local" | "openai_compatible" | "off";
+  vlm_backend: "clip_fast" | "openvino_local" | "openai_compatible" | "off";
   vlm_model_id: string;
   vlm_api_base_url: string;
   vlm_api_key: string;

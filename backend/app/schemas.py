@@ -92,11 +92,11 @@ class SystemSettingsBase(BaseModel):
     phone_hold_grace_seconds: float = Field(default=1.5, ge=0.3, le=5.0)
     overlay_font_scale: float = Field(default=1.0, ge=0.7, le=1.8)
     enable_vlm_activity: bool = True
-    vlm_backend: str = Field(default="openvino_local", pattern="^(openvino_local|openai_compatible|off)$")
-    vlm_model_id: str = Field(default="llmware/Qwen2.5-VL-3B-Instruct-ov-int4", max_length=160)
+    vlm_backend: str = Field(default="clip_fast", pattern="^(clip_fast|openvino_local|openai_compatible|off)$")
+    vlm_model_id: str = Field(default="CLIP-ViT-B/32-OV", max_length=160)
     vlm_api_base_url: str = Field(default="", max_length=512)
     vlm_api_key: str = Field(default="", max_length=256)
-    vlm_interval_seconds: float = Field(default=4.0, ge=1.5, le=30.0)
+    vlm_interval_seconds: float = Field(default=1.5, ge=1.5, le=30.0)
     vlm_ttl_seconds: float = Field(default=12.0, ge=4.0, le=60.0)
     vlm_min_confidence: float = Field(default=0.55, ge=0.30, le=0.95)
     phone_alert_enabled: bool = True
@@ -187,7 +187,7 @@ class SystemSettingsUpdate(BaseModel):
     phone_hold_grace_seconds: Optional[float] = Field(default=None, ge=0.3, le=5.0)
     overlay_font_scale: Optional[float] = Field(default=None, ge=0.7, le=1.8)
     enable_vlm_activity: Optional[bool] = None
-    vlm_backend: Optional[str] = Field(default=None, pattern="^(openvino_local|openai_compatible|off)$")
+    vlm_backend: Optional[str] = Field(default=None, pattern="^(clip_fast|openvino_local|openai_compatible|off)$")
     vlm_model_id: Optional[str] = Field(default=None, max_length=160)
     vlm_api_base_url: Optional[str] = Field(default=None, max_length=512)
     vlm_api_key: Optional[str] = Field(default=None, max_length=256)
@@ -346,7 +346,7 @@ class HardwareTelemetryPayload(BaseModel):
     recommended_imgsz: int = 640
     recommended_capture_res: str = ""
     recommended_stream_width: int = 960
-    recommended_vlm_backend: str = "openvino_local"
+    recommended_vlm_backend: str = "clip_fast"
     camera_health: list[dict] = Field(default_factory=list)
     fps: float = 0.0
     inference_latency_ms: float = 0.0

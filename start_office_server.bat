@@ -89,13 +89,10 @@ if not exist "frontend\dist\index.html" if not exist "frontend\node_modules" (
 
 if not exist "logs" mkdir "logs"
 
-:: Auto-kick off one-time local Qwen2.5-VL-3B download ONLY if BOTH Total RAM >= 11.5 GB AND Free Available RAM >= 6.5 GB
-if not exist "vision-engine\models\vlm\llmware_Qwen2.5-VL-3B-Instruct-ov-int4\*.xml" (
-    powershell -NoProfile -Command "$os = Get-CimInstance Win32_OperatingSystem; $cs = Get-CimInstance Win32_ComputerSystem; if (($cs.TotalPhysicalMemory / 1GB -ge 11.5) -and ($os.FreePhysicalMemory / 1MB -ge 6.5)) { exit 0 } else { exit 1 }" >nul 2>&1
-    if !errorlevel!==0 (
-        echo [Setup] Starting one-time local Qwen2.5-VL-3B download in background ^(logs\vlm_download.log^)...
-        start "VisionOps VLM One-Time Download" /min cmd /c call "%~dp0.venv\Scripts\python.exe" "%~dp0vision-engine\scripts\download_vlm_model.py" --threads 2 ^>^> "%~dp0logs\vlm_download.log" 2^>^&1
-    )
+:: Fast CLIP ViT-B/32 OpenVINO cache (~338 MB once, zero 2.5 GB Qwen lag); manual setup_local_vlm.bat still available
+if not exist "vision-engine\models\clip_fast_vitb32_ov\clip_visual.xml" (
+    echo [Setup] Building Fast CLIP ViT-B/32 activity cache ^(logs\vlm_download.log^)...
+    start "VisionOps CLIP Activity Setup" /min cmd /c call "%~dp0.venv\Scripts\python.exe" "%~dp0vision-engine\scripts\bootstrap_all_models.py" ^>^> "%~dp0logs\vlm_download.log" 2^>^&1
 )
 
 echo [Launch] Starting auto-restarting Unified Server (port 8000) minimized...
