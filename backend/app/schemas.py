@@ -99,6 +99,13 @@ class SystemSettingsBase(BaseModel):
     vlm_interval_seconds: float = Field(default=4.0, ge=1.5, le=30.0)
     vlm_ttl_seconds: float = Field(default=12.0, ge=4.0, le=60.0)
     vlm_min_confidence: float = Field(default=0.55, ge=0.30, le=0.95)
+    phone_alert_enabled: bool = True
+    phone_alert_minutes: float = Field(default=5.0, ge=0.2, le=120.0)
+    phone_session_merge_seconds: float = Field(default=60.0, ge=5.0, le=300.0)
+    telegram_phone_alerts: bool = True
+    shift_summary_enabled: bool = True
+    shift_summary_absent_minutes: float = Field(default=10.0, ge=1.0, le=120.0)
+    pose_model_name: str = Field(default="yolo11n-pose", pattern="^(yolo11n-pose|yolo11s-pose)$")
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -183,6 +190,13 @@ class SystemSettingsUpdate(BaseModel):
     vlm_interval_seconds: Optional[float] = Field(default=None, ge=1.5, le=30.0)
     vlm_ttl_seconds: Optional[float] = Field(default=None, ge=4.0, le=60.0)
     vlm_min_confidence: Optional[float] = Field(default=None, ge=0.30, le=0.95)
+    phone_alert_enabled: Optional[bool] = None
+    phone_alert_minutes: Optional[float] = Field(default=None, ge=0.2, le=120.0)
+    phone_session_merge_seconds: Optional[float] = Field(default=None, ge=5.0, le=300.0)
+    telegram_phone_alerts: Optional[bool] = None
+    shift_summary_enabled: Optional[bool] = None
+    shift_summary_absent_minutes: Optional[float] = Field(default=None, ge=1.0, le=120.0)
+    pose_model_name: Optional[str] = Field(default=None, pattern="^(yolo11n-pose|yolo11s-pose)$")
 
 
 class SystemSettingsOut(SystemSettingsBase):
@@ -328,6 +342,10 @@ class HardwareTelemetryPayload(BaseModel):
     threads_capped_to: int = 1
     vlm_state: str = "off"
     vlm_detail: str = ""
+    pose_latency_ms: float = 0.0
+    object_latency_ms: float = 0.0
+    vlm_avg_seconds: float = 0.0
+    frame_age_seconds: float = 0.0
     timestamp: Optional[datetime] = None
 
 
@@ -367,14 +385,49 @@ class DeskMonitorStatus(BaseModel):
     activity: str = "Empty"
 
 
+class PhoneSessionSummaryOut(BaseModel):
+    id: int = 0
+    started_at: datetime
+    ended_at: Optional[datetime] = None
+    duration_seconds: float = 0.0
+    is_active: bool = False
+    evidence: str = ""
+
+
+class PhoneUsageSessionOut(BaseModel):
+    id: int
+    employee_id: Optional[int] = None
+    person_key: str
+    person_name: str
+    date_str: str
+    camera_id: int
+    started_at: datetime
+    last_phone_at: datetime
+    ended_at: Optional[datetime] = None
+    duration_seconds: float
+    is_active: bool
+    alert_sent: bool
+    evidence: str = ""
+
+    model_config = {"from_attributes": True}
+
+
 class PersonMonitorStatus(BaseModel):
     track_id: int
+    employee_id: Optional[int] = None
     name: str
     role: Optional[str] = None
     confidence: float = 0.0
     on_phone: bool = False
     phone_seconds: float = 0.0
     dwell_seconds: float = 0.0
+    first_seen_at: Optional[datetime] = None
+    total_day_dwell_seconds: float = 0.0
+    phone_evidence: str = ""
+    activity_reason: str = ""
+    current_phone_started_at: Optional[datetime] = None
+    current_phone_session_seconds: float = 0.0
+    recent_phone_sessions: list[PhoneSessionSummaryOut] = Field(default_factory=list)
     activity: str = "Sitting"
     zone_name: Optional[str] = None
 
@@ -585,6 +638,27 @@ class TelegramDetectChatResponse(BaseModel):
     detail: str
     bot_username: str = ""
     chats: list[TelegramChatCandidate] = []
+
+
+class ShiftSummaryItemOut(BaseModel):
+    employee_id: int
+    employee_name: str
+    shift_start_time: str
+    shift_end_time: str
+    first_seen_at: datetime
+    last_seen_at: datetime
+    span_minutes: float
+    phone_minutes: float
+    phone_sessions_text: str = ""
+    status: str = "ready"  # ready | still_present | waiting_shift_end | waiting_absent_buffer | already_sent
+    message: str = ""
+
+
+class ShiftSummaryPreviewResponse(BaseModel):
+    ok: bool
+    sent_count: int = 0
+    detail: str = ""
+    items: list[ShiftSummaryItemOut] = Field(default_factory=list)
 
 
 class AttendanceLogOut(BaseModel):

@@ -6,7 +6,17 @@ from typing import Any, Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.models import AlertEvent, AttendanceLog, AttendanceSession, Employee, SystemSettings, Zone, utcnow
+from app.models import (
+    AlertEvent,
+    AttendanceLog,
+    AttendanceSession,
+    Camera,
+    Employee,
+    PhoneUsageSession,
+    SystemSettings,
+    Zone,
+    utcnow,
+)
 from app.schemas import (
     AttendanceLogOut,
     AttendanceObservation,
@@ -875,3 +885,244 @@ def process_unassigned_call_alerts(
     db.commit()
     db.refresh(alert)
     return [alert]
+
+
+def _fmt_duration_compact(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m {rem}s" if rem else f"{mins}m"
+    hrs, rmins = divmod(mins, 60)
+    return f"{hrs}h {rmins}m" if rmins else f"{hrs}h"
+
+
+def _fmt_utc_local_12h(dt: datetime) -> str:
+    loc = dt.replace(tzinfo=timezone.utc).astimezone()
+    return loc.strftime("%I:%M %p").lstrip("0")
+
+
+def process_phone_usage_sessions(
+    db: Session,
+    camera_id: int,
+    persons: list[Any],
+    settings: SystemSettings,
+    now: Optional[datetime] = None,
+    local_now_override: Optional[datetime] = None,
+) -> list[AlertEvent]:
+    """Persist per-person phone intervals in SQLite and fire PHONE_USAGE_ALERT once at >= threshold."""
+    now = now or utcnow()
+    local_now = local_now_override or now.replace(tzinfo=timezone.utc).astimezone()
+    date_str = local_now.strftime("%Y-%m-%d")
+    merge_sec = max(5.0, float(getattr(settings, "phone_session_merge_seconds", 60.0) or 60.0))
+    alert_enabled = bool(getattr(settings, "phone_alert_enabled", True))
+    alert_thresh_sec = max(10.0, float(getattr(settings, "phone_alert_minutes", 5.0) or 5.0) * 60.0)
+
+    cam_row = db.query(Camera.name).filter(Camera.id == camera_id).first()
+    cam_name = str(cam_row[0]) if cam_row else f"Camera {camera_id}"
+
+    created_alerts: list[AlertEvent] = []
+    phone_keys_now: set[str] = set()
+    dirty = False
+
+    # Load today's active/recent phone sessions once
+    recent_rows = (
+        db.query(PhoneUsageSession)
+        .filter(
+            PhoneUsageSession.date_str == date_str,
+            PhoneUsageSession.camera_id == camera_id,
+        )
+        .order_by(PhoneUsageSession.started_at.desc())
+        .all()
+    )
+    latest_by_key: dict[str, PhoneUsageSession] = {}
+    for row in recent_rows:
+        if row.person_key not in latest_by_key:
+            latest_by_key[row.person_key] = row
+
+    for p in persons:
+        on_phone = bool(getattr(p, "on_phone", False) if not isinstance(p, dict) else p.get("on_phone", False))
+        emp_id_raw = getattr(p, "employee_id", None) if not isinstance(p, dict) else p.get("employee_id")
+        emp_id = int(emp_id_raw) if emp_id_raw is not None else None
+        tid = int(getattr(p, "track_id", 0) if not isinstance(p, dict) else p.get("track_id", 0))
+        pname = str((getattr(p, "name", None) if not isinstance(p, dict) else p.get("name")) or f"Person {tid}").strip()
+        evidence = str((getattr(p, "phone_evidence", "") if not isinstance(p, dict) else p.get("phone_evidence", "")) or "")[:64]
+
+        pkey = f"emp:{emp_id}" if emp_id is not None else f"tid:{camera_id}:{tid}"
+        if not on_phone:
+            continue
+        phone_keys_now.add(pkey)
+
+        sess = latest_by_key.get(pkey)
+        if sess is None and emp_id is not None:
+            # Also check cross-camera active session for recognized employee
+            sess = (
+                db.query(PhoneUsageSession)
+                .filter(
+                    PhoneUsageSession.date_str == date_str,
+                    PhoneUsageSession.employee_id == emp_id,
+                )
+                .order_by(PhoneUsageSession.started_at.desc())
+                .first()
+            )
+            if sess is not None:
+                latest_by_key[pkey] = sess
+
+        if sess is not None and (sess.is_active or (now - sess.last_phone_at).total_seconds() <= merge_sec):
+            sess.is_active = True
+            sess.ended_at = None
+            sess.last_phone_at = now
+            sess.camera_id = camera_id
+            sess.person_name = pname
+            if evidence:
+                sess.evidence = evidence
+            sess.duration_seconds = max(0.0, (now - sess.started_at).total_seconds())
+            sess.updated_at = now
+            dirty = True
+        else:
+            sess = PhoneUsageSession(
+                employee_id=emp_id,
+                person_key=pkey,
+                person_name=pname,
+                date_str=date_str,
+                camera_id=camera_id,
+                started_at=now,
+                last_phone_at=now,
+                ended_at=None,
+                duration_seconds=0.0,
+                is_active=True,
+                alert_sent=False,
+                evidence=evidence,
+            )
+            db.add(sess)
+            db.flush()
+            latest_by_key[pkey] = sess
+            dirty = True
+
+        if alert_enabled and not sess.alert_sent and sess.duration_seconds >= alert_thresh_sec:
+            sess.alert_sent = True
+            dur_txt = _fmt_duration_compact(sess.duration_seconds)
+            start_txt = _fmt_utc_local_12h(sess.started_at)
+            alert = AlertEvent(
+                zone_id=None,
+                zone_name="Phone Monitor",
+                camera_id=camera_id,
+                event_type="PHONE_USAGE_ALERT",
+                severity="warning",
+                message=(
+                    f"{pname} is on phone for {dur_txt} "
+                    f"(started at {start_txt} · cam: {cam_name})."
+                ),
+                status="ACTIVE",
+                created_at=now,
+            )
+            db.add(alert)
+            created_alerts.append(alert)
+            dirty = True
+
+    # Close stale active sessions on this camera once past merge window
+    for row in recent_rows:
+        if not row.is_active or row.person_key in phone_keys_now:
+            continue
+        if (now - row.last_phone_at).total_seconds() >= merge_sec:
+            row.is_active = False
+            row.ended_at = row.last_phone_at
+            row.duration_seconds = max(0.0, (row.last_phone_at - row.started_at).total_seconds())
+            row.updated_at = now
+            dirty = True
+
+    if dirty:
+        db.commit()
+        for alert in created_alerts:
+            db.refresh(alert)
+    return created_alerts
+
+
+def enrich_monitor_summary_from_db(
+    db: Session,
+    camera_id: int,
+    mon_dict: dict[str, Any],
+    now: Optional[datetime] = None,
+    local_now_override: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Replace ephemeral track-lifetime timers with true DB-backed daily dwell & exact phone logs."""
+    now = now or utcnow()
+    local_now = local_now_override or now.replace(tzinfo=timezone.utc).astimezone()
+    date_str = local_now.strftime("%Y-%m-%d")
+    persons = list(mon_dict.get("persons") or [])
+    if not persons:
+        return mon_dict
+
+    emp_ids = sorted({int(p["employee_id"]) for p in persons if p.get("employee_id") is not None})
+    att_by_emp: dict[int, AttendanceLog] = {}
+    if emp_ids:
+        for log in (
+            db.query(AttendanceLog)
+            .filter(AttendanceLog.date_str == date_str, AttendanceLog.employee_id.in_(emp_ids))
+            .all()
+        ):
+            att_by_emp[int(log.employee_id)] = log
+
+    person_keys = [
+        f"emp:{int(p['employee_id'])}" if p.get("employee_id") is not None else f"tid:{camera_id}:{int(p.get('track_id', 0))}"
+        for p in persons
+    ]
+    sess_rows = (
+        db.query(PhoneUsageSession)
+        .filter(
+            PhoneUsageSession.date_str == date_str,
+            PhoneUsageSession.person_key.in_(person_keys),
+        )
+        .order_by(PhoneUsageSession.started_at.desc())
+        .all()
+    )
+    sess_by_key: dict[str, list[PhoneUsageSession]] = {}
+    for s in sess_rows:
+        sess_by_key.setdefault(s.person_key, []).append(s)
+
+    for p, pkey in zip(persons, person_keys):
+        emp_id_raw = p.get("employee_id")
+        if emp_id_raw is not None:
+            att = att_by_emp.get(int(emp_id_raw))
+            if att is not None:
+                p["first_seen_at"] = att.first_seen_at.isoformat()
+                total_span_s = max(0.0, (now - att.first_seen_at).total_seconds())
+                p["total_day_dwell_seconds"] = round(max(float(p.get("dwell_seconds", 0.0)), total_span_s), 1)
+                p["dwell_seconds"] = p["total_day_dwell_seconds"]
+        if not p.get("total_day_dwell_seconds"):
+            p["total_day_dwell_seconds"] = round(float(p.get("dwell_seconds", 0.0)), 1)
+
+        s_list = sess_by_key.get(pkey, [])
+        if s_list:
+            total_phone_s = 0.0
+            active_start: Optional[datetime] = None
+            active_dur = 0.0
+            recent_out: list[dict[str, Any]] = []
+            for s in s_list:
+                dur = (
+                    max(float(s.duration_seconds), (now - s.started_at).total_seconds())
+                    if s.is_active
+                    else float(s.duration_seconds)
+                )
+                total_phone_s += max(0.0, dur)
+                if s.is_active and active_start is None:
+                    active_start = s.started_at
+                    active_dur = dur
+                if len(recent_out) < 5:
+                    recent_out.append(
+                        {
+                            "id": int(s.id),
+                            "started_at": s.started_at.isoformat(),
+                            "ended_at": s.ended_at.isoformat() if s.ended_at is not None else None,
+                            "duration_seconds": round(max(0.0, dur), 1),
+                            "is_active": bool(s.is_active),
+                            "evidence": str(s.evidence or ""),
+                        }
+                    )
+            p["phone_seconds"] = round(total_phone_s, 1)
+            p["current_phone_started_at"] = active_start.isoformat() if active_start else None
+            p["current_phone_session_seconds"] = round(active_dur, 1)
+            p["recent_phone_sessions"] = list(reversed(recent_out))
+    mon_dict["persons"] = persons
+    return mon_dict

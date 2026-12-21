@@ -55,6 +55,9 @@ class ActionEvaluation:
     phone_evidence: str = "none"
     phone_box_conf: float = 0.0
     pose_view: str = "front"
+    hands_cupped_in_front: bool = False
+    needs_phone_roi_scan: bool = False
+    activity_reason: str = ""
     rejection_reason: Optional[str] = None
     pose_sequence: Optional[list[list[list[float]]]] = None
 
@@ -590,6 +593,7 @@ class ActionSequenceClassifier:
         both_wrists_close = False
         both_wrists_tight_cup = False
         elevated_two_hand_phone_hold = False
+        hands_cupped_in_front = False
         mean_wrist_y = sh_mid_y + eff_torso_h
         if curr[9, 2] >= conf_th and curr[10, 2] >= conf_th:
             w_dist = float(np.linalg.norm(curr[9, :2] - curr[10, :2]))
@@ -637,8 +641,8 @@ class ActionSequenceClassifier:
                 not two_hands_elevated
                 and elbows_tucked
                 and head_pitched_toward_hands
-                and fa_l_up >= 0.16
-                and fa_r_up >= 0.16
+                and fa_l_up >= 0.12
+                and fa_r_up >= 0.12
                 and (w_dist <= 0.62 * eff_sh_w or palm_dist <= 0.48 * eff_sh_w)
                 and mean_wrist_y >= (sh_mid_y - 0.05 * eff_torso_h)
                 and mean_wrist_y <= (sh_mid_y + 0.78 * eff_torso_h)
@@ -646,6 +650,10 @@ class ActionSequenceClassifier:
                 and not near_dishware
             ):
                 elevated_two_hand_phone_hold = True
+            hands_cupped_in_front = bool(
+                elevated_two_hand_phone_hold
+                or (both_wrists_close and (looking_down or min(fa_l_up, fa_r_up) >= 0.06))
+            )
 
         holding_phone = bool(phone_in_hand_confirmed)
         if not holding_phone and phone_boxes_norm:
@@ -787,26 +795,52 @@ class ActionSequenceClassifier:
             top_conf = calling_prob
             seq_snapshot = np.round(resample_pose_sequence(arr), 5).tolist()
 
+        needs_phone_roi_scan = bool(
+            not is_waiter_call
+            and not active_phone_use
+            and (
+                hands_cupped_in_front
+                or strict_ear_call_raw
+                or (looking_down and not at_kb_mouse)
+            )
+        )
         if is_waiter_call:
             activity_tag = "Calling Waiter"
+            activity_reason = f"hand raise ({int(round(calling_prob * 100))}%)"
         elif active_phone_use:
             activity_tag = "On Phone"
+            if holding_phone:
+                activity_reason = (
+                    f"phone box {phone_in_hand_conf:.2f} in cupped hands"
+                    if hands_cupped_in_front
+                    else f"phone box {phone_in_hand_conf:.2f} in hand"
+                )
+            else:
+                activity_reason = "ear call pose hold"
         elif predicted_class == "standing_or_walking" and not ignore_standing_veto:
             activity_tag = "Standing"
+            activity_reason = "upright pose"
         elif at_laptop_desk:
             activity_tag = "Laptop Work"
+            activity_reason = "hands cupped (verifying phone)" if hands_cupped_in_front else "hands at laptop"
         elif at_monitor_desk:
             activity_tag = "Monitor Work"
+            activity_reason = "facing monitor"
         elif near_book_or_notes:
             activity_tag = "Reading/Writing"
+            activity_reason = "hands near book/notes"
         elif near_dishware:
             activity_tag = "Eating/Drinking"
+            activity_reason = "hands near cup/bottle"
         elif active_grooming:
             activity_tag = "Grooming"
+            activity_reason = "hand near hair/face"
         elif predicted_class == "stretching":
             activity_tag = "Stretching"
+            activity_reason = "both arms raised"
         else:
             activity_tag = "Sitting"
+            activity_reason = "cupped hands + gaze down" if hands_cupped_in_front else "seated neutral"
 
         return ActionEvaluation(
             predicted_class=predicted_class,
@@ -826,6 +860,9 @@ class ActionSequenceClassifier:
             phone_evidence=phone_evidence,
             phone_box_conf=round(float(phone_in_hand_conf), 3),
             pose_view=pose_view,
+            hands_cupped_in_front=hands_cupped_in_front,
+            needs_phone_roi_scan=needs_phone_roi_scan,
+            activity_reason=activity_reason,
             rejection_reason=rejection_reason,
             pose_sequence=seq_snapshot,
         )

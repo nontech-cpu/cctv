@@ -99,6 +99,15 @@ class SystemSettings(Base):
     vlm_interval_seconds: Mapped[float] = mapped_column(Float, default=4.0, nullable=False)
     vlm_ttl_seconds: Mapped[float] = mapped_column(Float, default=12.0, nullable=False)
     vlm_min_confidence: Mapped[float] = mapped_column(Float, default=0.55, nullable=False)
+    phone_alert_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    phone_alert_minutes: Mapped[float] = mapped_column(Float, default=5.0, nullable=False)
+    phone_session_merge_seconds: Mapped[float] = mapped_column(Float, default=60.0, nullable=False)
+    telegram_phone_alerts: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    shift_summary_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    shift_summary_absent_minutes: Mapped[float] = mapped_column(Float, default=10.0, nullable=False)
+    shift_summary_sent_date: Mapped[str] = mapped_column(String(16), default="", nullable=False)
+    shift_summary_sent_emp_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    pose_model_name: Mapped[str] = mapped_column(String(32), default="yolo11n-pose", nullable=False)
     tryon_gpu_dispatch_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -258,6 +267,29 @@ class AttendanceSession(Base):
     status: Mapped[str] = mapped_column(String(24), default="ACTIVE", nullable=False)
 
     attendance_log: Mapped["AttendanceLog"] = relationship("AttendanceLog", back_populates="sessions")
+
+
+class PhoneUsageSession(Base):
+    """Persistent per-person phone usage interval for exact clock logs & 5-min Telegram alerts."""
+
+    __tablename__ = "phone_usage_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    employee_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("employees.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    person_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    person_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    date_str: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    camera_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_phone_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    duration_seconds: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
+    alert_sent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    evidence: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
 
 class Store(Base):

@@ -31,14 +31,16 @@ from app.auto_detect import (
 from app.config import get_settings
 from app.database import SessionLocal, get_db, init_db
 from app.middleware import LicenseCheckMiddleware, validate_license_key
-from app.models import AlertEvent, AttendanceLog, Camera, Employee, SystemSettings, Zone, utcnow
+from app.models import AlertEvent, AttendanceLog, Camera, Employee, PhoneUsageSession, SystemSettings, Zone, utcnow
 from app.rule_engine import (
     apply_zone_observation,
     attendance_to_out,
     compute_daily_kpis,
     employee_to_out,
+    enrich_monitor_summary_from_db,
     mark_zone_attended,
     process_attendance_observations,
+    process_phone_usage_sessions,
     process_unassigned_call_alerts,
     zone_to_out,
 )
@@ -62,7 +64,9 @@ from app.schemas import (
     KPIStatsOut,
     MagicSnapRequest,
     MagicSnapResponse,
+    PhoneUsageSessionOut,
     RetrainActionResponse,
+    ShiftSummaryPreviewResponse,
     SystemSettingsOut,
     SystemSettingsUpdate,
     TelegramDetectChatResponse,
@@ -75,6 +79,10 @@ from app.schemas import (
     ZoneCreate,
     ZoneOut,
     ZoneUpdate,
+)
+from app.shift_summary_scheduler import (
+    evaluate_shift_summaries,
+    run_shift_summary_loop,
 )
 from app.telegram_notifier import (
     detect_telegram_chats_sync,
@@ -203,8 +211,23 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
             new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))
 
     if batch.monitor_summary is not None:
+        phone_alerts = process_phone_usage_sessions(
+            db=db,
+            camera_id=batch.camera_id,
+            persons=list(batch.monitor_summary.persons),
+            settings=settings_row,
+            now=now,
+        )
+        for alert in phone_alerts:
+            new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))
         mon_dict = batch.monitor_summary.model_dump(mode="json")
         mon_dict["timestamp"] = now.isoformat()
+        mon_dict = enrich_monitor_summary_from_db(
+            db=db,
+            camera_id=batch.camera_id,
+            mon_dict=mon_dict,
+            now=now,
+        )
         ws_manager.update_camera_monitor(batch.camera_id, mon_dict)
         await ws_manager.broadcast_dashboard(
             {"type": "camera_monitor_update", "monitor": mon_dict}
@@ -298,7 +321,20 @@ async def lifespan(_: FastAPI):
         _auto_upgrade_legacy_face_embeddings(db_up)
     finally:
         db_up.close()
-    yield
+    summary_task = None
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        summary_task = asyncio.create_task(
+            run_shift_summary_loop(lambda: ws_manager.camera_monitors)
+        )
+    try:
+        yield
+    finally:
+        if summary_task is not None:
+            summary_task.cancel()
+            try:
+                await summary_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(
@@ -396,6 +432,63 @@ async def detect_telegram_chat_id(
         bot_username=res.get("bot_username", ""),
         chats=res.get("chats", []),
     )
+
+
+@app.post("/api/settings/telegram-send-shift-summaries", response_model=ShiftSummaryPreviewResponse)
+async def preview_or_send_shift_summaries(
+    send_now: bool = Query(default=False),
+    db: Session = Depends(get_db),
+):
+    """Preview per-employee shift-end summaries (and optionally send ready departed ones now)."""
+    row = _get_or_create_settings(db)
+    items, ready = evaluate_shift_summaries(
+        db=db,
+        settings=row,
+        camera_monitors=ws_manager.camera_monitors,
+        mark_sent=False,
+    )
+    sent_count = 0
+    if send_now and ready:
+        enabled, token, chat_id, _ = resolve_telegram_config(row)
+        if not enabled or not token or not chat_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Telegram bot token, chat ID, and Enable toggle are required to send summaries.",
+            )
+        from app.shift_summary_scheduler import _load_sent_ids, _save_sent_ids
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        sent_ids = _load_sent_ids(row, today_str)
+        for eid, msg in ready:
+            ok, _ = await asyncio.to_thread(send_telegram_message_sync, token, chat_id, msg)
+            if ok:
+                sent_ids.add(eid)
+                sent_count += 1
+        if sent_count > 0:
+            _save_sent_ids(row, today_str, sent_ids)
+            db.commit()
+    if send_now:
+        detail = (
+            f"Sent {sent_count} ready shift summary(s). Still-present employees were skipped (zero false alerts)."
+            if ready
+            else "No employees are currently past shift end & absent yet (zero false alerts)."
+        )
+    else:
+        detail = f"Evaluated {len(items)} attended employee(s): {len(ready)} ready to send."
+    return ShiftSummaryPreviewResponse(ok=True, sent_count=sent_count, detail=detail, items=items)
+
+
+@app.get("/api/phone-sessions", response_model=list[PhoneUsageSessionOut])
+def list_phone_sessions(
+    date_str: Optional[str] = Query(default=None),
+    employee_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """List persistent per-person phone usage sessions for exact clock-time logs."""
+    target_date = date_str or datetime.now().strftime("%Y-%m-%d")
+    q = db.query(PhoneUsageSession).filter(PhoneUsageSession.date_str == target_date)
+    if employee_id is not None:
+        q = q.filter(PhoneUsageSession.employee_id == employee_id)
+    return q.order_by(PhoneUsageSession.started_at.desc()).all()
 
 
 @app.get("/api/cameras", response_model=list[CameraOut])

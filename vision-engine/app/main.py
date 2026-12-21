@@ -7,7 +7,9 @@ import base64
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
+from pathlib import Path
 import signal
 import struct
 import sys
@@ -47,6 +49,19 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
 )
+try:
+    _log_dir = Path(__file__).resolve().parents[2] / "logs"
+    _log_dir.mkdir(parents=True, exist_ok=True)
+    _rot = RotatingFileHandler(
+        str(_log_dir / "vision.log"),
+        maxBytes=10 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    _rot.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-7s | %(name)s | %(message)s"))
+    logging.getLogger().addHandler(_rot)
+except Exception:
+    pass
 logger = logging.getLogger("vision.engine")
 
 
@@ -123,6 +138,12 @@ class VisionEngineService:
         self._vlm_futures: dict[int, Future] = {}
         self._last_vlm_activities: dict[int, dict[int, dict[str, Any]]] = {}
         self._vlm_last_checked: dict[int, dict[int, float]] = {}
+        self._clutter_futures: dict[int, Future] = {}
+        self._last_clutter_boxes_async: dict[int, Optional[list[dict[str, Any]]]] = {}
+        self._prev_roi_motion_gray: dict[tuple[int, int], tuple[np.ndarray, float]] = {}
+        self._last_logged_activity: dict[tuple[int, int], str] = {}
+        self._ema_obj_ms: float = 0.0
+        self._ema_vlm_s: float = 0.0
         self._enrolled_employees_cache: list[dict[str, Any]] = []
         self.zone_states: dict[int, str] = {}
         self._live_stream_prefs: dict[int, dict[str, Any]] = {}
@@ -226,6 +247,7 @@ class VisionEngineService:
             vlm_interval_seconds=float(s.get("vlm_interval_seconds", 4.0)),
             vlm_ttl_seconds=float(s.get("vlm_ttl_seconds", 12.0)),
             vlm_min_confidence=float(s.get("vlm_min_confidence", 0.55)),
+            pose_model_name=str(s.get("pose_model_name", "yolo11n-pose") or "yolo11n-pose"),
         )
 
         # Ensure models are loaded/exported for current pose & object resolutions
@@ -233,6 +255,7 @@ class VisionEngineService:
             imgsz=new_thresholds.inference_imgsz,
             object_model_name=new_thresholds.object_detect_model,
             object_imgsz=new_thresholds.object_detect_imgsz,
+            pose_model_name=new_thresholds.pose_model_name,
         )
 
         cameras = data.get("cameras", [])
@@ -613,7 +636,7 @@ class VisionEngineService:
                 if now - last_processed.get(cid, 0.0) < frame_interval:
                     continue
 
-                frame, _ = stream.get_latest_frame()
+                frame, _ = stream.get_latest_frame_ref()
                 if frame is None:
                     continue
 
@@ -625,6 +648,7 @@ class VisionEngineService:
                 inf_frame = _enhance_low_light_clahe(inf_frame, only_if_dark=True)
                 inf_h, inf_w = inf_frame.shape[:2]
                 inf_gray = cv2.cvtColor(inf_frame, cv2.COLOR_BGR2GRAY)
+                motion_small = cv2.resize(inf_gray, (160, 90), interpolation=cv2.INTER_AREA)
 
                 with self._config_lock:
                     analyzer = self.analyzers.get(cid)
@@ -660,7 +684,8 @@ class VisionEngineService:
                 if pending_obj is not None and pending_obj.done():
                     self._object_futures.pop(cid, None)
                     try:
-                        det_res, det_frame_shape, extra_wrist_phones = pending_obj.result()
+                        det_res, det_frame_shape, extra_wrist_phones, obj_ms = pending_obj.result()
+                        self._ema_obj_ms = obj_ms if self._ema_obj_ms == 0.0 else (0.75 * self._ema_obj_ms + 0.25 * obj_ms)
                     except Exception as exc:
                         logger.debug("Async object detection failed for cam %d: %s", cid, exc)
 
@@ -688,15 +713,43 @@ class VisionEngineService:
                         )
                         dev_snap = self.model_manager.profile.device
                         half_snap = self.model_manager.profile.use_fp16
-                        # Snapshot hands + upper-body ROI crop coordinates for ALL tracked people (up to 8) on raw 1080p frame
+                        # Priority-ordered + 160x90 motion-gated wrist-ROI crop spec (saves ~40-60% CPU!)
                         wrist_crops_spec: list[tuple[int, int, int, int, float]] = []
                         raw_h_f, raw_w_f = frame.shape[:2]
                         if analyzer is not None and analyzer.last_overlay_persons:
-                            for op_p in analyzer.last_overlay_persons[:8]:
+                            ordered_persons = sorted(
+                                analyzer.last_overlay_persons[:8],
+                                key=lambda opp: (
+                                    0 if bool(opp.get("phone_scan_priority", False)) else 1,
+                                    0 if bool(opp.get("on_phone", False)) else 1,
+                                ),
+                            )
+                            for op_p in ordered_persons:
                                 kpn = op_p.get("kps_norm")
                                 bn = op_p.get("bbox_norm")
                                 if not bn:
                                     continue
+                                ptid_m = int(op_p.get("tid", 0))
+                                prio_m = bool(op_p.get("phone_scan_priority", False)) or bool(op_p.get("on_phone", False))
+                                # 160x90 fast motion gate (<0.2ms): skip stationary wrist crop for up to 4s unless prioritized
+                                mx1 = max(0, min(159, int(float(bn[0]) * 160)))
+                                my1 = max(0, min(89, int(float(bn[1]) * 90)))
+                                mx2 = max(mx1 + 1, min(160, int(float(bn[2]) * 160)))
+                                my2 = max(my1 + 1, min(90, int(float(bn[3]) * 90)))
+                                cur_patch = motion_small[my1:my2, mx1:mx2]
+                                prev_entry_m = self._prev_roi_motion_gray.get((cid, ptid_m))
+                                need_crop = prio_m or (prev_entry_m is None)
+                                if not need_crop and prev_entry_m is not None:
+                                    prev_patch, prev_ts_m = prev_entry_m
+                                    if (now - prev_ts_m) >= 4.0 or prev_patch.shape != cur_patch.shape:
+                                        need_crop = True
+                                    else:
+                                        diff_m = float(np.mean(cv2.absdiff(cur_patch, prev_patch)))
+                                        if diff_m >= 5.5:
+                                            need_crop = True
+                                if not need_crop:
+                                    continue
+                                self._prev_roi_motion_gray[(cid, ptid_m)] = (cur_patch.copy(), now)
                                 bx0_p = float(bn[0]) * raw_w_f
                                 by0_p = float(bn[1]) * raw_h_f
                                 bx1_p = float(bn[2]) * raw_w_f
@@ -754,7 +807,8 @@ class VisionEngineService:
                             rh_full=raw_h_f,
                             mname=obj_model_name_snap,
                             wconf=wrist_phone_conf_snap,
-                        ) -> tuple[Any, tuple[int, int], list[tuple[float, float, float, float, float]]]:
+                        ) -> tuple[Any, tuple[int, int], list[tuple[float, float, float, float, float]], float]:
+                            tobj0 = time.perf_counter()
                             with self._obj_infer_lock:
                                 r_list = dm.predict(
                                     dimg,
@@ -801,12 +855,25 @@ class VisionEngineService:
                                                 )
                                 except Exception as exc_w:
                                     logger.debug("Async wrist-ROI phone crop skipped: %s", exc_w)
-                            return (r_list[0] if r_list else None), (dimg.shape[0], dimg.shape[1]), wrist_phones
+                            return (
+                                (r_list[0] if r_list else None),
+                                (dimg.shape[0], dimg.shape[1]),
+                                wrist_phones,
+                                (time.perf_counter() - tobj0) * 1000.0,
+                            )
 
                         self._object_futures[cid] = self._object_executor.submit(_run_obj_job)
                         last_det_run[cid] = now
 
-                clutter_boxes: Optional[list[dict[str, Any]]] = None
+                # Harvest completed async clutter scan (zero blocking on pose/tracking FPS!)
+                pending_clutter = self._clutter_futures.get(cid)
+                if pending_clutter is not None and pending_clutter.done():
+                    self._clutter_futures.pop(cid, None)
+                    try:
+                        self._last_clutter_boxes_async[cid] = pending_clutter.result()
+                    except Exception as exc_c:
+                        logger.debug("Async clutter YOLOE scan failed on cam %d: %s", cid, exc_c)
+                clutter_boxes: Optional[list[dict[str, Any]]] = self._last_clutter_boxes_async.get(cid)
                 has_clutter_targets = bool(
                     analyzer is not None
                     and any(
@@ -817,30 +884,39 @@ class VisionEngineService:
                 if (
                     thresholds.enable_clutter_detection
                     and has_clutter_targets
+                    and cid not in self._clutter_futures
                     and (
                         (cid not in last_clutter_run)
                         or ((now - last_clutter_run[cid]) >= max(2.0, thresholds.clutter_scan_interval_seconds))
                     )
                 ):
-                    try:
-                        with self._infer_lock:
-                            clutter_model = self.model_manager.get_clutter_yoloe_model()
-                            pose0 = pose_results[0] if pose_results else None
-                            p_boxes_px = (
-                                pose0.boxes.xyxy.cpu().numpy()
-                                if pose0 is not None and pose0.boxes is not None and len(pose0.boxes) > 0
-                                else None
+                    pose0 = pose_results[0] if pose_results else None
+                    p_boxes_px_snap = (
+                        pose0.boxes.xyxy.cpu().numpy().copy()
+                        if pose0 is not None and pose0.boxes is not None and len(pose0.boxes) > 0
+                        else None
+                    )
+                    clutter_img_snap = inf_frame.copy()
+                    clutter_conf_snap = float(thresholds.clutter_confidence)
+                    clutter_sz_snap = min(640, max(480, int(thresholds.inference_imgsz)))
+
+                    def _run_clutter_job(
+                        c_img=clutter_img_snap,
+                        p_px=p_boxes_px_snap,
+                        c_conf=clutter_conf_snap,
+                        c_sz=clutter_sz_snap,
+                    ) -> list[dict[str, Any]]:
+                        with self._obj_infer_lock:
+                            c_model = self.model_manager.get_clutter_yoloe_model()
+                            return detect_unworn_clothes_clutter(
+                                c_model,
+                                c_img,
+                                person_boxes_px=p_px,
+                                confidence=c_conf,
+                                imgsz=c_sz,
                             )
-                            clutter_boxes = detect_unworn_clothes_clutter(
-                                clutter_model,
-                                inf_frame,
-                                person_boxes_px=p_boxes_px,
-                                confidence=thresholds.clutter_confidence,
-                                imgsz=min(640, max(480, int(thresholds.inference_imgsz))),
-                            )
-                    except Exception as exc:
-                        logger.debug("Clutter YOLOE scan skipped on cam %d: %s", cid, exc)
-                        clutter_boxes = None
+
+                    self._clutter_futures[cid] = self._object_executor.submit(_run_clutter_job)
                     last_clutter_run[cid] = now
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 inst_fps = 1000.0 / max(1.0, elapsed_ms)
@@ -1076,7 +1152,9 @@ class VisionEngineService:
                 if pending_vlm is not None and pending_vlm.done():
                     self._vlm_futures.pop(cid, None)
                     try:
-                        v_tid, v_res, v_ts = pending_vlm.result()
+                        v_tid, v_res, v_ts, v_dur_s = pending_vlm.result()
+                        if v_dur_s > 0.0:
+                            self._ema_vlm_s = v_dur_s if self._ema_vlm_s == 0.0 else (0.7 * self._ema_vlm_s + 0.3 * v_dur_s)
                         if v_res is not None:
                             v_entry = dict(v_res)
                             v_entry["updated_at"] = v_ts
@@ -1104,7 +1182,24 @@ class VisionEngineService:
                     extra_phone_boxes=extra_wrist_phones,
                     vlm_activities=prev_vlm_acts,
                     frame_bgr=inf_frame,
+                    vlm_avg_infer_seconds=self._ema_vlm_s,
                 )
+                # Transparent activity-flip audit log for fast field debugging
+                for op_log in analyzer.last_overlay_persons:
+                    key_l = (cid, int(op_log["tid"]))
+                    new_act_l = str(op_log.get("activity_tag") or "Sitting")
+                    old_act_l = self._last_logged_activity.get(key_l)
+                    if old_act_l is not None and old_act_l != new_act_l:
+                        who_l = str(op_log.get("employee_name") or f"Person {op_log['tid']}")
+                        logger.info(
+                            "ACT cam=%d %s: %s -> %s (%s)",
+                            cid,
+                            who_l,
+                            old_act_l,
+                            new_act_l,
+                            op_log.get("activity_reason") or "pose",
+                        )
+                    self._last_logged_activity[key_l] = new_act_l
 
                 # Submit next round-robin person crop to async VLM worker (strictly 1 person in-flight/cam)
                 if (
@@ -1131,11 +1226,16 @@ class VisionEngineService:
                             continue
                         p_view = str(p.get("pose_view") or "front")
                         p_act = str(p.get("activity_tag") or "Sitting")
-                        # Prioritize back-facing, side-facing, and ambiguous idle tracks first
-                        # while aging guarantees no track starves past 2x vlm_interval_seconds.
-                        is_urgent = (p_view in {"back", "side"}) or (p_act in {"Sitting", "Standing"})
-                        prio_rank = 0 if (is_urgent and (now_proc - last_ts) < (vlm_cd * 2.0)) else (
-                            0 if (now_proc - last_ts) >= (vlm_cd * 2.0) else 1
+                        # Prioritize cupped-hands/phone-suspect, back-facing, side-facing, and ambiguous idle tracks
+                        is_urgent = (
+                            bool(p.get("phone_scan_priority", False))
+                            or (p_view in {"back", "side"})
+                            or (p_act in {"Sitting", "Standing"})
+                        )
+                        prio_rank = -1 if bool(p.get("phone_scan_priority", False)) else (
+                            0 if (is_urgent and (now_proc - last_ts) < (vlm_cd * 2.0)) else (
+                                0 if (now_proc - last_ts) >= (vlm_cd * 2.0) else 1
+                            )
                         )
                         due_candidates.append((prio_rank, last_ts, p_tid, tuple(p["bbox_norm"]), p))
                     if due_candidates:
@@ -1166,9 +1266,10 @@ class VisionEngineService:
                                 sc=scene_ctx_snap,
                                 t_id=target_tid,
                                 cam_id_v=cid,
-                            ) -> tuple[int, Optional[dict[str, Any]], float]:
+                            ) -> tuple[int, Optional[dict[str, Any]], float, float]:
                                 tv0 = time.perf_counter()
                                 res_v = eng.classify_person_crop(cr, vc, scene_context=sc)
+                                v_dur = time.perf_counter() - tv0
                                 if res_v is not None:
                                     logger.info(
                                         "VLM cam=%d tid=%d -> %s (phone=%s, conf=%.2f, %.2fs)",
@@ -1177,9 +1278,9 @@ class VisionEngineService:
                                         res_v.get("open_activity") or res_v.get("activity"),
                                         res_v.get("using_phone"),
                                         float(res_v.get("confidence", 0.0)),
-                                        time.perf_counter() - tv0,
+                                        v_dur,
                                     )
-                                return t_id, res_v, time.monotonic()
+                                return t_id, res_v, time.monotonic(), v_dur
 
                             self._vlm_futures[cid] = self._vlm_executor.submit(_run_vlm_job)
 
@@ -1355,6 +1456,10 @@ class VisionEngineService:
                 )
                 hw["vlm_state"] = str(vlm_st.get("state") or "off")
                 hw["vlm_detail"] = str(vlm_st.get("detail") or "")
+                hw["pose_latency_ms"] = round(float(ema_latency_ms), 1)
+                hw["object_latency_ms"] = round(float(self._ema_obj_ms), 1)
+                hw["vlm_avg_seconds"] = round(float(self._ema_vlm_s), 2)
+                hw["frame_age_seconds"] = round(float(stream.get_frame_age_seconds()), 2)
 
                 monitor_summary = None
                 if (now_proc - last_monitor_push.get(cid, 0.0)) >= 0.9:

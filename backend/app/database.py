@@ -1,7 +1,7 @@
 """SQLAlchemy database engine and session management (SQLite or PostgreSQL)."""
 
 from collections.abc import Generator
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
@@ -28,7 +28,20 @@ def _build_engine():
         engine_kwargs["pool_size"] = 5
         engine_kwargs["max_overflow"] = 10
 
-    return create_engine(db_url, connect_args=connect_args, **engine_kwargs)
+    eng = create_engine(db_url, connect_args=connect_args, **engine_kwargs)
+    if db_url.startswith("sqlite"):
+        @event.listens_for(eng, "connect")
+        def _set_sqlite_pragmas(dbapi_conn, _connection_record):
+            cursor = dbapi_conn.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA synchronous=NORMAL")
+                cursor.execute("PRAGMA busy_timeout=5000")
+            except Exception:
+                pass
+            finally:
+                cursor.close()
+    return eng
 
 
 engine = _build_engine()
@@ -118,6 +131,15 @@ def _ensure_settings_columns() -> None:
         "vlm_interval_seconds": "ALTER TABLE system_settings ADD COLUMN vlm_interval_seconds FLOAT NOT NULL DEFAULT 4.0",
         "vlm_ttl_seconds": "ALTER TABLE system_settings ADD COLUMN vlm_ttl_seconds FLOAT NOT NULL DEFAULT 12.0",
         "vlm_min_confidence": "ALTER TABLE system_settings ADD COLUMN vlm_min_confidence FLOAT NOT NULL DEFAULT 0.55",
+        "phone_alert_enabled": "ALTER TABLE system_settings ADD COLUMN phone_alert_enabled BOOLEAN NOT NULL DEFAULT 1",
+        "phone_alert_minutes": "ALTER TABLE system_settings ADD COLUMN phone_alert_minutes FLOAT NOT NULL DEFAULT 5.0",
+        "phone_session_merge_seconds": "ALTER TABLE system_settings ADD COLUMN phone_session_merge_seconds FLOAT NOT NULL DEFAULT 60.0",
+        "telegram_phone_alerts": "ALTER TABLE system_settings ADD COLUMN telegram_phone_alerts BOOLEAN NOT NULL DEFAULT 1",
+        "shift_summary_enabled": "ALTER TABLE system_settings ADD COLUMN shift_summary_enabled BOOLEAN NOT NULL DEFAULT 1",
+        "shift_summary_absent_minutes": "ALTER TABLE system_settings ADD COLUMN shift_summary_absent_minutes FLOAT NOT NULL DEFAULT 10.0",
+        "shift_summary_sent_date": "ALTER TABLE system_settings ADD COLUMN shift_summary_sent_date VARCHAR(16) NOT NULL DEFAULT ''",
+        "shift_summary_sent_emp_ids_json": "ALTER TABLE system_settings ADD COLUMN shift_summary_sent_emp_ids_json TEXT NOT NULL DEFAULT '[]'",
+        "pose_model_name": "ALTER TABLE system_settings ADD COLUMN pose_model_name VARCHAR(32) NOT NULL DEFAULT 'yolo11n-pose'",
     }
     first_vlm_upgrade = "enable_vlm_activity" not in existing
     with engine.begin() as conn:
@@ -209,12 +231,6 @@ def _ensure_settings_columns() -> None:
             text(
                 "UPDATE system_settings SET phone_confidence = 0.22 "
                 "WHERE ABS(phone_confidence - 0.18) < 0.001"
-            )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET enable_hand_phone_roi = 0 "
-                "WHERE enable_hand_phone_roi = 1"
             )
         )
 

@@ -86,12 +86,26 @@ class CameraStream:
                 return None, 0.0
             return self._latest_frame.copy(), self._latest_timestamp
 
+    def get_latest_frame_ref(self) -> tuple[Optional[np.ndarray], float]:
+        """Return a zero-copy read-only reference to the latest RAM frame and its timestamp."""
+        with self._lock:
+            if self._latest_frame is None:
+                return None, 0.0
+            return self._latest_frame, self._latest_timestamp
+
+    def get_frame_age_seconds(self) -> float:
+        """Seconds elapsed since the last decoded frame arrived."""
+        with self._lock:
+            if self._latest_timestamp <= 0.0:
+                return 0.0
+            return max(0.0, time.monotonic() - self._latest_timestamp)
+
     def get_latest_frame_info(self) -> tuple[Optional[np.ndarray], int, float]:
-        """Return (frame_copy, monotonic_seq, timestamp) without re-encoding duplicate frames."""
+        """Return (frame_ref, monotonic_seq, timestamp) without re-encoding duplicate frames."""
         with self._lock:
             if self._latest_frame is None:
                 return None, self._frame_seq, 0.0
-            return self._latest_frame.copy(), self._frame_seq, self._latest_timestamp
+            return self._latest_frame, self._frame_seq, self._latest_timestamp
 
     def get_snapshot_jpeg(self, quality: int = 88) -> Optional[bytes]:
         """Encode the latest crisp RAM frame to JPEG bytes in memory (never written to disk)."""
@@ -154,6 +168,7 @@ class CameraStream:
             # Throttle video-file playback to source FPS so .mp4 test loops behave naturally
             file_fps = cap.get(cv2.CAP_PROP_FPS) if is_file else 0.0
             file_delay = (1.0 / file_fps) if (is_file and file_fps and file_fps > 1.0) else 0.0
+            last_good_frame_ts = time.monotonic()
 
             while self._running:
                 if not is_file and self.low_latency_drain:
@@ -192,9 +207,14 @@ class CameraStream:
                     self._latest_frame = frame
                     self._latest_timestamp = time.monotonic()
                     self._frame_seq += 1
+                last_good_frame_ts = time.monotonic()
 
                 if file_delay > 0:
                     time.sleep(file_delay)
+                elif not is_file and (time.monotonic() - last_good_frame_ts) > 12.0:
+                    logger.warning("[%s] Frame stall >12s; forcing RTSP reconnect.", self.name)
+                    self._connected = False
+                    break
 
             cap.release()
             if self._running:

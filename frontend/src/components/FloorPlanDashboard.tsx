@@ -121,6 +121,14 @@ function formatCompactSec(sec: number): string {
   return `${h}h ${m % 60}m`;
 }
 
+function formatUtcClock(isoTime: string | null | undefined): string {
+  if (!isoTime) return "";
+  const normalized = isoTime.endsWith("Z") || /[+-]\d\d:\d\d$/.test(isoTime) ? isoTime : `${isoTime}Z`;
+  const dt = new Date(normalized);
+  if (Number.isNaN(dt.getTime())) return "";
+  return dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", hour12: true });
+}
+
 export function FloorPlanDashboard({
   zones,
   cameras,
@@ -946,51 +954,98 @@ export function FloorPlanDashboard({
                       ))}
                     </div>
                   ) : personCards.length > 0 ? (
-                    <div className="grid max-h-40 grid-cols-2 gap-2 overflow-y-auto pr-1 sm:grid-cols-3 lg:grid-cols-4">
-                      {personCards.map((p) => (
-                        <div
-                          key={p.track_id}
-                          className={`rounded-lg border px-3 py-2 transition-colors ${
-                            p.on_phone
-                              ? "border-rose-500/80 bg-rose-950/30"
-                              : "border-emerald-500/55 bg-emerald-950/15"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="grid max-h-48 grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-4">
+                      {personCards.map((p) => {
+                        const dayDwell = Math.max(p.total_day_dwell_seconds || 0, p.dwell_seconds || 0);
+                        const phoneAlertOver = p.on_phone && (p.current_phone_session_seconds || 0) >= 300;
+                        const recentPhone = p.recent_phone_sessions || [];
+                        const firstSeenClock = formatUtcClock(p.first_seen_at);
+                        const phoneStartClock = formatUtcClock(p.current_phone_started_at);
+                        return (
+                          <div
+                            key={p.track_id}
+                            title={p.activity_reason ? `Signal: ${p.activity_reason}` : undefined}
+                            className={`rounded-lg border px-3 py-2 transition-colors ${
+                              p.on_phone
+                                ? phoneAlertOver
+                                  ? "border-rose-500 bg-rose-950/45 shadow-sm shadow-rose-500/20"
+                                  : "border-rose-500/80 bg-rose-950/30"
+                                : "border-emerald-500/55 bg-emerald-950/15"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  className={`h-2 w-2 shrink-0 rounded-full ${
+                                    p.on_phone ? "bg-rose-400 animate-pulse" : "bg-emerald-400"
+                                  }`}
+                                />
+                                <span className="truncate text-xs font-semibold text-white">
+                                  {p.name}
+                                </span>
+                                {phoneAlertOver && (
+                                  <span className="shrink-0 rounded bg-rose-500/30 px-1 py-0.5 text-[9px] font-bold text-rose-200">
+                                    5m+
+                                  </span>
+                                )}
+                              </div>
+                              <div className="shrink-0 text-right leading-tight">
+                                <div className="text-xs font-bold text-slate-200">
+                                  {formatCompactSec(dayDwell)}
+                                </div>
+                                {firstSeenClock && (
+                                  <div className="text-[9px] text-slate-400">
+                                    since {firstSeenClock}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <div className="mt-1 flex items-center justify-between gap-1 text-[11px]">
                               <span
-                                className={`h-2 w-2 shrink-0 rounded-full ${
-                                  p.on_phone ? "bg-rose-400 animate-pulse" : "bg-emerald-400"
+                                className={
+                                  p.on_phone
+                                    ? "font-semibold text-rose-400"
+                                    : "text-slate-400"
+                                }
+                              >
+                                On phone: {formatCompactSec(p.phone_seconds)}
+                              </span>
+                              <span
+                                className={`truncate text-[10px] font-medium ${
+                                  p.on_phone ? "text-rose-300" : "text-sky-300"
                                 }`}
-                              />
-                              <span className="truncate text-xs font-semibold text-white">
-                                {p.name}
+                              >
+                                {p.activity}
                               </span>
                             </div>
-                            <span className="shrink-0 text-xs font-bold text-slate-200">
-                              {formatCompactSec(p.dwell_seconds)}
-                            </span>
+                            {(phoneStartClock || recentPhone.length > 0 || p.activity_reason) && (
+                              <div className="mt-1 space-y-0.5 border-t border-slate-800/70 pt-1 text-[10px] text-slate-400">
+                                {p.on_phone && phoneStartClock ? (
+                                  <div className="truncate font-medium text-rose-300/95">
+                                    Active since {phoneStartClock} ({formatCompactSec(p.current_phone_session_seconds || 0)})
+                                  </div>
+                                ) : recentPhone.length > 0 ? (
+                                  <div className="truncate">
+                                    {recentPhone
+                                      .slice(-2)
+                                      .map((rs) => {
+                                        const st = formatUtcClock(rs.started_at);
+                                        const en = rs.is_active ? "now" : formatUtcClock(rs.ended_at);
+                                        return `${st}–${en} (${formatCompactSec(rs.duration_seconds)})`;
+                                      })
+                                      .join(" • ")}
+                                  </div>
+                                ) : null}
+                                {p.activity_reason && (
+                                  <div className="truncate text-[9px] text-slate-500">
+                                    {p.activity_reason}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
-                          <div className="mt-1 flex items-center justify-between gap-1 text-[11px]">
-                            <span
-                              className={
-                                p.on_phone
-                                  ? "font-semibold text-rose-400"
-                                  : "text-slate-400"
-                              }
-                            >
-                              On phone: {formatCompactSec(p.phone_seconds)}
-                            </span>
-                            <span
-                              className={`truncate text-[10px] font-medium ${
-                                p.on_phone ? "text-rose-300" : "text-sky-300"
-                              }`}
-                            >
-                              {p.activity}
-                            </span>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="text-[11px] text-slate-500">

@@ -12,6 +12,7 @@ import type {
   KPIStats,
   MagicSnapResponse,
   RetrainActionResponse,
+  ShiftSummaryPreviewResponse,
   SystemSettings,
   TryOnCatalogFilters,
   TryOnCatalogItem,
@@ -121,6 +122,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(data || {}),
     }),
+  previewShiftSummaries: (sendNow = false) =>
+    request<ShiftSummaryPreviewResponse>(
+      `/api/settings/telegram-send-shift-summaries?send_now=${sendNow ? "true" : "false"}`,
+      { method: "POST" }
+    ),
   detectTelegramChat: (data?: { bot_token?: string }) =>
     request<{
       ok: boolean;

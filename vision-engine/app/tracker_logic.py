@@ -229,6 +229,7 @@ class DynamicThresholds:
     vlm_interval_seconds: float = 4.0
     vlm_ttl_seconds: float = 12.0
     vlm_min_confidence: float = 0.55
+    pose_model_name: str = "yolo11n-pose"
 
 
 @dataclass
@@ -824,6 +825,7 @@ class CameraZoneAnalyzer:
         self._talking_pair_start: dict[tuple[int, int], float] = {}
         self._person_on_phone_nokps_hits: dict[int, int] = {}
         self._vlm_phone_streak: dict[int, tuple[float, int]] = {}
+        self._phone_roi_tracklets: dict[int, list[tuple[float, tuple[float, float, float, float], float]]] = {}
         self._recent_verified_identities: dict[int, dict[str, Any]] = {}
         self.last_overlay_objects: list[dict[str, Any]] = []
         self._zone_occupied_seconds: dict[int, float] = {}
@@ -1592,11 +1594,17 @@ class CameraZoneAnalyzer:
 
                 matched_dist: Optional[float] = None
                 pts_src = pg["raw_wrists"] if (is_stationary_desk and ws_typing) else pg["hands"]
-                # Reject flat desk/notebook phones resting clearly BELOW the person's wrists or weak (< 0.32) clutter
-                if float(po.get("conf", 0.0)) < 0.32 and not from_wrist_roi:
+                p_conf_val = float(po.get("conf", 0.0))
+                # Allow cupped-hand phone boxes down to 0.26 and wrist-ROI crops down to 0.18
+                # (weak <0.30 boxes are gated downstream by 2-of-3 frame temporal tracklet voting).
+                if p_conf_val < 0.18:
+                    continue
+                if not from_wrist_roi and not pg["both_wrists_close"] and p_conf_val < 0.32:
+                    continue
+                if not from_wrist_roi and pg["both_wrists_close"] and p_conf_val < 0.26:
                     continue
                 for hx, hy in pts_src:
-                    if float(po.get("conf", 0.0)) < 0.35 and not pg["both_wrists_close"] and pcy > (hy + 0.035):
+                    if p_conf_val < 0.35 and not pg["both_wrists_close"] and pcy > (hy + 0.035):
                         continue
                     if is_stationary_desk and ws_typing:
                         # A phone lying motionless on the desk beside a keyboard only counts if a wrist directly covers it
@@ -1671,6 +1679,7 @@ class CameraZoneAnalyzer:
         extra_phone_boxes: Optional[list[tuple[float, float, float, float, float]]] = None,
         vlm_activities: Optional[dict[int, dict[str, Any]]] = None,
         frame_bgr: Optional[np.ndarray] = None,
+        vlm_avg_infer_seconds: float = 0.0,
     ) -> tuple[list[dict[str, Any]], int]:
         """Run tracking, anti-false-positive rules, object intelligence, and dishware counts for all zones."""
         now = now if now is not None else time.monotonic()
@@ -2435,6 +2444,42 @@ class CameraZoneAnalyzer:
                     person_phone_in_hand_conf.get(otid_p, 0.0),
                     float(rpo.get("conf", 0.0)),
                 )
+        # 2-of-3 frame temporal tracklet vote for weak (<0.32) in-hand phone detections (catches blue/dark cupped phones without flicker)
+        active_tids_pre = {tid_p for tid_p, _, _ in tracked_persons}
+        for tid_p in list(person_phones_in_hand.keys()):
+            cf_p = float(person_phone_in_hand_conf.get(tid_p, 0.0))
+            box_p = person_phones_in_hand[tid_p][0]
+            hist_p = self._phone_roi_tracklets.setdefault(tid_p, [])
+            hist_p.append((now, box_p, cf_p))
+            hist_p = [h_it for h_it in hist_p if (now - h_it[0]) <= 3.5][-4:]
+            self._phone_roi_tracklets[tid_p] = hist_p
+            if cf_p < 0.32:
+                # Require at least 2 nearby hits in recent 3.5s window to confirm a low-conf phone box
+                near_hits = sum(
+                    1
+                    for _, hb, _ in hist_p
+                    if self._norm_box_iou(box_p, hb) >= 0.15
+                    or math.hypot(
+                        (box_p[0] + box_p[2]) * 0.5 - (hb[0] + hb[2]) * 0.5,
+                        (box_p[1] + box_p[3]) * 0.5 - (hb[1] + hb[3]) * 0.5,
+                    )
+                    <= 0.08
+                )
+                if near_hits < 2:
+                    person_phones_in_hand.pop(tid_p, None)
+                    person_phone_in_hand_conf.pop(tid_p, None)
+                else:
+                    # Already passed multi-frame 2-of-3 tracklet voting -> avoid double-debounce in action_classifier
+                    first_hit_ts = min(hb_ts for hb_ts, _, _ in hist_p)
+                    prev_onset = self.action_classifier._phone_onset_start.get(tid_p)
+                    if prev_onset is None or first_hit_ts < prev_onset:
+                        self.action_classifier._phone_onset_start[tid_p] = first_hit_ts
+                    self.action_classifier._phone_onset_hits[tid_p] = max(
+                        self.action_classifier._phone_onset_hits.get(tid_p, 0),
+                        near_hits,
+                    )
+        for old_tp in [k_tp for k_tp in self._phone_roi_tracklets if k_tp not in active_tids_pre]:
+            self._phone_roi_tracklets.pop(old_tp, None)
         phone_boxes_norm = [p["bbox_norm"] for p in resolved_phone_objs]
         self.last_overlay_objects = (
             laptop_objs_live
@@ -2469,6 +2514,7 @@ class CameraZoneAnalyzer:
                     eff_sh_d = max(0.03, bw_d * 0.45)
                     hands_d: list[tuple[float, float]] = []
                     sh_anchor: Optional[tuple[float, float]] = None
+                    cupped_lifted_off_desk = False
                     if kps_d is not None and len(kps_d) >= 11:
                         if float(kps_d[5, 2]) >= kp_th_dev and float(kps_d[6, 2]) >= kp_th_dev:
                             sh_anchor = (
@@ -2491,6 +2537,22 @@ class CameraZoneAnalyzer:
                                     ex_d = float(kps_d[ei_d, 0]) / max(1, frame_w)
                                     ey_d = float(kps_d[ei_d, 1]) / max(1, frame_h)
                                     hands_d.append((wx_d + 0.32 * (wx_d - ex_d), wy_d + 0.32 * (wy_d - ey_d)))
+                        # Guard: if BOTH wrists are converged & forearms lifted upward off table (holding a phone!),
+                        # do NOT let an adjacent open laptop hijack this person's hands via proximity padding.
+                        if (
+                            float(kps_d[9, 2]) >= kp_th_dev
+                            and float(kps_d[10, 2]) >= kp_th_dev
+                            and float(kps_d[7, 2]) >= kp_th_dev
+                            and float(kps_d[8, 2]) >= kp_th_dev
+                        ):
+                            wd_pair = math.hypot(
+                                (float(kps_d[9, 0]) - float(kps_d[10, 0])) / max(1, frame_w),
+                                (float(kps_d[9, 1]) - float(kps_d[10, 1])) / max(1, frame_h),
+                            )
+                            fal_up_d = (float(kps_d[7, 1]) - float(kps_d[9, 1])) / max(1, frame_h)
+                            far_up_d = (float(kps_d[8, 1]) - float(kps_d[10, 1])) / max(1, frame_h)
+                            if wd_pair <= 0.60 * eff_sh_d and fal_up_d >= 0.015 and far_up_d >= 0.015:
+                                cupped_lifted_off_desk = True
                     pad_d = min(0.115, max(0.025, eff_sh_d * hand_pad_mult))
                     # Measure hand-to-device box distance (0.0 if inside box)
                     best_h_dist = float("inf")
@@ -2500,6 +2562,8 @@ class CameraZoneAnalyzer:
                         hd = math.hypot(dx_box, dy_box)
                         if hd < best_h_dist:
                             best_h_dist = hd
+                    if cupped_lifted_off_desk and best_h_dist > 0.008 and target_map is person_laptops:
+                        continue
                     if best_h_dist <= pad_d:
                         # Active hand interaction gets highest priority (tie-broken by torso closeness;
                         # a person actively holding a phone in hand shouldn't steal a neighbor's laptop!)
@@ -2523,7 +2587,7 @@ class CameraZoneAnalyzer:
                 used_persons.add(tid_d)
                 target_map.setdefault(tid_d, []).append(dev_boxes[d_idx])
 
-        _assign_device_1to1(laptop_boxes_norm, person_laptops, max_anchor_dist=0.14, hand_pad_mult=1.15, allow_facing_front=False, one_per_person=True)
+        _assign_device_1to1(laptop_boxes_norm, person_laptops, max_anchor_dist=0.14, hand_pad_mult=0.68, allow_facing_front=False, one_per_person=True)
         _assign_device_1to1(keyboard_mouse_boxes_norm, person_kb_mouse, max_anchor_dist=0.16, hand_pad_mult=0.45, allow_facing_front=False, one_per_person=False)
         _assign_device_1to1(monitor_boxes_norm, person_monitors, max_anchor_dist=0.22, hand_pad_mult=0.55, allow_facing_front=True, one_per_person=True)
 
@@ -2541,6 +2605,9 @@ class CameraZoneAnalyzer:
         person_looking_down: dict[int, bool] = {}
         person_travel_span: dict[int, float] = {}
         person_pose_view: dict[int, str] = {}
+        person_phone_evidence: dict[int, str] = {}
+        person_activity_reason: dict[int, str] = {}
+        person_phone_scan_priority: dict[int, bool] = {}
         hires_crops_this_frame = 0
 
         for tid, bbox, kps in tracked_persons:
@@ -2885,6 +2952,9 @@ class CameraZoneAnalyzer:
             person_looking_down[tid] = bool(action_eval and action_eval.looking_down)
             person_travel_span[tid] = recent_travel_span
             person_pose_view[tid] = str(getattr(action_eval, "pose_view", "front") or "front")
+            person_phone_evidence[tid] = str(getattr(action_eval, "phone_evidence", "none") or "none")
+            person_activity_reason[tid] = str(getattr(action_eval, "activity_reason", "") or "")
+            person_phone_scan_priority[tid] = bool(getattr(action_eval, "needs_phone_roi_scan", False))
 
             # Single unified phone state (no duplicate hold-timer stacking when action_eval already smoothed it)
             if action_eval is not None:
@@ -3036,7 +3106,13 @@ class CameraZoneAnalyzer:
             "sitting": "Sitting",
         }
         if vlm_activities and thresholds.enable_vlm_activity:
-            vlm_ttl = max(3.0, float(thresholds.vlm_ttl_seconds))
+            n_active_p = max(1, len(tracked_persons))
+            adaptive_ttl = (
+                min(60.0, float(vlm_avg_infer_seconds) * float(n_active_p) * 1.6)
+                if float(vlm_avg_infer_seconds or 0.0) > 0.0
+                else 0.0
+            )
+            vlm_ttl = max(3.0, float(thresholds.vlm_ttl_seconds), adaptive_ttl)
             vlm_min_c = float(thresholds.vlm_min_confidence)
             vlm_clutter_add: list[dict[str, Any]] = []
             for tid, bbox, _ in tracked_persons:
@@ -3070,6 +3146,8 @@ class CameraZoneAnalyzer:
                         # verdict just because an open laptop sits on the desk!
                         person_activity_tag[tid] = "On Phone"
                         person_action_label[tid] = "On Phone"
+                        person_phone_evidence[tid] = "vlm"
+                        person_activity_reason[tid] = f"VLM: On Phone ({conf_v:.2f})"
                         if not person_on_phone.get(tid, False):
                             self._person_phone_seconds[tid] = (
                                 self._person_phone_seconds.get(tid, 0.0) + observed_dt
@@ -3078,6 +3156,8 @@ class CameraZoneAnalyzer:
                     else:
                         person_activity_tag[tid] = v_act_canon
                         person_action_label[tid] = v_act_canon
+                        person_phone_evidence[tid] = "none"
+                        person_activity_reason[tid] = f"VLM: {v_act_canon} ({conf_v:.2f})"
                         person_on_phone[tid] = False
                 if bool(verdict.get("desk_clutter_clothes", False)):
                     bx1 = max(0.0, float(bbox[0]) / max(1, frame_w))
@@ -3563,10 +3643,14 @@ class CameraZoneAnalyzer:
                     "torso_norm": person_torso_norm.get(tid),
                     "head_norm": head_norm,
                     "is_staff": bool(hist and hist.is_staff),
+                    "employee_id": int(ident["employee_id"]) if (ident and ident.get("employee_id") is not None) else None,
                     "employee_name": ident.get("name") if ident else None,
                     "employee_role": ident.get("role") if ident else None,
                     "action_label": person_action_label.get(tid, "Sitting"),
                     "activity_tag": person_activity_tag.get(tid, "Sitting"),
+                    "phone_evidence": person_phone_evidence.get(tid, "none"),
+                    "activity_reason": person_activity_reason.get(tid, ""),
+                    "phone_scan_priority": bool(person_phone_scan_priority.get(tid, False)),
                     "on_phone": bool(person_on_phone.get(tid, False)),
                     "phone_seconds": round(float(self._person_phone_seconds.get(tid, 0.0)), 1),
                     "dwell_seconds": round(float(self._person_dwell_seconds.get(tid, 0.0)), 1),
@@ -3627,12 +3711,15 @@ class CameraZoneAnalyzer:
             persons.append(
                 {
                     "track_id": tid,
+                    "employee_id": p.get("employee_id"),
                     "name": name,
                     "role": p.get("employee_role"),
                     "confidence": float(p.get("det_conf", 0.80)),
                     "on_phone": bool(p.get("on_phone", False)),
                     "phone_seconds": float(p.get("phone_seconds", 0.0)),
                     "dwell_seconds": float(p.get("dwell_seconds", 0.0)),
+                    "phone_evidence": str(p.get("phone_evidence") or ""),
+                    "activity_reason": str(p.get("activity_reason") or ""),
                     "activity": str(p.get("activity_tag") or "Sitting"),
                     "zone_name": p.get("zone_name"),
                 }

@@ -23,6 +23,7 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
   const [retrainResult, setRetrainResult] = useState<RetrainActionResponse | null>(null);
   const [testingTelegram, setTestingTelegram] = useState(false);
   const [detectingTelegram, setDetectingTelegram] = useState(false);
+  const [previewingShift, setPreviewingShift] = useState(false);
   const [telegramTestStatus, setTelegramTestStatus] = useState<string | null>(null);
 
   useEffect(() => {
@@ -115,6 +116,13 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
         vlm_interval_seconds: form.vlm_interval_seconds,
         vlm_ttl_seconds: form.vlm_ttl_seconds,
         vlm_min_confidence: form.vlm_min_confidence,
+        phone_alert_enabled: form.phone_alert_enabled,
+        phone_alert_minutes: form.phone_alert_minutes,
+        phone_session_merge_seconds: form.phone_session_merge_seconds,
+        telegram_phone_alerts: form.telegram_phone_alerts,
+        shift_summary_enabled: form.shift_summary_enabled,
+        shift_summary_absent_minutes: form.shift_summary_absent_minutes,
+        pose_model_name: form.pose_model_name,
       });
       setForm(updated);
       setStatusMsg(
@@ -662,6 +670,31 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                   )}
                   <div className="space-y-1">
                     <label className="block text-xs font-medium text-slate-200">
+                      Pose Estimation Model
+                    </label>
+                    <select
+                      value={form.pose_model_name || "yolo11n-pose"}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                pose_model_name: e.target.value as SystemSettings["pose_model_name"],
+                              }
+                            : prev
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                    >
+                      <option value="yolo11n-pose">YOLO11n-Pose (Fastest CPU)</option>
+                      <option value="yolo11s-pose">YOLO11s-Pose (Sharper Wrists / Side Views)</option>
+                    </select>
+                    <p className="text-[11px] text-slate-500">
+                      Already cached locally in OpenVINO IR; sharper hand/elbow tracking on angled CCTV
+                    </p>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium text-slate-200">
                       Object Detection Model
                     </label>
                     <select
@@ -1078,6 +1111,111 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                           Attendance Alerts Only (Strictly block Calling Waiter / Unattended / Cleaning alerts)
                         </span>
                       </label>
+                      <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(form.telegram_phone_alerts)}
+                          onChange={(e) =>
+                            setForm((prev) =>
+                              prev ? { ...prev, telegram_phone_alerts: e.target.checked } : prev
+                            )
+                          }
+                          className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-rose-600 focus:ring-rose-500"
+                        />
+                        <span>
+                          Send Instant Phone Usage Alert (when anyone stays On Phone &ge; threshold min)
+                        </span>
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(form.shift_summary_enabled)}
+                          onChange={(e) =>
+                            setForm((prev) =>
+                              prev ? { ...prev, shift_summary_enabled: e.target.checked } : prev
+                            )
+                          }
+                          className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-emerald-600 focus:ring-emerald-500"
+                        />
+                        <span>
+                          Per-Employee Shift-End Summary (only after each user&apos;s shift_end_time &amp; NOT seen on camera)
+                        </span>
+                      </label>
+                    </div>
+
+                    <div className="grid gap-3 pt-1 sm:grid-cols-3">
+                      {numField(
+                        "Phone Alert (min)",
+                        "phone_alert_minutes",
+                        "0.5",
+                        "Default 5 min continuous"
+                      )}
+                      {numField(
+                        "Phone Merge Grace (s)",
+                        "phone_session_merge_seconds",
+                        "5",
+                        "Brief drop tolerance (60s)"
+                      )}
+                      {numField(
+                        "Shift-End Absent Buffer (m)",
+                        "shift_summary_absent_minutes",
+                        "1",
+                        "Wait N min absent post-shift (10m)"
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 text-[11px] text-slate-300">
+                      <span>
+                        Pipeline Latency:{" "}
+                        <strong className="text-sky-300">
+                          Pose {(hardware?.pose_latency_ms ?? hardware?.inference_latency_ms ?? 0).toFixed(0)}ms
+                        </strong>{" "}
+                        •{" "}
+                        <strong className="text-violet-300">
+                          Obj {(hardware?.object_latency_ms ?? 0).toFixed(0)}ms
+                        </strong>{" "}
+                        •{" "}
+                        <strong className="text-emerald-300">
+                          VLM {(hardware?.vlm_avg_seconds ?? 0).toFixed(1)}s
+                        </strong>
+                        {typeof hardware?.frame_age_seconds === "number" && hardware.frame_age_seconds > 0 && (
+                          <>
+                            {" "}• Frame Age{" "}
+                            <strong className={hardware.frame_age_seconds > 5 ? "text-rose-400" : "text-slate-200"}>
+                              {hardware.frame_age_seconds.toFixed(1)}s
+                            </strong>
+                          </>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={previewingShift}
+                        onClick={() => {
+                          setPreviewingShift(true);
+                          setTelegramTestStatus(null);
+                          void api
+                            .previewShiftSummaries(false)
+                            .then((res) =>
+                              setTelegramTestStatus(
+                                `Detected: ${res.detail} ${
+                                  res.items
+                                    .slice(0, 3)
+                                    .map((it) => `${it.employee_name}: ${it.status}`)
+                                    .join(" | ")
+                                }`
+                              )
+                            )
+                            .catch((err) =>
+                              setTelegramTestStatus(
+                                `Failed: ${err instanceof Error ? err.message : "Error"}`
+                              )
+                            )
+                            .finally(() => setPreviewingShift(false));
+                        }}
+                        className="rounded border border-emerald-500/40 bg-emerald-600/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-40"
+                      >
+                        {previewingShift ? "Checking..." : "Preview Shift Summaries"}
+                      </button>
                     </div>
 
                     {telegramTestStatus && (

@@ -16,6 +16,7 @@ logger = logging.getLogger("backend.telegram")
 
 # Strictly attendance-related event types sent when `telegram_attendance_only` is enabled.
 ATTENDANCE_ALERT_TYPES: frozenset[str] = frozenset({"EMPLOYEE_ARRIVED"})
+PHONE_ALERT_TYPES: frozenset[str] = frozenset({"PHONE_USAGE_ALERT"})
 
 
 def resolve_telegram_config(settings: Any) -> tuple[bool, str, str, bool]:
@@ -35,16 +36,22 @@ def resolve_telegram_config(settings: Any) -> tuple[bool, str, str, bool]:
     return enabled, token, chat_id, attendance_only
 
 
-def should_dispatch_telegram(event_type: str, attendance_only: bool) -> bool:
+def should_dispatch_telegram(
+    event_type: str,
+    attendance_only: bool,
+    phone_alerts_enabled: bool = True,
+) -> bool:
     """Return True if an alert event should be forwarded to Telegram."""
     et = (event_type or "").strip().upper()
+    if et in PHONE_ALERT_TYPES:
+        return bool(phone_alerts_enabled)
     if attendance_only:
         return et in ATTENDANCE_ALERT_TYPES
     return bool(et)
 
 
 def format_telegram_alert(alert: dict[str, Any]) -> str:
-    """Format a concise, readable Telegram message for an attendance or floor alert."""
+    """Format a concise, readable Telegram message for an attendance, phone, or floor alert."""
     et = (alert.get("event_type") or "").strip().upper()
     sev = (alert.get("severity") or "info").strip().lower()
     msg = (alert.get("message") or "").strip()
@@ -52,10 +59,37 @@ def format_telegram_alert(alert: dict[str, Any]) -> str:
     if et in ATTENDANCE_ALERT_TYPES:
         icon = "⚠️" if sev == "warning" else "✅"
         header = "Office Attendance Alert"
+    elif et in PHONE_ALERT_TYPES:
+        icon = "📱"
+        header = "Phone Usage Alert (5+ min)"
     else:
         icon = "🔔"
         header = f"Floor Alert ({zone_name})" if zone_name else "Floor Alert"
     return f"{icon} {header}\n{msg}" if msg else f"{icon} {header}"
+
+
+def format_shift_summary_message(
+    employee_name: str,
+    first_seen_str: str,
+    last_seen_str: str,
+    shift_start_str: str,
+    shift_end_str: str,
+    span_text: str,
+    phone_total_text: str = "",
+    phone_sessions_text: str = "",
+    overtime_minutes: int = 0,
+) -> str:
+    """Format a clean per-employee shift-end work summary for Telegram."""
+    lines = [
+        f"📋 Shift Completed — {employee_name}",
+        f"Worked: {first_seen_str} – {last_seen_str} (Shift: {shift_start_str} – {shift_end_str} · Span: {span_text})",
+    ]
+    if overtime_minutes > 0:
+        lines.append(f"Overtime: +{overtime_minutes}m past shift end")
+    if phone_total_text:
+        extra = f" [{phone_sessions_text}]" if phone_sessions_text else ""
+        lines.append(f"📱 Phone: {phone_total_text}{extra}")
+    return "\n".join(lines)
 
 
 def _fetch_bot_username(token: str, timeout: float = 5.0) -> str:
@@ -205,9 +239,16 @@ def dispatch_telegram_alerts_async(alerts: list[dict[str, Any]], settings: Any) 
     enabled, token, chat_id, attendance_only = resolve_telegram_config(settings)
     if not enabled or not token or not chat_id:
         return 0
+    phone_alerts_enabled = bool(getattr(settings, "telegram_phone_alerts", True))
 
     selected = [
-        a for a in alerts if should_dispatch_telegram(str(a.get("event_type", "")), attendance_only)
+        a
+        for a in alerts
+        if should_dispatch_telegram(
+            str(a.get("event_type", "")),
+            attendance_only,
+            phone_alerts_enabled=phone_alerts_enabled,
+        )
     ]
     if not selected:
         return 0

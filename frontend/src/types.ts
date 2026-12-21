@@ -91,6 +91,13 @@ export interface SystemSettings {
   vlm_interval_seconds: number;
   vlm_ttl_seconds: number;
   vlm_min_confidence: number;
+  phone_alert_enabled: boolean;
+  phone_alert_minutes: number;
+  phone_session_merge_seconds: number;
+  telegram_phone_alerts: boolean;
+  shift_summary_enabled: boolean;
+  shift_summary_absent_minutes: number;
+  pose_model_name: "yolo11n-pose" | "yolo11s-pose";
   updated_at: string;
 }
 
@@ -181,14 +188,52 @@ export interface DeskMonitorStatus {
   activity: string;
 }
 
+export interface PhoneSessionSummary {
+  id: number;
+  started_at: string;
+  ended_at: string | null;
+  duration_seconds: number;
+  is_active: boolean;
+  evidence?: string;
+}
+
+export interface ShiftSummaryItem {
+  employee_id: number;
+  employee_name: string;
+  shift_start_time: string;
+  shift_end_time: string;
+  first_seen_at: string;
+  last_seen_at: string;
+  span_minutes: number;
+  phone_minutes: number;
+  phone_sessions_text: string;
+  status: string;
+  message: string;
+}
+
+export interface ShiftSummaryPreviewResponse {
+  ok: boolean;
+  sent_count: number;
+  detail: string;
+  items: ShiftSummaryItem[];
+}
+
 export interface PersonMonitorStatus {
   track_id: number;
+  employee_id?: number | null;
   name: string;
   role: string | null;
   confidence: number;
   on_phone: boolean;
   phone_seconds: number;
   dwell_seconds: number;
+  first_seen_at?: string | null;
+  total_day_dwell_seconds?: number;
+  phone_evidence?: string;
+  activity_reason?: string;
+  current_phone_started_at?: string | null;
+  current_phone_session_seconds?: number;
+  recent_phone_sessions?: PhoneSessionSummary[];
   activity: string;
   zone_name: string | null;
 }
@@ -216,6 +261,10 @@ export interface HardwareTelemetry {
   threads_capped_to: number;
   vlm_state?: string;
   vlm_detail?: string;
+  pose_latency_ms?: number;
+  object_latency_ms?: number;
+  vlm_avg_seconds?: number;
+  frame_age_seconds?: number;
   timestamp: string | null;
 }
 

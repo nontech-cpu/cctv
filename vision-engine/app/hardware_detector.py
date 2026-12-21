@@ -39,6 +39,7 @@ class AdaptiveModelManager:
         self.model_cache_dir.mkdir(parents=True, exist_ok=True)
         self.profile = self._configure_and_profile_hardware()
         self.loaded_imgsz: Optional[int] = None
+        self.loaded_pose_model_name: Optional[str] = None
         self.loaded_object_model_name: Optional[str] = None
         self.loaded_object_imgsz: Optional[int] = None
         self.pose_model: Any = None
@@ -244,14 +245,19 @@ class AdaptiveModelManager:
         imgsz: int = 640,
         object_model_name: str = "rfdetr-small",
         object_imgsz: Optional[int] = None,
+        pose_model_name: str = "yolo11n-pose",
     ) -> None:
         """Load pose and object detection models for the target inference resolutions."""
+        p_name = str(pose_model_name or "yolo11n-pose").strip().lower()
+        if p_name not in {"yolo11n-pose", "yolo11s-pose"}:
+            p_name = "yolo11n-pose"
         obj_name = self._normalize_object_model_name(object_model_name)
         obj_sz = int(object_imgsz) if object_imgsz is not None else max(640, int(imgsz))
         if (
             self.pose_model is not None
             and self.detect_model is not None
             and self.loaded_imgsz == imgsz
+            and self.loaded_pose_model_name == p_name
             and self.loaded_object_model_name == obj_name
             and self.loaded_object_imgsz == obj_sz
         ):
@@ -259,12 +265,13 @@ class AdaptiveModelManager:
 
         from ultralytics import YOLO
 
-        if self.pose_model is None or self.loaded_imgsz != imgsz:
+        if self.pose_model is None or self.loaded_imgsz != imgsz or self.loaded_pose_model_name != p_name:
+            pose_pt_name = f"{p_name}.pt"
             if self.profile.backend == "openvino":
-                pose_ov_dir = self._ensure_openvino_export("yolo11n-pose.pt", task="pose", imgsz=imgsz)
+                pose_ov_dir = self._ensure_openvino_export(pose_pt_name, task="pose", imgsz=imgsz)
                 self.pose_model = YOLO(str(pose_ov_dir), task="pose")
             else:
-                pose_pt = self._ensure_pt_model("yolo11n-pose.pt")
+                pose_pt = self._ensure_pt_model(pose_pt_name)
                 self.pose_model = YOLO(str(pose_pt), task="pose")
 
         if (
@@ -275,11 +282,13 @@ class AdaptiveModelManager:
             self.detect_model = self._build_object_detector(obj_name, obj_sz)
 
         self.loaded_imgsz = imgsz
+        self.loaded_pose_model_name = p_name
         self.loaded_object_model_name = obj_name
         self.loaded_object_imgsz = obj_sz
         logger.info(
-            "Models ready on %s (pose=yolo11n-pose@%d, detect=%s@%d, fp16=%s)",
+            "Models ready on %s (pose=%s@%d, detect=%s@%d, fp16=%s)",
             self.profile.device_label,
+            p_name,
             imgsz,
             obj_name,
             obj_sz,
