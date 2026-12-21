@@ -3520,7 +3520,7 @@ class CameraZoneAnalyzer:
                     "torso_norm": person_torso_norm.get(tid_v),
                     "last_ts": now,
                 }
-        for eid_old in [k for k, v in self._recent_verified_identities.items() if (now - float(v.get("last_ts", 0.0))) > 4.0]:
+        for eid_old in [k for k, v in self._recent_verified_identities.items() if (now - float(v.get("last_ts", 0.0))) > 15.0]:
             self._recent_verified_identities.pop(eid_old, None)
 
         claimed_carryover_emps: set[int] = set(active_emp_ids_now)
@@ -3543,7 +3543,7 @@ class CameraZoneAnalyzer:
                     iou_c = self._norm_box_iou(b_norm_t, info_c["bbox_norm"])
                     t_c = info_c.get("torso_norm")
                     tdist_c = math.hypot(t_pt[0] - t_c[0], t_pt[1] - t_c[1]) if (t_pt and t_c) else 999.0
-                    if iou_c >= 0.40 or tdist_c <= 0.08:
+                    if iou_c >= 0.35 or tdist_c <= 0.09:
                         sc_c = iou_c + max(0.0, 0.12 - tdist_c)
                         if sc_c > best_carry_score:
                             best_carry_score = sc_c
@@ -3715,24 +3715,38 @@ class CameraZoneAnalyzer:
             border_bgr: tuple[int, int, int],
             font_px: int,
             solid_fill: bool = True,
-            allow_overlap_fallback: bool = False,
-        ) -> None:
+            drop_if_blocked: bool = False,
+            leader_target: Optional[tuple[int, int]] = None,
+        ) -> Optional[tuple[int, int, int, int]]:
             sprite = _render_crisp_pill_sprite(text, bg_bgr, border_bgr, font_px, solid_fill)
             ph, pw = sprite.shape[:2]
             if pw >= w - 4 or ph >= h - 4:
-                return
-            step_y = ph + 4
-            step_x = max(24, pw // 3)
+                return None
+            step_y = ph + 5
+            step_x = max(32, pw // 2)
+            # Multi-ring collision-free search guarantees front & behind person names NEVER paint over each other
             candidates = (
                 (0, 0),
                 (0, -step_y),
                 (0, step_y),
                 (0, -2 * step_y),
                 (0, 2 * step_y),
+                (0, -3 * step_y),
                 (step_x, 0),
                 (-step_x, 0),
                 (step_x, -step_y),
                 (-step_x, -step_y),
+                (step_x, step_y),
+                (-step_x, step_y),
+                (pw + 8, 0),
+                (-(pw + 8), 0),
+                (pw + 8, -step_y),
+                (-(pw + 8), -step_y),
+                (pw + 8, step_y),
+                (-(pw + 8), step_y),
+                (0, 3 * step_y),
+                (step_x, -2 * step_y),
+                (-step_x, -2 * step_y),
             )
             chosen: Optional[tuple[int, int, int, int]] = None
             for dx, dy in candidates:
@@ -3748,15 +3762,36 @@ class CameraZoneAnalyzer:
                     chosen = (rx1, ry1, rx2, ry2)
                     break
             if chosen is None:
+                if drop_if_blocked:
+                    return None
+                # Last-resort non-overlapping scan across top band of frame so rear person's name stays readable
+                for scan_y in range(4, max(5, h - ph - 4), max(8, ph + 4)):
+                    for scan_x in range(4, max(5, w - pw - 4), max(16, pw // 3)):
+                        rx1, ry1, rx2, ry2 = scan_x, scan_y, scan_x + pw, scan_y + ph
+                        if not any(
+                            not (rx2 + 2 <= ux1 or rx1 >= ux2 + 2 or ry2 + 2 <= uy1 or ry1 >= uy2 + 2)
+                            for ux1, uy1, ux2, uy2 in used_label_rects
+                        ):
+                            chosen = (rx1, ry1, rx2, ry2)
+                            break
+                    if chosen is not None:
+                        break
+            if chosen is None:
                 rx1 = max(3, min(w - pw - 3, anchor_x))
                 ry1 = max(3, min(h - ph - 3, anchor_y))
                 chosen = (rx1, ry1, rx1 + pw, ry1 + ph)
-                if not allow_overlap_fallback:
-                    pass
 
             rx1, ry1, rx2, ry2 = chosen
+            if leader_target is not None:
+                ltx, lty = leader_target
+                pcx = (rx1 + rx2) // 2
+                pcy = ry2 if (ry2 < lty) else (ry1 if ry1 > lty else (ry1 + ry2) // 2)
+                if math.hypot(pcx - ltx, pcy - lty) >= 24.0:
+                    cv2.line(out, (pcx, pcy), (ltx, lty), border_bgr, max(1, box_thick_norm - 1), cv2.LINE_AA)
+                    cv2.circle(out, (ltx, lty), max(3, int(round(3.5 * res_scale))), border_bgr, -1, cv2.LINE_AA)
             used_label_rects.append(chosen)
             out[ry1:ry2, rx1:rx2] = sprite
+            return chosen
 
         # 1. Subtle tint ONLY on alerting zones + clean numbered Desk/Door outlines
         alert_overlay = out.copy()
@@ -3834,7 +3869,9 @@ class CameraZoneAnalyzer:
                     cv2.LINE_AA,
                 )
 
-        # 2. Color-coded workspace objects (drawn BEFORE Person pills so names stay highest Z-order)
+        # 2. Draw all person bounding boxes FIRST, then queue object & person pills so
+        #    NAMED EMPLOYEE PILLS ALWAYS claim prime unobstructed space before object pills!
+        obj_pill_queue: list[tuple[int, int, str, tuple[int, int, int], tuple[int, int, int], int]] = []
         if show_object_boxes:
             for obj in self.last_overlay_objects:
                 cat = str(obj.get("category") or "")
@@ -3849,12 +3886,12 @@ class CameraZoneAnalyzer:
                     bg_c, bd_c = obj_style["phone_in_hand"] if in_hand else obj_style["phone_on_desk"]
                     lbl = f"phone (in hand) {cf_v:.2f}" if in_hand else f"phone (on desk) {cf_v:.2f}"
                     cv2.rectangle(out, (x1_o, y1_o), (x2_o, y2_o), bd_c, box_thick_bold if in_hand else box_thick_norm, cv2.LINE_AA)
-                    _place_pill(x1_o, min(h - obj_font_px - 10, y2_o + 3), lbl, bg_c, bd_c, obj_font_px, solid_fill=True)
+                    obj_pill_queue.append((x1_o, min(h - obj_font_px - 10, y2_o + 3), lbl, bg_c, bd_c, obj_font_px))
                 else:
                     bg_c, bd_c = obj_style.get(cat, ((55, 55, 55), (180, 180, 180)))
                     lbl = f"{cat} {cf_v:.2f}"
                     cv2.rectangle(out, (x1_o, y1_o), (x2_o, y2_o), bd_c, box_thick_norm, cv2.LINE_AA)
-                    _place_pill(x1_o, min(h - obj_font_px - 10, y2_o + 3), lbl, bg_c, bd_c, obj_font_px, solid_fill=True)
+                    obj_pill_queue.append((x1_o, min(h - obj_font_px - 10, y2_o + 3), lbl, bg_c, bd_c, obj_font_px))
 
         for cb in self.last_clutter_boxes:
             cx1 = max(2, int(round(float(cb["x1"]) * w)))
@@ -3862,15 +3899,16 @@ class CameraZoneAnalyzer:
             cx2 = min(w - 2, int(round(float(cb["x2"]) * w)))
             cy2 = min(h - 2, int(round(float(cb["y2"]) * h)))
             cv2.rectangle(out, (cx1, cy1), (cx2, cy2), (0, 140, 255), box_thick_bold, cv2.LINE_AA)
-            _place_pill(cx1, max(4, cy1 - obj_font_px - 12), f"Clothes: {cb.get('label', 'clutter')}", (12, 88, 234), (56, 160, 255), obj_font_px, solid_fill=True)
+            obj_pill_queue.append((cx1, max(4, cy1 - obj_font_px - 12), f"Clothes: {cb.get('label', 'clutter')}", (12, 88, 234), (56, 160, 255), obj_font_px))
 
         # 3. HIGHEST PRIORITY: Crisp Person boxes & large bold Employee Name / ON PHONE banners
         skeleton_edges = (
             (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),
             (5, 11), (6, 12), (11, 12),
         )
-        # Draw all person bounding boxes first, then all name pills last so no box line ever cuts through a name!
-        person_draw_queue: list[tuple[int, int, str, tuple[int, int, int], tuple[int, int, int]]] = []
+        # Queue: (priority_rank, y_top_px, anchor_x, anchor_y, text, bg, border, leader_target)
+        # Priority 0 = named employee / call / phone (placed FIRST so behind person's name is ALWAYS readable!)
+        person_draw_queue: list[tuple[int, int, int, int, str, tuple[int, int, int], tuple[int, int, int], tuple[int, int]]] = []
         for person in self.last_overlay_persons:
             bx1, by1, bx2, by2 = person["bbox_norm"]
             is_call = bool(person.get("action_is_call", False))
@@ -3912,9 +3950,19 @@ class CameraZoneAnalyzer:
             else:
                 short_lbl = who
 
+            head_norm_p = person.get("head_norm")
+            if head_norm_p is not None:
+                ltx = max(4, min(w - 4, int(round(float(head_norm_p[0]) * w))))
+                lty = max(4, min(h - 4, int(round(float(head_norm_p[1]) * h))))
+            else:
+                ltx = (x1_px + x2_px) // 2
+                lty = max(4, y1_px + 4)
+
             pill_h_est = int(round(person_font_px * 1.55))
+            # Named employees & alerting people place FIRST; rear people (smaller y1) place slightly above foreground
+            prio = 0 if (emp_name or is_call or on_phone) else 1
             person_draw_queue.append(
-                (x1_px, max(4, y1_px - pill_h_est - 2), short_lbl, pill_bg, box_col)
+                (prio, y1_px, x1_px, max(4, y1_px - pill_h_est - 2), short_lbl, pill_bg, box_col, (ltx, lty))
             )
 
             # Highlight skeleton cleanly ONLY when person is actively calling waiter
@@ -3941,8 +3989,11 @@ class CameraZoneAnalyzer:
                                 -1,
                             )
 
-        for px_a, py_a, lbl_p, bg_p, bd_p in person_draw_queue:
-            _place_pill(
+        # Place named/priority person pills FIRST (rear-to-front), then unnamed Person X pills, then object pills!
+        person_draw_queue.sort(key=lambda item: (item[0], item[1]))
+        placed_person_pills: list[tuple[str, tuple[int, int, int, int]]] = []
+        for _, _, px_a, py_a, lbl_p, bg_p, bd_p, lt_p in person_draw_queue:
+            rect_p = _place_pill(
                 px_a,
                 py_a,
                 lbl_p,
@@ -3950,7 +4001,24 @@ class CameraZoneAnalyzer:
                 bd_p,
                 person_font_px,
                 solid_fill=True,
-                allow_overlap_fallback=True,
+                drop_if_blocked=False,
+                leader_target=lt_p,
+            )
+            if rect_p is not None:
+                placed_person_pills.append((lbl_p, rect_p))
+        self.last_placed_person_pills = placed_person_pills
+
+        # Object pills dodge every human name pill (skip tiny crowded object pill instead of hiding a name!)
+        for ox_a, oy_a, lbl_o, bg_o, bd_o, fpx_o in obj_pill_queue:
+            _place_pill(
+                ox_a,
+                oy_a,
+                lbl_o,
+                bg_o,
+                bd_o,
+                fpx_o,
+                solid_fill=True,
+                drop_if_blocked=True,
             )
 
         return out

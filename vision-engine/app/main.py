@@ -1162,7 +1162,7 @@ class VisionEngineService:
                 if pending_future is not None and pending_future.done():
                     self._face_futures.pop(cid, None)
                     try:
-                        f_identities, f_att_obs, f_dirty, f_submitted_tids = pending_future.result()
+                        f_identities, f_att_obs, f_dirty, f_cleared_tids = pending_future.result()
                         act_by_tid = {
                             int(p["tid"]): str(p.get("activity_tag") or "")
                             for p in analyzer.last_overlay_persons
@@ -1174,24 +1174,23 @@ class VisionEngineService:
                             self._sync_daily_caches_async(f_dirty)
                         with self._config_lock:
                             merged_ids = dict(self._last_identities.get(cid) or {})
-                            for stid in f_submitted_tids:
-                                if stid in f_identities:
-                                    merged_ids[stid] = f_identities[stid]
-                                else:
-                                    merged_ids.pop(stid, None)
+                            # ONLY drop tracks that face_attendance explicitly unlocked on verified mismatch —
+                            # never let a stale async job silently wipe a carried-over / newly locked employee name!
+                            for ctid in f_cleared_tids:
+                                if ctid not in f_identities:
+                                    merged_ids.pop(ctid, None)
                             for k_id, v_id in f_identities.items():
                                 merged_ids[k_id] = v_id
                             active_now_tids = {int(p["tid"]) for p in analyzer.last_overlay_persons}
                             merged_ids = {k_m: v_m for k_m, v_m in merged_ids.items() if k_m in active_now_tids}
                             self._last_identities[cid] = merged_ids
-                        # Only update tracks that were actually evaluated in this face job (never wipe a brand-new carried-over track!)
                         for p in analyzer.last_overlay_persons:
                             ptid = int(p["tid"])
                             if ptid in f_identities:
                                 ident = f_identities[ptid]
                                 p["employee_name"] = ident["name"]
                                 p["employee_role"] = ident["role"]
-                            elif ptid in f_submitted_tids:
+                            elif ptid in f_cleared_tids:
                                 p["employee_name"] = None
                                 p["employee_role"] = None
                     except Exception as exc:
@@ -1284,7 +1283,7 @@ class VisionEngineService:
                             door_zones=dz,
                             door_proximity_margin=dm,
                         )
-                        return ids_out, att_out, fm.pop_dirty_daily_caches(), {int(t_i) for t_i, _ in tn}
+                        return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids()
 
                     self._face_futures[cid] = self._face_executor.submit(_run_face_job)
                 elif (

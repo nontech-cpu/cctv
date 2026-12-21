@@ -1,0 +1,193 @@
+"""Targeted tests for fast side-view recognition, name persistence, and occluded rear-person visibility."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+
+VISION_DIR = Path(__file__).resolve().parents[1]
+if str(VISION_DIR) not in sys.path:
+    sys.path.insert(0, str(VISION_DIR))
+
+from app.face_attendance import (  # noqa: E402
+    FaceAttendanceMatcher,
+    _TrackIdentityState,
+    _is_back_turned_pose,
+    _is_lockable_face,
+)
+from app.tracker_logic import CameraZoneAnalyzer  # noqa: E402
+
+
+def test_side_profile_not_blocked_as_back_turned():
+    """Sharp side profile (visible ear) must NOT be skipped as 180° back-turned; true back view MUST be skipped."""
+    side_kps = np.zeros((17, 3), dtype=np.float32)
+    side_kps[0] = [0.5, 0.2, 0.05]  # nose occluded on sharp side view
+    side_kps[1] = [0.49, 0.19, 0.05]
+    side_kps[2] = [0.51, 0.19, 0.05]
+    side_kps[3] = [0.47, 0.20, 0.65]  # left ear clearly visible!
+    side_kps[5] = [0.45, 0.35, 0.90]
+    side_kps[6] = [0.55, 0.35, 0.90]
+    assert _is_back_turned_pose(side_kps) is False
+
+    back_kps = side_kps.copy()
+    back_kps[3, 2] = 0.05
+    back_kps[4, 2] = 0.05
+    assert _is_back_turned_pose(back_kps) is True
+
+
+def test_upscaled_side_view_roi_face_lockable():
+    """Upscaled head-ROI side-profile face (det=0.40, pitch=0.16) stays eligible for ArcFace matching."""
+    # [x, y, w, h, lx0..lx4, ly0..ly4, score]
+    face = np.zeros(15, dtype=np.float32)
+    face[0:4] = [100, 80, 64, 72]  # 2x upscaled ROI face
+    face[4:14] = [120, 102, 130, 102, 128, 108, 120, 138, 134, 138]
+    face[14] = 0.40
+    assert _is_lockable_face(face, scale=2.0, min_face_px=14.0) is True
+
+
+def test_had_face_mismatch_expires_and_cleared_tids_only_explicit(tmp_path):
+    """Transient mismatch expires cleanly; pop_recently_cleared_tids returns ONLY explicitly unlocked IDs."""
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    st = _TrackIdentityState(
+        first_seen_at=10.0,
+        last_seen_at=10.0,
+        had_face_mismatch=True,
+        had_face_mismatch_at=10.0,
+    )
+    matcher._track_states[7] = st
+    assert matcher.pop_recently_cleared_tids() == set()
+
+    matcher._recently_cleared_tids.add(7)
+    assert matcher.pop_recently_cleared_tids() == {7}
+    assert matcher.pop_recently_cleared_tids() == set()
+
+
+def test_foreground_overlap_freezes_rear_mismatch_unlock(tmp_path):
+    """Verify an overlapping foreground track cannot trigger mismatch unlock on a locked rear employee."""
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    rng = np.random.default_rng(7)
+    v_rear = rng.standard_normal(512).astype(np.float32)
+    v_rear /= np.linalg.norm(v_rear)
+    v_front = rng.standard_normal(512).astype(np.float32)
+    v_front /= np.linalg.norm(v_front)
+
+    matcher.reload_employees(
+        [
+            {"id": 1, "name": "Mitali", "role": "employee", "active": True, "face_embeddings": [v_rear.tolist()]},
+            {"id": 2, "name": "Aman", "role": "employee", "active": True, "face_embeddings": [v_front.tolist()]},
+        ]
+    )
+
+    class _MockDet:
+        def detect(self, img, input_size=(480, 480), score_threshold=0.4, max_num=24):
+            f = np.zeros((1, 15), dtype=np.float32)
+            # Single clear frontal face inside overlapping boxes
+            f[0, 0:4] = [210, 120, 60, 70]
+            f[0, 4:14] = [225, 145, 255, 145, 240, 162, 228, 178, 252, 178]
+            f[0, 14] = 0.90
+            return f
+
+    class _MockRec:
+        def align_crop(self, img, face):
+            return np.zeros((112, 112, 3), dtype=np.uint8)
+
+        def feature(self, aligned):
+            return v_front  # Completely different face (foreground person)!
+
+        def feature_tta(self, aligned):
+            return v_front
+
+    matcher._detector = _MockDet()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = _MockRec()
+    matcher._reid_init_attempted = True
+
+    # Rear person #10 is locked as Mitali; foreground person #20 heavily overlaps her box (IoU >= 0.45)
+    matcher._track_states[10] = _TrackIdentityState(
+        locked_emp_id=1,
+        locked_name="Mitali",
+        locked_role="employee",
+        locked_conf=0.72,
+        strong_face_verified=False,
+        locked_by_body_reid=True,
+        first_seen_at=1.0,
+        last_seen_at=5.0,
+        last_verified_at=5.0,
+        last_checked_at=-999.0,
+    )
+    frame = np.full((480, 640, 3), 180, dtype=np.uint8)
+    ids, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[
+            (10, (0.28, 0.20, 0.48, 0.72)),
+            (20, (0.26, 0.22, 0.50, 0.75)),
+        ],
+        head_norms={10: (0.38, 0.28), 20: (0.44, 0.34)},
+        now=10.0,
+        enable_body_reid=False,
+    )
+    # Rear person #10 (Mitali) MUST stay locked and NOT be unlocked by the overlapping foreground face!
+    assert 10 in ids and ids[10]["name"] == "Mitali"
+    assert matcher.pop_recently_cleared_tids() == set()
+
+
+def test_render_overlay_overlapping_people_both_names_visible_no_collision():
+    """Front-to-back overlapping people + nearby object pills must render BOTH names with zero overlap."""
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    analyzer.last_overlay_objects = [
+        {"category": "laptop", "conf": 0.85, "bbox_norm": [0.35, 0.34, 0.48, 0.46]},
+        {"category": "bag", "conf": 0.72, "bbox_norm": [0.30, 0.26, 0.42, 0.36]},
+    ]
+    analyzer.last_overlay_persons = [
+        {
+            "tid": 1,
+            "bbox_norm": [0.36, 0.22, 0.52, 0.62],
+            "head_norm": (0.44, 0.28),
+            "is_staff": False,
+            "employee_name": "Mitali",
+            "activity_tag": "Laptop Work",
+            "on_phone": False,
+            "action_is_call": False,
+        },
+        {
+            "tid": 2,
+            "bbox_norm": [0.34, 0.25, 0.50, 0.70],
+            "head_norm": (0.42, 0.32),
+            "is_staff": False,
+            "employee_name": "Sunil",
+            "activity_tag": "Sitting",
+            "on_phone": False,
+            "action_is_call": False,
+        },
+        {
+            "tid": 3,
+            "bbox_norm": [0.38, 0.24, 0.54, 0.68],
+            "head_norm": (0.46, 0.30),
+            "is_staff": False,
+            "employee_name": None,
+            "activity_tag": "Sitting",
+            "on_phone": False,
+            "action_is_call": False,
+        },
+    ]
+
+    canvas = np.full((720, 1280, 3), 195, dtype=np.uint8)
+    rendered = analyzer.render_overlay_on_frame(canvas, show_object_boxes=True)
+    assert rendered.shape == canvas.shape
+    pills = analyzer.last_placed_person_pills
+    assert len(pills) == 3
+
+    # Verify BOTH named employees + Person 3 appear with STRICTLY non-overlapping pill rectangles inside frame!
+    labels = [lbl for lbl, _ in pills]
+    assert any("Mitali" in l and "Laptop Work" in l for l in labels)
+    assert any("Sunil" in l for l in labels)
+
+    for i in range(len(pills)):
+        x1, y1, x2, y2 = pills[i][1]
+        assert 0 <= x1 < x2 <= 1280 and 0 <= y1 < y2 <= 720
+        for j in range(i + 1, len(pills)):
+            ax1, ay1, ax2, ay2 = pills[j][1]
+            separated = (x2 <= ax1) or (x1 >= ax2) or (y2 <= ay1) or (y1 >= ay2)
+            assert separated, f"PILL COLLISION between {pills[i]} and {pills[j]}!"

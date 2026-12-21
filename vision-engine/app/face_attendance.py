@@ -466,7 +466,7 @@ def _get_shared_reid_extractor(model_cache_dir: Path) -> Optional[_DeepBodyReID]
 
 
 def _is_back_turned_pose(kps_norm: Any) -> bool:
-    """Return True when COCO keypoints clearly show person facing 180° away (never trigger on head-down workers)."""
+    """Return True ONLY when person faces 180° away (never block sharp side profiles with a visible ear)."""
     if kps_norm is None or len(kps_norm) < 7:
         return False
     shoulders_ok = float(kps_norm[5][2]) >= 0.25 or float(kps_norm[6][2]) >= 0.25
@@ -474,7 +474,8 @@ def _is_back_turned_pose(kps_norm: Any) -> bool:
         return False
     nose_vis = float(kps_norm[0][2])
     eyes_vis = max(float(kps_norm[1][2]), float(kps_norm[2][2]))
-    return nose_vis < 0.14 and eyes_vis < 0.14
+    ears_vis = max(float(kps_norm[3][2]), float(kps_norm[4][2]))
+    return nose_vis < 0.12 and eyes_vis < 0.12 and ears_vis < 0.20
 
 
 def _has_valid_human_pose(kps_norm: Any) -> bool:
@@ -641,6 +642,7 @@ class _TrackIdentityState:
     last_body_sample_at: float = -999.0
     last_seen_at: float = 0.0
     had_face_mismatch: bool = False
+    had_face_mismatch_at: float = -999.0
     face_emb_history: list[np.ndarray] = field(default_factory=list)
     last_bbox: Optional[tuple[float, float, float, float]] = None
     last_body_vecs: list[np.ndarray] = field(default_factory=list)
@@ -684,11 +686,13 @@ def _is_lockable_face(face: np.ndarray, scale: float = 1.0, min_face_px: float =
     """Front or 3/4 side-profile gate before scoring ArcFace matches or counting candidate hits."""
     fw, fh, det_score, eye_span, yaw_ratio, pitch_ratio = _face_geometry(face)
     min_px = float(min_face_px) * max(1.0, scale)
-    if fw < min_px or fh < min_px or det_score < 0.44:
+    min_det = 0.38 if scale >= 1.5 else 0.44
+    p_lo, p_hi = (0.14, 0.90) if scale >= 1.5 else (0.18, 0.86)
+    if fw < min_px or fh < min_px or det_score < min_det:
         return False
-    if eye_span < 0.05 or yaw_ratio > 4.0:
+    if eye_span < 0.04 or yaw_ratio > 4.2:
         return False
-    if not (0.18 <= pitch_ratio <= 0.86):
+    if not (p_lo <= pitch_ratio <= p_hi):
         return False
     return True
 
@@ -856,6 +860,7 @@ class FaceAttendanceMatcher:
         self._inner_room_emps: set[int] = set()
         self._exit_gate_configured: bool = False
         self._dirty_cache_emp_ids: set[int] = set()
+        self._recently_cleared_tids: set[int] = set()
         self._cache_date_str: str = datetime.now().strftime("%Y-%m-%d")
         self._detector: Any = None
         self._roi_detector: Any = None
@@ -998,15 +1003,15 @@ class FaceAttendanceMatcher:
         profiles: dict[int, _EnrolledProfile],
         threshold: float,
     ) -> None:
-        """Safely cache up to 4 clear base-verified intra-session CCTV desk angles (zero drift)."""
-        if len(prof.session_embeddings) >= 4:
+        """Safely cache up to 8 diverse base-verified CCTV front & 3/4 side-view angles (zero drift)."""
+        if len(prof.session_embeddings) >= 8:
             return
         fw, _, det_score, eye_span, yaw_ratio, pitch_ratio = _face_geometry(face)
-        if fw < 24.0 or det_score < 0.78 or eye_span < 0.22 or yaw_ratio > 0.65 or not (0.25 <= pitch_ratio <= 0.78):
+        if fw < 20.0 or det_score < 0.65 or eye_span < 0.14 or yaw_ratio > 1.25 or not (0.20 <= pitch_ratio <= 0.84):
             return
         base_max = float(np.max(prof.base_embeddings @ emb))
         base_cent = float(_normalize_vec(prof.base_embeddings.mean(axis=0)) @ emb)
-        if base_max < max(0.56, threshold + 0.13) or base_cent < max(0.42, threshold - 0.01):
+        if base_max < max(0.50, threshold + 0.08) or base_cent < max(0.36, threshold - 0.03):
             return
         for other_id, other_prof in profiles.items():
             if other_id == prof.employee_id:
@@ -1017,7 +1022,7 @@ class FaceAttendanceMatcher:
             return
         with self._lock:
             live_prof = self._profiles.get(prof.employee_id)
-            if live_prof is None or len(live_prof.session_embeddings) >= 4:
+            if live_prof is None or len(live_prof.session_embeddings) >= 8:
                 return
             live_prof.session_embeddings.append(emb.copy())
             all_vecs = np.vstack([live_prof.base_embeddings, np.stack(live_prof.session_embeddings, axis=0)])
@@ -1156,6 +1161,13 @@ class FaceAttendanceMatcher:
         st.strong_face_verified = False
         st.face_emb_history.clear()
 
+    def pop_recently_cleared_tids(self) -> set[int]:
+        """Return track IDs explicitly unlocked by verified mismatch (never silent no-face frames)."""
+        with self._lock:
+            out = set(self._recently_cleared_tids)
+            self._recently_cleared_tids.clear()
+            return out
+
     def _record_negative_torso(self, tsig: Optional[np.ndarray]) -> None:
         """Cache torso appearance of verified un-enrolled coworkers so Re-ID never hijacks them."""
         if tsig is None:
@@ -1271,6 +1283,10 @@ class FaceAttendanceMatcher:
             st.last_seen_at = now
             st.last_bbox = bbox_norm
             self._lost_verified_tracks.pop(tid, None)
+            # Auto-expire transient mismatch flags after 6.0s so a single sideways glance or passing coworker
+            # can NEVER permanently block fast Re-ID / track stitching recovery.
+            if st.had_face_mismatch and (now - st.had_face_mismatch_at) > 6.0:
+                st.had_face_mismatch = False
             # Auto-expire unverified locks (anchor/torso/low-conf) after 45s; keep continuous
             # same-day OSNet body Re-ID locks alive while ByteTrack holds the track uninterrupted
             # (only mismatch strikes or leaving the frame end the lock — eliminates mid-desk OUT splits).
@@ -1286,9 +1302,10 @@ class FaceAttendanceMatcher:
                     st.locked_name,
                 )
                 self._clear_lock(st)
+                self._recently_cleared_tids.add(tid)
             if st.locked_emp_id is None:
                 if st.had_face_mismatch and (now - st.first_seen_at) > 1.0:
-                    check_interval = max(1.8, recheck_seconds * 0.65)
+                    check_interval = max(0.85, recheck_seconds * 0.35)
                 else:
                     check_interval = 0.0
             elif st.locked_by_anchor or st.locked_by_body_reid:
@@ -1475,6 +1492,15 @@ class FaceAttendanceMatcher:
 
                 # Layer 3: Asymmetric Self-Healing Auto-Unlock for already-locked tracks
                 if st.locked_emp_id is not None and st.locked_emp_id in profiles:
+                    # Freeze mismatch unlocking whenever another active track overlaps this person's box
+                    # so a foreground person sitting/passing in front can NEVER steal or poison the rear lock!
+                    my_bbox = bbox_map.get(tid)
+                    overlapped_by_other = False
+                    if my_bbox is not None:
+                        for other_tid_ov, other_bbox_ov in tracked_norms:
+                            if other_tid_ov != tid and _bbox_norm_iou(my_bbox, other_bbox_ov) >= 0.25:
+                                overlapped_by_other = True
+                                break
                     locked_prof = profiles[st.locked_emp_id]
                     l_max, l_cent = self._score_profile(emb, locked_prof)
                     if up_scale > 1.05 or l_max < match_threshold:
@@ -1508,6 +1534,8 @@ class FaceAttendanceMatcher:
                             self._maybe_adapt_session_gallery(
                                 locked_prof, emb, best_face, profiles, match_threshold
                             )
+                        continue
+                    if overlapped_by_other:
                         continue
 
                     other_profiles = {
@@ -1562,25 +1590,30 @@ class FaceAttendanceMatcher:
                         )
                         self._employee_anchors.pop(st.locked_emp_id, None)
                         self._clear_lock(st)
+                        self._recently_cleared_tids.add(tid)
                         st.had_face_mismatch = True
+                        st.had_face_mismatch_at = now
                     else:
                         continue
 
-                # Unlocked track: Dual Raw+TTA scoring + Temporal Face Pooling + Dynamic Margin
-                emb_tta = self._recognizer.feature_tta(aligned)
+                # Unlocked track: Fast-path Raw ArcFace first; run 2x TTA ONLY when raw match is missing or borderline
                 matched_raw, sim_r, cent_r, sec_r = self._match_embedding_detailed(
                     emb, profiles, match_threshold, min_margin=face_match_margin
                 )
-                matched_tta, sim_t, cent_t, sec_t = self._match_embedding_detailed(
-                    emb_tta, profiles, match_threshold, min_margin=face_match_margin
-                )
-                if matched_tta is not None and (matched_raw is None or sim_t > sim_r):
-                    best_eval_emb, matched_prof, sim, cent, second_max = emb_tta, matched_tta, sim_t, cent_t, sec_t
-                elif matched_raw is not None:
+                if matched_raw is not None and sim_r >= (match_threshold + 0.08):
                     best_eval_emb, matched_prof, sim, cent, second_max = emb, matched_raw, sim_r, cent_r, sec_r
                 else:
-                    best_eval_emb = emb_tta if sim_t >= sim_r else emb
-                    matched_prof, sim, cent, second_max = None, max(sim_r, sim_t), max(cent_r, cent_t), max(sec_r, sec_t)
+                    emb_tta = self._recognizer.feature_tta(aligned)
+                    matched_tta, sim_t, cent_t, sec_t = self._match_embedding_detailed(
+                        emb_tta, profiles, match_threshold, min_margin=face_match_margin
+                    )
+                    if matched_tta is not None and (matched_raw is None or sim_t > sim_r):
+                        best_eval_emb, matched_prof, sim, cent, second_max = emb_tta, matched_tta, sim_t, cent_t, sec_t
+                    elif matched_raw is not None:
+                        best_eval_emb, matched_prof, sim, cent, second_max = emb, matched_raw, sim_r, cent_r, sec_r
+                    else:
+                        best_eval_emb = emb_tta if sim_t >= sim_r else emb
+                        matched_prof, sim, cent, second_max = None, max(sim_r, sim_t), max(cent_r, cent_t), max(sec_r, sec_t)
 
                 if not _is_lockable_face(best_face, scale=up_scale, min_face_px=min_face_px):
                     native_fw_u = float(best_face[2]) / max(1.0, up_scale)
@@ -1589,11 +1622,12 @@ class FaceAttendanceMatcher:
                     if (
                         native_fw_u >= min_face_px
                         and det_u >= 0.62
-                        and eye_u >= 0.14
-                        and yaw_u <= 1.2
+                        and eye_u >= 0.18
+                        and yaw_u <= 0.85
                         and dbg_sim < max(0.28, match_threshold - 0.08)
                     ):
                         st.had_face_mismatch = True
+                        st.had_face_mismatch_at = now
                         neg_tsig = extract_pose_torso_signature(raw_frame_bgr, kps_map.get(tid))
                         if neg_tsig is not None:
                             matches_emp_torso = any(
@@ -1694,12 +1728,12 @@ class FaceAttendanceMatcher:
                         strong_multihit = (
                             (st.candidate_hits >= 2 or pooled_hit_lock)
                             and native_fw >= min_face_px
-                            and det_s >= 0.54
-                            and eye_sp >= 0.16
-                            and yaw_r <= 0.90
+                            and det_s >= 0.48
+                            and eye_sp >= 0.12
+                            and yaw_r <= 1.35
                             and multi_hit_margin_ok
-                            and base_max_u >= max(0.30, match_threshold - 0.02)
-                            and base_cent_u >= max(0.26, match_threshold - 0.06)
+                            and base_max_u >= max(0.28, match_threshold - 0.03)
+                            and base_cent_u >= max(0.24, match_threshold - 0.07)
                         )
                         if strong_1hit or strong_multihit:
                             st.strong_face_verified = True
@@ -1718,6 +1752,7 @@ class FaceAttendanceMatcher:
                         and sim < max(0.26, match_threshold - 0.08)
                     ):
                         st.had_face_mismatch = True
+                        st.had_face_mismatch_at = now
                         neg_tsig = extract_pose_torso_signature(raw_frame_bgr, kps_map.get(tid))
                         if neg_tsig is not None:
                             matches_emp_torso = any(
