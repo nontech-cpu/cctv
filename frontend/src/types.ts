@@ -98,6 +98,7 @@ export interface SystemSettings {
   shift_summary_enabled: boolean;
   shift_summary_absent_minutes: number;
   pose_model_name: "yolo11n-pose" | "yolo11s-pose";
+  enable_waiter_call_alerts?: boolean;
   updated_at: string;
 }
 

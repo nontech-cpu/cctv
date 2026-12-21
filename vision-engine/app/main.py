@@ -249,6 +249,7 @@ class VisionEngineService:
             vlm_ttl_seconds=float(s.get("vlm_ttl_seconds", 12.0)),
             vlm_min_confidence=float(s.get("vlm_min_confidence", 0.55)),
             pose_model_name=str(s.get("pose_model_name", "yolo11n-pose") or "yolo11n-pose"),
+            enable_waiter_call_alerts=bool(s.get("enable_waiter_call_alerts", False)),
         )
 
         # Ensure models are loaded/exported for current pose & object resolutions

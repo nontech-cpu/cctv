@@ -140,6 +140,7 @@ def _ensure_settings_columns() -> None:
         "shift_summary_sent_date": "ALTER TABLE system_settings ADD COLUMN shift_summary_sent_date VARCHAR(16) NOT NULL DEFAULT ''",
         "shift_summary_sent_emp_ids_json": "ALTER TABLE system_settings ADD COLUMN shift_summary_sent_emp_ids_json TEXT NOT NULL DEFAULT '[]'",
         "pose_model_name": "ALTER TABLE system_settings ADD COLUMN pose_model_name VARCHAR(32) NOT NULL DEFAULT 'yolo11n-pose'",
+        "enable_waiter_call_alerts": "ALTER TABLE system_settings ADD COLUMN enable_waiter_call_alerts BOOLEAN NOT NULL DEFAULT 0",
     }
     first_vlm_upgrade = "enable_vlm_activity" not in existing
     with engine.begin() as conn:
@@ -234,7 +235,20 @@ def _ensure_settings_columns() -> None:
             )
         )
 
-        if "zones" in inspector.get_table_names():
+        # Clean up any stale restaurant CALLING_WAITER alerts in Office CCTV mode
+        if "alert_events" in inspector.get_table_names():
+            conn.execute(
+                text(
+                    "UPDATE alert_events SET status = 'RESOLVED', resolved_by = 'Office Mode' "
+                    "WHERE event_type = 'CALLING_WAITER' AND status = 'ACTIVE'"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE zones SET state = 'EMPTY', calling_since = NULL "
+                    "WHERE state = 'CALLING_WAITER'"
+                )
+            )
             zone_cols = {col["name"] for col in inspector.get_columns("zones")}
             if "clutter_since" not in zone_cols:
                 conn.execute(text("ALTER TABLE zones ADD COLUMN clutter_since DATETIME"))

@@ -126,3 +126,27 @@ def test_side_view_occluded_wrist_not_force_locked_to_laptop():
     seq = np.stack([kp] * 8, axis=0)
     res = clf.classify_sequence(seq, laptop_boxes_norm=[(0.54, 0.52, 0.66, 0.64)])
     assert res.activity_tag != "Laptop Work"
+
+
+def test_office_mode_suppresses_calling_waiter_and_unassigned_calls():
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    th = DynamicThresholds(
+        enable_vlm_activity=False,
+        enable_waiter_call_alerts=False,
+        hand_raise_hold_seconds=0.5,
+    )
+    kp = _desk_worker_kps(0.45, 0.50, 0.0)
+    # Raise one wrist clearly above head
+    kp[9] = [0.40 * 1280, 0.15 * 720, 0.95]
+    kp[7] = [0.41 * 1280, 0.32 * 720, 0.95]
+    p_box = [0.36 * 1280, 0.14 * 720, 0.54 * 1280, 0.74 * 720]
+    pose_res = _FakePoseResult(_FakeBoxes([p_box], [0.92], [0]), _FakeKeypoints([kp]))
+    det_res = _FakeDetResult([p_box], [0.92], [0])
+
+    analyzer.process_frame((720, 1280), pose_res, det_res, th, now=1.0)
+    analyzer.process_frame((720, 1280), pose_res, det_res, th, now=2.5)
+    assert analyzer.last_unassigned_calls == []
+    p = analyzer.last_overlay_persons[0]
+    assert p["action_is_call"] is False
+    assert "Calling Waiter" not in p["activity_tag"]
+    assert "Calling Waiter" not in p["action_label"]

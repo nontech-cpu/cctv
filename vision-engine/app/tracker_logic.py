@@ -230,6 +230,7 @@ class DynamicThresholds:
     vlm_ttl_seconds: float = 12.0
     vlm_min_confidence: float = 0.55
     pose_model_name: str = "yolo11n-pose"
+    enable_waiter_call_alerts: bool = True
 
 
 @dataclass
@@ -2978,14 +2979,16 @@ class CameraZoneAnalyzer:
                 self._person_phone_seconds[tid] = self._person_phone_seconds.get(tid, 0.0) + observed_dt
 
             if action_eval is not None and is_sitting:
-                person_hand_raised[tid] = (False if hist.is_staff else action_eval.is_waiter_call)
-                person_pose_sequences[tid] = (None if hist.is_staff else action_eval.pose_sequence)
-                person_action_is_call[tid] = (False if hist.is_staff else action_eval.is_waiter_call)
+                call_allowed = bool(thresholds.enable_waiter_call_alerts) and (not hist.is_staff)
+                is_call_now = bool(call_allowed and action_eval.is_waiter_call)
+                person_hand_raised[tid] = is_call_now
+                person_pose_sequences[tid] = (action_eval.pose_sequence if is_call_now else None)
+                person_action_is_call[tid] = is_call_now
                 pct = int(round(action_eval.confidence * 100))
                 tag = action_eval.activity_tag or "Sitting"
-                if hist.is_staff and tag == "Calling Waiter":
-                    tag = "Sitting"
-                    person_action_is_call[tid] = False
+                if (not call_allowed) and tag == "Calling Waiter":
+                    tag = "Stretching" if action_eval.two_hands_elevated else "Sitting"
+                    person_activity_reason[tid] = "seated gesture"
                 if on_phone_now and tag != "Calling Waiter":
                     tag = "On Phone"
                 person_activity_tag[tid] = tag
@@ -3213,10 +3216,9 @@ class CameraZoneAnalyzer:
             self._vlm_phone_streak.pop(tid, None)
         self._hires_round_robin_cursor = (self._hires_round_robin_cursor + 1) % 1024
 
-        # Un-zoned Floor Call fallback: when no table/seat zones exist on this camera yet,
-        # promote sustained hand raises to Live Alerts so alerts never silently disappear.
+        # Un-zoned Floor Call fallback (disabled in Office CCTV mode when enable_waiter_call_alerts=False)
         unassigned_calls: list[dict[str, Any]] = []
-        if not seat_zones:
+        if not seat_zones and bool(thresholds.enable_waiter_call_alerts):
             hr_reset_grace = max(1.35, min(3.5, 2.3 * observed_dt))
             for tid, _, _ in tracked_persons:
                 if person_hand_raised.get(tid, False):

@@ -1,12 +1,10 @@
 import { useState } from "react";
-import { BrowserRouter, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { BellRing, X } from "lucide-react";
 import { AttendancePage } from "./components/AttendancePage";
 import { FloorPlanDashboard } from "./components/FloorPlanDashboard";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { SystemHealthBar } from "./components/SystemHealthBar";
-import { VirtualTryOnPage } from "./components/VirtualTryOnPage";
-import { WaiterMobileView } from "./components/WaiterMobileView";
 import { ZoneCalibrator } from "./components/ZoneCalibrator";
 import { useDashboardSocket } from "./hooks/useDashboardSocket";
 
@@ -72,17 +70,7 @@ function AppShell() {
               <SettingsPanel cameras={cameras} hardware={hardware} onRefresh={refreshStatic} />
             }
           />
-          <Route
-            path="/waiter"
-            element={
-              <WaiterMobileView
-                zones={zones}
-                cameras={cameras}
-                onRefresh={refreshStatic}
-              />
-            }
-          />
-          <Route path="/try-on" element={<VirtualTryOnPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
 

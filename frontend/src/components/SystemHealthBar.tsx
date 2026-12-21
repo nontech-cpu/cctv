@@ -6,8 +6,6 @@ import {
   LayoutGrid,
   PenTool,
   Settings,
-  Shirt,
-  Smartphone,
   Users,
   Volume2,
   VolumeX,
@@ -77,19 +75,6 @@ export function SystemHealthBar({
               <NavLink to="/settings" className={navLinkClass}>
                 <Settings className="h-4 w-4" />
                 Rules &amp; Hardware
-              </NavLink>
-              <NavLink to="/waiter" className={navLinkClass}>
-                <Smartphone className="h-4 w-4" />
-                Waiter View
-                {activeAlertsCount > 0 && (
-                  <span className="ml-1 inline-flex items-center justify-center rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
-                    {activeAlertsCount}
-                  </span>
-                )}
-              </NavLink>
-              <NavLink to="/try-on" className={navLinkClass}>
-                <Shirt className="h-4 w-4" />
-                Try-On
               </NavLink>
             </nav>
           </div>

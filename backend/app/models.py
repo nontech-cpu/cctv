@@ -108,6 +108,7 @@ class SystemSettings(Base):
     shift_summary_sent_date: Mapped[str] = mapped_column(String(16), default="", nullable=False)
     shift_summary_sent_emp_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     pose_model_name: Mapped[str] = mapped_column(String(32), default="yolo11n-pose", nullable=False)
+    enable_waiter_call_alerts: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     tryon_gpu_dispatch_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 

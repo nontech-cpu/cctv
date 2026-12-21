@@ -121,7 +121,10 @@ export function useDashboardSocket(soundEnabled: boolean) {
               });
             }
             if (Array.isArray(msg.new_alerts) && msg.new_alerts.length > 0) {
-              const incoming = msg.new_alerts as AlertEvent[];
+              const incoming = (msg.new_alerts as AlertEvent[]).filter(
+                (a) => a.event_type !== "CALLING_WAITER"
+              );
+              if (incoming.length === 0) return;
               setAlerts((prev) => {
                 const existingIds = new Set(prev.map((a) => a.id));
                 const fresh = incoming.filter((a) => !existingIds.has(a.id));
@@ -143,7 +146,7 @@ export function useDashboardSocket(soundEnabled: boolean) {
                 }, 6000);
               }
               if (soundRef.current) {
-                const urgent = incoming.some((a) => a.event_type === "CALLING_WAITER");
+                const urgent = incoming.some((a) => a.severity === "critical");
                 playAlertChime(urgent);
               }
             }

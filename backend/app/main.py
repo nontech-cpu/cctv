@@ -163,6 +163,7 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
     changed_zones: list[dict] = []
     new_alerts: list[dict] = []
 
+    waiter_calls_on = bool(getattr(settings_row, "enable_waiter_call_alerts", False))
     if batch.observations:
         zone_ids = [o.zone_id for o in batch.observations]
         zones_map = {
@@ -172,6 +173,8 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
             zone = zones_map.get(obs.zone_id)
             if not zone:
                 continue
+            if not waiter_calls_on:
+                obs.hand_raise_confirmed = False
             changed, created = apply_zone_observation(db, zone, obs, settings_row, now=now)
             if changed:
                 changed_zones.append(zone_to_out(zone).model_dump(mode="json"))
@@ -200,7 +203,7 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
     if attendance_changed or periodic_attendance_sync:
         _last_attendance_push[batch.camera_id] = now_mono
 
-    if batch.unassigned_calls:
+    if batch.unassigned_calls and waiter_calls_on:
         cam = db.query(Camera).filter(Camera.id == batch.camera_id).first()
         cam_name = cam.name if cam else f"Camera {batch.camera_id}"
         for alert in process_unassigned_call_alerts(

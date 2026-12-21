@@ -6,16 +6,13 @@ import {
   Bell,
   Box,
   CheckCircle2,
-  Clock,
-  Coffee,
   Eye,
-  Hand,
   Maximize2,
   Minimize2,
   RefreshCw,
+  Smartphone,
   Sparkles,
   Users,
-  Utensils,
   Video,
   X,
 } from "lucide-react";
@@ -68,12 +65,12 @@ const STATE_STYLES: Record<
     label: "Occupied",
   },
   CALLING_WAITER: {
-    badge: "bg-rose-500/25 text-rose-200 border border-rose-500/60 animate-pulse",
+    badge: "bg-rose-500/25 text-rose-200 border border-rose-500/60",
     border: "border-rose-500 shadow-lg shadow-rose-500/10",
     bg: "bg-rose-950/30",
     fill: "rgba(244, 63, 94, 0.3)",
     stroke: "#f43f5e",
-    label: "Calling Waiter",
+    label: "Attention Alert",
   },
   UNATTENDED_ALERT: {
     badge: "bg-amber-500/20 text-amber-200 border border-amber-500/50",
@@ -81,7 +78,7 @@ const STATE_STYLES: Record<
     bg: "bg-amber-950/25",
     fill: "rgba(245, 158, 11, 0.25)",
     stroke: "#f59e0b",
-    label: "Unattended Alert",
+    label: "Desk Idle Alert",
   },
   NEEDS_CLEANING: {
     badge: "bg-sky-500/20 text-sky-200 border border-sky-500/50",
@@ -89,7 +86,7 @@ const STATE_STYLES: Record<
     bg: "bg-sky-950/25",
     fill: "rgba(14, 165, 233, 0.25)",
     stroke: "#0ea5e9",
-    label: "Needs Cleaning",
+    label: "Clutter Alert",
   },
 };
 
@@ -294,7 +291,10 @@ export function FloorPlanDashboard({
     }
   };
 
-  const activeAlerts = alerts.filter((a) => a.status === "ACTIVE");
+  const activeAlerts = alerts.filter((a) => a.status === "ACTIVE" && a.event_type !== "CALLING_WAITER");
+  const allLivePersons = Object.values(cameraMonitors).flatMap((m) => m?.persons || []);
+  const livePeopleCount = allLivePersons.length;
+  const liveOnPhoneCount = allLivePersons.filter((p) => p.on_phone).length;
   const needsCameraSetup =
     cameras.length === 0 ||
     (hardware.active_cameras === 0 && cameras.every((c) => !c.enabled || c.source === "0"));
@@ -331,11 +331,11 @@ export function FloorPlanDashboard({
         </div>
       )}
 
-      {/* Daily KPI Row */}
+      {/* Office CCTV Live KPI Row */}
       <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Occupied Zones</span>
+            <span>Occupied Desks</span>
             <Users className="h-4 w-4 text-emerald-400" />
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
@@ -349,37 +349,37 @@ export function FloorPlanDashboard({
 
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Today Hand Raises</span>
-            <Hand className="h-4 w-4 text-rose-400" />
+            <span>People Tracked</span>
+            <Users className="h-4 w-4 text-sky-400" />
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
-            {kpis.total_hand_raises}
+            {livePeopleCount}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Avg Response Time</span>
-            <Clock className="h-4 w-4 text-sky-400" />
+            <span>On Phone Now</span>
+            <Smartphone className="h-4 w-4 text-rose-400" />
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
-            {formatSeconds(kpis.avg_response_time_seconds)}
+            {liveOnPhoneCount}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Slowest Response</span>
+            <span>Active Alerts</span>
             <AlertTriangle className="h-4 w-4 text-amber-400" />
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
-            {formatSeconds(kpis.slowest_response_time_seconds)}
+            {activeAlerts.length}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Needs Cleaning</span>
+            <span>Clutter Notices</span>
             <Sparkles className="h-4 w-4 text-cyan-400" />
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
@@ -511,13 +511,13 @@ export function FloorPlanDashboard({
           {/* Zone Cards Grid */}
           {filteredZones.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-700 bg-slate-900/50 p-10 text-center">
-              <Utensils className="mx-auto h-10 w-10 text-slate-500" />
+              <Box className="mx-auto h-10 w-10 text-slate-500" />
               <h3 className="mt-3 text-base font-medium text-white">
                 No zones calibrated yet
               </h3>
               <p className="mt-1 text-sm text-slate-400">
-                Open the Interactive Polygon Zone Calibrator to draw tables or
-                office desks on your live camera snapshot.
+                Open the Interactive Polygon Zone Calibrator to draw office desks,
+                doors, or walkways on your live camera snapshot.
               </p>
               <Link
                 to="/calibrate"
@@ -562,7 +562,7 @@ export function FloorPlanDashboard({
                       <div className="mt-4 grid grid-cols-3 gap-2 text-xs text-slate-300">
                         <div className="rounded-lg bg-slate-950/60 px-2.5 py-1.5">
                           <div className="text-[10px] text-slate-500">
-                            Guests
+                            Occupants
                           </div>
                           <div className="font-semibold text-white">
                             {zone.occupant_count}
@@ -570,12 +570,10 @@ export function FloorPlanDashboard({
                         </div>
                         <div className="rounded-lg bg-slate-950/60 px-2.5 py-1.5">
                           <div className="text-[10px] text-slate-500">
-                            {zone.zone_type === "floor_display" || (zone.clutter_count ?? 0) > 0
-                              ? "Clutter / Props"
-                              : "Dishware"}
+                            Clutter / Items
                           </div>
                           <div className="flex items-center gap-1 font-semibold text-white">
-                            <Coffee className="h-3 w-3 text-amber-400" />
+                            <Box className="h-3 w-3 text-amber-400" />
                             {zone.dishware_count + (zone.clutter_count ?? 0)}
                           </div>
                         </div>
@@ -600,19 +598,9 @@ export function FloorPlanDashboard({
                         >
                           <CheckCircle2 className="h-4 w-4" />
                           {zone.state === "NEEDS_CLEANING"
-                            ? "Mark Cleaned"
-                            : "Mark Attended"}
+                            ? "Mark Cleared"
+                            : "Acknowledge"}
                         </button>
-                        {zone.state === "CALLING_WAITER" && (
-                          <button
-                            type="button"
-                            disabled={busyZoneId === zone.id}
-                            onClick={() => void handleAttend(zone.id, true)}
-                            className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
-                          >
-                            False Alarm
-                          </button>
-                        )}
                       </div>
                     )}
                   </div>
@@ -635,13 +623,15 @@ export function FloorPlanDashboard({
           </div>
 
           <div className="max-h-[620px] space-y-2.5 overflow-y-auto pr-1">
-            {alerts.length === 0 ? (
+            {alerts.filter((a) => a.event_type !== "CALLING_WAITER").length === 0 ? (
               <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-6 text-center text-sm text-slate-400">
-                No alerts recorded yet. Real-time waiter calls, unattended
-                notices, and cleaning alerts appear here.
+                No alerts recorded yet. Employee arrivals, 5+ min phone usage
+                alerts, and unattended clutter notices appear here.
               </div>
             ) : (
-              alerts.map((alert) => {
+              alerts
+                .filter((a) => a.event_type !== "CALLING_WAITER")
+                .map((alert) => {
                 const isActive = alert.status === "ACTIVE";
                 return (
                   <div
@@ -685,15 +675,6 @@ export function FloorPlanDashboard({
                       </span>
                       {isActive && (
                         <div className="flex items-center gap-1.5">
-                          {alert.event_type === "CALLING_WAITER" && alert.zone_id !== null && (
-                            <button
-                              type="button"
-                              onClick={() => void handleAttend(alert.zone_id!, true)}
-                              className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-300 hover:bg-amber-500/20"
-                            >
-                              False Alarm
-                            </button>
-                          )}
                           <button
                             type="button"
                             onClick={async () => {

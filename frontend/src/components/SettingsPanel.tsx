@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { BrainCircuit, Plus, Save, Send, Trash2, Video } from "lucide-react";
+import { Plus, Save, Send, Trash2, Video } from "lucide-react";
 import { api } from "../api";
-import type { Camera, HardwareTelemetry, RetrainActionResponse, SystemSettings } from "../types";
+import type { Camera, HardwareTelemetry, SystemSettings } from "../types";
 
 interface Props {
   cameras: Camera[];
@@ -19,8 +19,6 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
   const [newCamSource, setNewCamSource] = useState("");
   const [newCamLocation, setNewCamLocation] = useState("Main Floor");
   const [addingCam, setAddingCam] = useState(false);
-  const [retraining, setRetraining] = useState(false);
-  const [retrainResult, setRetrainResult] = useState<RetrainActionResponse | null>(null);
   const [testingTelegram, setTestingTelegram] = useState(false);
   const [detectingTelegram, setDetectingTelegram] = useState(false);
   const [previewingShift, setPreviewingShift] = useState(false);
@@ -1108,7 +1106,7 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                           className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-sky-600 focus:ring-sky-500"
                         />
                         <span>
-                          Attendance Alerts Only (Strictly block Calling Waiter / Unattended / Cleaning alerts)
+                          Attendance Alerts Only (Strictly block clutter &amp; desk idle alerts)
                         </span>
                       </label>
                       <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
@@ -1241,65 +1239,6 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                 <Save className="h-4 w-4" />
                 {saving ? "Saving..." : "Save & Sync Rules"}
               </button>
-
-              <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/70 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h4 className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                      <BrainCircuit className="h-4 w-4 text-emerald-400" />
-                      Active Learning: ONNX Action Classifier
-                    </h4>
-                    <p className="mt-0.5 text-[11px] text-slate-400">
-                      Fine-tunes models/action_classifier.onnx on anonymized Waiter
-                      &ldquo;False Alarm&rdquo; &amp; &ldquo;Mark Attended&rdquo; pose tensors.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={retraining}
-                    onClick={() => {
-                      setRetraining(true);
-                      setErrorMsg(null);
-                      void api
-                        .retrainActionModel()
-                        .then((res) => {
-                          setRetrainResult(res);
-                          setStatusMsg(
-                            `Retrained action_classifier.onnx (${(
-                              res.validation_accuracy * 100
-                            ).toFixed(1)}% val acc, ${
-                              res.feedback_negatives
-                            } false alarms, ${res.feedback_positives} verified calls).`
-                          );
-                        })
-                        .catch((err) => {
-                          setErrorMsg(
-                            err instanceof Error
-                              ? err.message
-                              : "Failed to retrain action model."
-                          );
-                        })
-                        .finally(() => setRetraining(false));
-                    }}
-                    className="rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-600/30 disabled:opacity-50"
-                  >
-                    {retraining ? "Retraining ONNX..." : "Retrain Action Model"}
-                  </button>
-                </div>
-                {retrainResult && (
-                  <div className="mt-2.5 text-[11px] text-slate-400">
-                    Samples: <strong className="text-slate-200">{retrainResult.trained_samples}</strong> •
-                    Val Accuracy:{" "}
-                    <strong className="text-emerald-300">
-                      {(retrainResult.validation_accuracy * 100).toFixed(1)}%
-                    </strong>{" "}
-                    • Vision Hot-Reloaded:{" "}
-                    <strong className="text-slate-200">
-                      {retrainResult.vision_reloaded ? "Yes" : "On Next Connect"}
-                    </strong>
-                  </div>
-                )}
-              </div>
             </>
           )}
         </form>

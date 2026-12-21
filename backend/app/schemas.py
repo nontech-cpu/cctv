@@ -106,6 +106,7 @@ class SystemSettingsBase(BaseModel):
     shift_summary_enabled: bool = True
     shift_summary_absent_minutes: float = Field(default=10.0, ge=1.0, le=120.0)
     pose_model_name: str = Field(default="yolo11n-pose", pattern="^(yolo11n-pose|yolo11s-pose)$")
+    enable_waiter_call_alerts: bool = False
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -197,6 +198,7 @@ class SystemSettingsUpdate(BaseModel):
     shift_summary_enabled: Optional[bool] = None
     shift_summary_absent_minutes: Optional[float] = Field(default=None, ge=1.0, le=120.0)
     pose_model_name: Optional[str] = Field(default=None, pattern="^(yolo11n-pose|yolo11s-pose)$")
+    enable_waiter_call_alerts: Optional[bool] = None
 
 
 class SystemSettingsOut(SystemSettingsBase):
