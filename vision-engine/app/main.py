@@ -20,7 +20,7 @@ from typing import Any, Optional
 # Apply low-latency FFmpeg RTSP options prior to importing cv2
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-    "rtsp_transport;tcp|fflags;nobuffer+discardcorrupt|flags;low_delay|max_delay;0|reorder_queue_size;0|probesize;65536|analyzeduration;100000|flush_packets;1|rw_timeout;5000000",
+    "rtsp_transport;tcp|stimeout;5000000|rw_timeout;5000000|fflags;nobuffer+discardcorrupt|flags;low_delay|max_delay;0|reorder_queue_size;0|probesize;65536|analyzeduration;100000|flush_packets;1",
 )
 
 import cv2
@@ -52,8 +52,9 @@ logging.basicConfig(
 try:
     _log_dir = Path(__file__).resolve().parents[2] / "logs"
     _log_dir.mkdir(parents=True, exist_ok=True)
+    # Use a distinct filename so Windows shell redirection (`>> logs\vision.log`) never locks rotation
     _rot = RotatingFileHandler(
-        str(_log_dir / "vision.log"),
+        str(_log_dir / "vision_events.log"),
         maxBytes=10 * 1024 * 1024,
         backupCount=5,
         encoding="utf-8",
@@ -633,10 +634,13 @@ class VisionEngineService:
                     break
 
                 now = time.monotonic()
+                stream.force_reconnect_if_stalled(
+                    stall_seconds=max(8.0, float(thresholds.live_stream_stall_seconds or 8.0))
+                )
                 if now - last_processed.get(cid, 0.0) < frame_interval:
                     continue
 
-                frame, _ = stream.get_latest_frame_ref()
+                frame, _ = stream.get_latest_frame()
                 if frame is None:
                     continue
 
@@ -1489,9 +1493,18 @@ class VisionEngineService:
                 time.sleep(0.03)
 
     def _live_stream_worker(self) -> None:
+        """Crash-proof outer supervisor for the RAM-only MJPEG live stream relay."""
+        while not self._stop_event.is_set():
+            try:
+                self._live_stream_worker_loop()
+            except Exception as exc:
+                logger.warning("Live stream worker recovered from error: %s", exc, exc_info=True)
+                time.sleep(0.15)
+
+    def _live_stream_worker_loop(self) -> None:
         """On-demand RAM-only MJPEG frame sender (0% idle CPU/network when no viewers)."""
         last_sent: dict[int, float] = {}
-        last_seq_sent: dict[int, tuple[int, bool]] = {}
+        last_seq_sent: dict[int, tuple[int, bool, bool, float]] = {}
 
         while not self._stop_event.is_set():
             with self._config_lock:
@@ -1511,77 +1524,83 @@ class VisionEngineService:
             for cid, pref in active:
                 if self._stop_event.is_set():
                     break
-                fps_cap = min(15.0, max(1.0, float(pref.get("fps", 15.0))))
-                interval = 1.0 / fps_cap
-                now = time.monotonic()
-                if now - last_sent.get(cid, 0.0) < interval:
-                    continue
+                try:
+                    fps_cap = min(15.0, max(1.0, float(pref.get("fps", 15.0))))
+                    interval = 1.0 / fps_cap
+                    now = time.monotonic()
+                    if now - last_sent.get(cid, 0.0) < interval:
+                        continue
 
-                with self._config_lock:
-                    stream = self.streams.get(cid)
-                    analyzer = self.analyzers.get(cid)
-                    live_max_dim = max(480, min(2560, int(self.thresholds.live_stream_max_dim)))
-                    live_jpeg_quality = max(50, min(98, int(self.thresholds.live_stream_jpeg_quality)))
-                    live_sharpen = bool(self.thresholds.live_stream_sharpening)
-                    low_latency_mode = bool(self.thresholds.live_stream_low_latency)
-                    show_obj_boxes = bool(self.thresholds.show_object_boxes)
-                    overlay_font_scale = float(self.thresholds.overlay_font_scale)
-                if stream is None:
-                    continue
+                    with self._config_lock:
+                        stream = self.streams.get(cid)
+                        analyzer = self.analyzers.get(cid)
+                        live_max_dim = max(480, min(2560, int(self.thresholds.live_stream_max_dim)))
+                        live_jpeg_quality = max(50, min(98, int(self.thresholds.live_stream_jpeg_quality)))
+                        live_sharpen = bool(self.thresholds.live_stream_sharpening)
+                        low_latency_mode = bool(self.thresholds.live_stream_low_latency)
+                        show_obj_boxes = bool(self.thresholds.show_object_boxes)
+                        overlay_font_scale = float(self.thresholds.overlay_font_scale)
+                        stall_sec = max(8.0, float(self.thresholds.live_stream_stall_seconds or 8.0))
+                    if stream is None:
+                        continue
 
-                frame, seq, _ = stream.get_latest_frame_info()
-                if frame is None:
-                    continue
-                need_overlay = bool(pref.get("overlay", False))
-                # Skip duplicate encoding unless frame_seq/toggle flags changed or 2s keepalive heartbeat elapsed
-                state_sig = (seq, need_overlay, show_obj_boxes, round(overlay_font_scale, 2))
-                if (
-                    last_seq_sent.get(cid) == state_sig
-                    and (now - last_sent.get(cid, 0.0)) < 2.0
-                ):
-                    continue
+                    # Force-restart hung RTSP streams immediately when live viewer is open
+                    stream.force_reconnect_if_stalled(stall_seconds=stall_sec)
+                    frame, seq, frame_ts = stream.get_latest_frame_info()
+                    if frame is None:
+                        continue
+                    need_overlay = bool(pref.get("overlay", False))
+                    frame_age = max(0.0, now - frame_ts) if frame_ts > 0.0 else 999.0
+                    state_sig = (seq, need_overlay, show_obj_boxes, round(overlay_font_scale, 2))
+                    prev_sig = last_seq_sent.get(cid)
+                    if prev_sig == state_sig:
+                        # Never emit fake heartbeats for frozen streams (allow 2s refresh ONLY while camera is genuinely live <= 3s age)
+                        if frame_age > 3.0 or (now - last_sent.get(cid, 0.0)) < 2.0:
+                            continue
 
-                did_send = True
-                last_sent[cid] = now
-                last_seq_sent[cid] = state_sig
-                preview_frame = _resize_for_inference(frame, live_max_dim)
-                # Avoid heavyweight CPU Gaussian unsharp pass above 1280p when low-latency mode is enabled
-                if live_sharpen and not (low_latency_mode and preview_frame.shape[1] > 1280):
-                    preview_frame = _sharpen_preview_frame(preview_frame)
-                out_frame = (
-                    analyzer.render_overlay_on_frame(
-                        preview_frame,
-                        show_object_boxes=show_obj_boxes,
-                        font_scale_mult=overlay_font_scale,
+                    did_send = True
+                    last_sent[cid] = now
+                    last_seq_sent[cid] = state_sig
+                    preview_frame = _resize_for_inference(frame, live_max_dim)
+                    # Avoid heavyweight CPU Gaussian unsharp pass above 1280p when low-latency mode is enabled
+                    if live_sharpen and not (low_latency_mode and preview_frame.shape[1] > 1280):
+                        preview_frame = _sharpen_preview_frame(preview_frame)
+                    out_frame = (
+                        analyzer.render_overlay_on_frame(
+                            preview_frame,
+                            show_object_boxes=show_obj_boxes,
+                            font_scale_mult=overlay_font_scale,
+                        )
+                        if (need_overlay and analyzer is not None)
+                        else preview_frame
                     )
-                    if (need_overlay and analyzer is not None)
-                    else preview_frame
-                )
-                enc_params = [
-                    int(cv2.IMWRITE_JPEG_QUALITY),
-                    max(90, live_jpeg_quality) if need_overlay else live_jpeg_quality,
-                ]
-                if need_overlay and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR") and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444"):
-                    enc_params.extend([
-                        int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR),
-                        int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444),
-                    ])
-                ok_enc, buf = cv2.imencode(".jpg", out_frame, enc_params)
-                if not ok_enc:
-                    continue
-                if low_latency_mode:
-                    self._enqueue_live_frame_bytes(cid, buf.tobytes(), overlay=need_overlay)
-                else:
-                    b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-                    self._enqueue_live_frame_message(
-                        cid,
-                        {
-                            "type": "live_frame",
-                            "camera_id": cid,
-                            "overlay": need_overlay,
-                            "jpeg_b64": b64,
-                        },
-                    )
+                    enc_params = [
+                        int(cv2.IMWRITE_JPEG_QUALITY),
+                        max(90, live_jpeg_quality) if need_overlay else live_jpeg_quality,
+                    ]
+                    if need_overlay and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR") and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444"):
+                        enc_params.extend([
+                            int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR),
+                            int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444),
+                        ])
+                    ok_enc, buf = cv2.imencode(".jpg", out_frame, enc_params)
+                    if not ok_enc:
+                        continue
+                    if low_latency_mode:
+                        self._enqueue_live_frame_bytes(cid, buf.tobytes(), overlay=need_overlay)
+                    else:
+                        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+                        self._enqueue_live_frame_message(
+                            cid,
+                            {
+                                "type": "live_frame",
+                                "camera_id": cid,
+                                "overlay": need_overlay,
+                                "jpeg_b64": b64,
+                            },
+                        )
+                except Exception as live_exc:
+                    logger.debug("Live frame render skipped for cam %d: %s", cid, live_exc)
 
             if not did_send:
                 time.sleep(0.005 if low_latency_mode else 0.02)

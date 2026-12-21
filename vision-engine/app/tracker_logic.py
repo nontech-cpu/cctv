@@ -3864,10 +3864,15 @@ class CameraZoneAnalyzer:
             out[ry1:ry2, rx1:rx2] = sprite
             return chosen
 
+        zones_snap = tuple(self.zones)
+        objs_snap = tuple(self.last_overlay_objects)
+        clutter_snap = tuple(self.last_clutter_boxes)
+        persons_snap = tuple(self.last_overlay_persons)
+
         # 1. Subtle tint ONLY on alerting zones + clean numbered Desk/Door outlines
         alert_overlay = out.copy()
         has_alert_fill = False
-        for z in self.zones:
+        for z in zones_snap:
             if len(z.points) < 3:
                 continue
             pts = np.array(
@@ -3882,7 +3887,7 @@ class CameraZoneAnalyzer:
             cv2.addWeighted(alert_overlay, 0.12, out, 0.88, 0.0, dst=out)
 
         seat_idx = 0
-        for z in self.zones:
+        for z in zones_snap:
             if len(z.points) < 3:
                 continue
             pts = np.array(
@@ -3944,7 +3949,7 @@ class CameraZoneAnalyzer:
         #    NAMED EMPLOYEE PILLS ALWAYS claim prime unobstructed space before object pills!
         obj_pill_queue: list[tuple[int, int, str, tuple[int, int, int], tuple[int, int, int], int]] = []
         if show_object_boxes:
-            for obj in self.last_overlay_objects:
+            for obj in objs_snap:
                 cat = str(obj.get("category") or "")
                 ox1, oy1, ox2, oy2 = obj["bbox_norm"]
                 x1_o = max(2, int(round(ox1 * w)))
@@ -3964,7 +3969,7 @@ class CameraZoneAnalyzer:
                     cv2.rectangle(out, (x1_o, y1_o), (x2_o, y2_o), bd_c, box_thick_norm, cv2.LINE_AA)
                     obj_pill_queue.append((x1_o, min(h - obj_font_px - 10, y2_o + 3), lbl, bg_c, bd_c, obj_font_px))
 
-        for cb in self.last_clutter_boxes:
+        for cb in clutter_snap:
             cx1 = max(2, int(round(float(cb["x1"]) * w)))
             cy1 = max(2, int(round(float(cb["y1"]) * h)))
             cx2 = min(w - 2, int(round(float(cb["x2"]) * w)))
@@ -3980,7 +3985,7 @@ class CameraZoneAnalyzer:
         # Queue: (priority_rank, y_top_px, anchor_x, anchor_y, text, bg, border, leader_target)
         # Priority 0 = named employee / call / phone (placed FIRST so behind person's name is ALWAYS readable!)
         person_draw_queue: list[tuple[int, int, int, int, str, tuple[int, int, int], tuple[int, int, int], tuple[int, int]]] = []
-        for person in self.last_overlay_persons:
+        for person in persons_snap:
             bx1, by1, bx2, by2 = person["bbox_norm"]
             is_call = bool(person.get("action_is_call", False))
             on_phone = bool(person.get("on_phone", False))

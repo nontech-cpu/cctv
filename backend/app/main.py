@@ -5,6 +5,7 @@ import csv
 import importlib.util
 import io
 import json
+import logging
 import os
 import sys
 import time
@@ -1430,12 +1431,15 @@ async def vision_websocket(websocket: WebSocket):
             msg_type = data.get("type")
 
             if msg_type == "telemetry":
-                batch = VisionTelemetryBatch.model_validate(data["payload"])
-                db = SessionLocal()
                 try:
-                    await _process_telemetry_batch(db, batch)
-                finally:
-                    db.close()
+                    batch = VisionTelemetryBatch.model_validate(data["payload"])
+                    db = SessionLocal()
+                    try:
+                        await _process_telemetry_batch(db, batch)
+                    finally:
+                        db.close()
+                except Exception as tel_exc:
+                    logging.getLogger("backend.ws").warning("Telemetry batch error (kept /ws/vision alive): %s", tel_exc)
             elif msg_type == "snapshot_response":
                 camera_id = int(data["camera_id"])
                 jpeg_b64 = data["jpeg_b64"]
@@ -1457,5 +1461,6 @@ async def vision_websocket(websocket: WebSocket):
                 await websocket.send_text(json.dumps({"type": "pong"}))
     except WebSocketDisconnect:
         await ws_manager.disconnect_vision(websocket)
-    except Exception:
+    except Exception as ws_exc:
+        logging.getLogger("backend.ws").warning("Vision WS closed: %s", ws_exc)
         await ws_manager.disconnect_vision(websocket)

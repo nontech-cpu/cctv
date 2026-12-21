@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 # Must be set before OpenCV/FFmpeg opens any RTSP stream for zero-buffer TCP playback with 5s I/O timeout
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-    "rtsp_transport;tcp|fflags;nobuffer+discardcorrupt|flags;low_delay|max_delay;0|reorder_queue_size;0|probesize;65536|analyzeduration;100000|flush_packets;1|rw_timeout;5000000",
+    "rtsp_transport;tcp|stimeout;5000000|rw_timeout;5000000|fflags;nobuffer+discardcorrupt|flags;low_delay|max_delay;0|reorder_queue_size;0|probesize;65536|analyzeduration;100000|flush_packets;1",
 )
 
 import cv2
@@ -41,28 +41,75 @@ class CameraStream:
         self._latest_timestamp: float = 0.0
         self._frame_seq: int = 0
         self._running = False
+        self._generation: int = 0
         self._thread: Optional[threading.Thread] = None
         self._connected = False
+        self._last_restart_at: float = 0.0
 
     @property
     def is_connected(self) -> bool:
         return self._connected
 
+    @property
+    def is_file_source(self) -> bool:
+        _, is_file = self._parse_source()
+        return is_file
+
     def start(self) -> None:
         if self._running:
             return
         self._running = True
+        self._generation += 1
+        gen = self._generation
         self._thread = threading.Thread(
             target=self._reader_loop,
-            name=f"cam-reader-{self.camera_id}",
+            args=(gen,),
+            name=f"cam-reader-{self.camera_id}-g{gen}",
             daemon=True,
         )
         self._thread.start()
 
     def stop(self) -> None:
         self._running = False
+        self._generation += 1
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+
+    def force_reconnect_if_stalled(self, stall_seconds: float = 8.0) -> bool:
+        """Spawn a fresh RTSP reader if the current reader hung inside FFmpeg C++ (> stall_seconds)."""
+        if not self._running or self.is_file_source:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            last_ts = self._latest_timestamp
+        if last_ts <= 0.0:
+            return False
+        age = now - last_ts
+        if age < max(4.0, float(stall_seconds)):
+            return False
+        if (now - self._last_restart_at) < max(6.0, float(stall_seconds)):
+            return False
+        self._last_restart_at = now
+        self._connected = False
+        self._generation += 1
+        gen = self._generation
+        # Reset timestamp slightly so watchdog doesn't re-trigger while FFmpeg handshake completes
+        with self._lock:
+            self._latest_timestamp = now
+        logger.warning(
+            "[%s] No new frame for %.1fs — spawning fresh RTSP reader (gen=%d)...",
+            self.name,
+            age,
+            gen,
+        )
+        self._thread = threading.Thread(
+            target=self._reader_loop,
+            args=(gen,),
+            name=f"cam-reader-{self.camera_id}-g{gen}",
+            daemon=True,
+        )
+        self._thread.start()
+        return True
 
     def set_low_latency_drain(self, enabled: bool) -> None:
         self.low_latency_drain = bool(enabled)
@@ -101,11 +148,11 @@ class CameraStream:
             return max(0.0, time.monotonic() - self._latest_timestamp)
 
     def get_latest_frame_info(self) -> tuple[Optional[np.ndarray], int, float]:
-        """Return (frame_ref, monotonic_seq, timestamp) without re-encoding duplicate frames."""
+        """Return (frame_copy, monotonic_seq, timestamp) thread-safely without buffer reuse corruption."""
         with self._lock:
             if self._latest_frame is None:
                 return None, self._frame_seq, 0.0
-            return self._latest_frame, self._frame_seq, self._latest_timestamp
+            return self._latest_frame.copy(), self._frame_seq, self._latest_timestamp
 
     def get_snapshot_jpeg(self, quality: int = 88) -> Optional[bytes]:
         """Encode the latest crisp RAM frame to JPEG bytes in memory (never written to disk)."""
@@ -135,11 +182,12 @@ class CameraStream:
         except Exception:
             pass
 
-    def _reader_loop(self) -> None:
+    def _reader_loop(self, generation: Optional[int] = None) -> None:
         backoff = 1.0
         max_backoff = 5.0
+        my_gen = self._generation if generation is None else generation
 
-        while self._running:
+        while self._running and self._generation == my_gen:
             parsed_source, is_file = self._parse_source()
             if isinstance(parsed_source, str) and parsed_source.lower().startswith("rtsp://"):
                 self._poke_rtsp_host(parsed_source)
@@ -156,7 +204,7 @@ class CameraStream:
                     backoff,
                 )
                 cap.release()
-                self._sleep_interruptible(backoff)
+                self._sleep_interruptible(backoff, my_gen)
                 backoff = min(max_backoff, backoff * 2.0)
                 continue
 
@@ -168,9 +216,8 @@ class CameraStream:
             # Throttle video-file playback to source FPS so .mp4 test loops behave naturally
             file_fps = cap.get(cv2.CAP_PROP_FPS) if is_file else 0.0
             file_delay = (1.0 / file_fps) if (is_file and file_fps and file_fps > 1.0) else 0.0
-            last_good_frame_ts = time.monotonic()
 
-            while self._running:
+            while self._running and self._generation == my_gen:
                 if not is_file and self.low_latency_drain:
                     t_grab0 = time.perf_counter()
                     ok_grab = cap.grab()
@@ -188,6 +235,9 @@ class CameraStream:
                 else:
                     ok, frame = cap.read()
 
+                if not self._running or self._generation != my_gen:
+                    break
+
                 if not ok or frame is None:
                     if is_file:
                         # Loop .mp4 test videos seamlessly
@@ -195,33 +245,30 @@ class CameraStream:
                         ok, frame = cap.read()
                         if ok and frame is not None:
                             with self._lock:
-                                self._latest_frame = frame
-                                self._latest_timestamp = time.monotonic()
-                                self._frame_seq += 1
+                                if self._generation == my_gen:
+                                    self._latest_frame = frame
+                                    self._latest_timestamp = time.monotonic()
+                                    self._frame_seq += 1
                             continue
                     self._connected = False
                     logger.warning("[%s] Stream dropped. Reconnecting...", self.name)
                     break
 
                 with self._lock:
-                    self._latest_frame = frame
-                    self._latest_timestamp = time.monotonic()
-                    self._frame_seq += 1
-                last_good_frame_ts = time.monotonic()
+                    if self._generation == my_gen:
+                        self._latest_frame = frame
+                        self._latest_timestamp = time.monotonic()
+                        self._frame_seq += 1
 
                 if file_delay > 0:
                     time.sleep(file_delay)
-                elif not is_file and (time.monotonic() - last_good_frame_ts) > 12.0:
-                    logger.warning("[%s] Frame stall >12s; forcing RTSP reconnect.", self.name)
-                    self._connected = False
-                    break
 
             cap.release()
-            if self._running:
-                self._sleep_interruptible(backoff)
+            if self._running and self._generation == my_gen:
+                self._sleep_interruptible(backoff, my_gen)
                 backoff = min(max_backoff, backoff * 2.0)
 
-    def _sleep_interruptible(self, seconds: float) -> None:
+    def _sleep_interruptible(self, seconds: float, generation: Optional[int] = None) -> None:
         end = time.monotonic() + seconds
-        while self._running and time.monotonic() < end:
+        while self._running and (generation is None or self._generation == generation) and time.monotonic() < end:
             time.sleep(min(0.25, max(0.01, end - time.monotonic())))
