@@ -49,25 +49,22 @@ CANONICAL_ACTIVITIES: tuple[str, ...] = (
 
 VLM_ACTIVITY_PROMPT = (
     "You are an office CCTV behavioral analyst. Look closely at the main person in this cropped camera view "
-    "(pay special attention to their hands, gaze direction, smartphone, laptop, nearby coworkers, and desk surface).\n"
-    "Determine what the person is ACTUALLY doing right now:\n"
-    "- If they are CLEARLY holding or looking at a visible smartphone (even if a laptop is open on the desk), choose \"Using Phone\".\n"
-    "- If they clearly hold a smartphone to their ear, choose \"On Phone Call\".\n"
+    "(pay special attention to their hands, gaze direction, smartphone, laptop, mug/bottle, notebook, nearby coworkers, and desk surface).\n"
+    "Describe what the person is ACTUALLY doing right now in a SHORT 2-3 word label (open vocabulary — e.g. "
+    "\"Laptop Work\", \"Using Phone\", \"On Phone Call\", \"Writing Notes\", \"Drinking Tea\", \"Talking\", "
+    "\"Fixing Glasses\", \"Resting\", \"Walking\", \"Standing\", \"Sitting\", or any other real action you see).\n"
+    "Set \"using_phone\": true ONLY if they are CLEARLY holding/looking at a visible smartphone or holding a phone to their ear.\n"
     "- IMPORTANT: Resting a hand under the chin, cheek, jaw, or head while looking at an open laptop or notebook "
-    "(with NO clearly visible phone in hand) is \"Working on Laptop\" or \"Reading / Writing\", NOT \"Using Phone\"!\n"
+    "(with NO clearly visible phone in hand) is \"Laptop Work\" (using_phone: false), NOT \"Using Phone\"!\n"
     "- Back/side view cues (when the person's face is turned away or partially hidden):\n"
-    "  * Hunched/centered toward an open laptop or monitor with arms angled forward to desk -> \"Working on Laptop\".\n"
-    "  * Elbow flared sideways with hand tucked behind ear/cheek -> \"On Phone Call\".\n"
+    "  * Hunched/centered toward an open laptop or monitor with arms angled forward to desk -> \"Laptop Work\".\n"
+    "  * Elbow flared sideways with hand tucked behind ear/cheek -> \"On Phone Call\" (using_phone: true).\n"
     "  * Head tilted down with shoulders rounded inward and elbows tucked toward lap/chest (no hands on keyboard) -> \"Using Phone\".\n"
     "  * Head turned toward a neighboring coworker -> \"Talking\".\n"
-    "- If hands are typing/using mouse or one hand rests near an open laptop screen/keyboard, choose \"Working on Laptop\".\n"
-    "- If they are speaking/listening face-to-face with a coworker, choose \"Talking\".\n"
-    "- Other allowed activities: \"Reading / Writing\", \"Eating / Drinking\", \"Grooming\", \"Resting / Sleeping\", "
-    "\"Walking\", \"Standing\", \"Sitting\".\n"
     "Also set \"desk_clutter_clothes\" to true ONLY if unworn/folded/scattered clothes or garments are lying on a desk, "
     "table, or floor (NOT clothes being worn by people).\n"
     "Reply ONLY with valid JSON: "
-    "{\"activity\":\"...\",\"detail\":\"short 3-6 word summary\",\"confidence\":0.0,\"desk_clutter_clothes\":false}"
+    "{\"activity\":\"...\",\"using_phone\":false,\"detail\":\"short 3-6 word summary\",\"confidence\":0.0,\"desk_clutter_clothes\":false}"
 )
 
 
@@ -167,6 +164,32 @@ def normalize_vlm_activity(raw_label: str) -> str:
     return "Sitting"
 
 
+def clean_open_vocab_activity(raw_label: str) -> str:
+    """Keep ANY concise real-world action the VLM sees (no rigid whitelist), neatly formatted <= 28 chars."""
+    s = re.sub(r"[^a-zA-Z0-9 /&+-]+", " ", str(raw_label or "")).strip()
+    s = re.sub(r"\s+", " ", s)
+    if not s:
+        return "Sitting"
+    low = s.lower()
+    # Clean concise aliases for common canonical UI labels
+    if low in {"working on laptop", "typing on laptop", "laptop work", "using laptop"}:
+        return "Laptop Work"
+    if low in {"working on monitor", "working on computer", "monitor work"}:
+        return "Monitor Work"
+    if low in {"reading / writing", "reading/writing", "writing notes", "reading book"}:
+        return s.title()[:28] if low in {"writing notes", "reading book"} else "Reading/Writing"
+    if low in {"eating / drinking", "eating/drinking"}:
+        return "Eating/Drinking"
+    if low in {"resting / sleeping", "resting/sleeping"}:
+        return "Resting"
+    if low in {"using phone", "on phone call", "on phone", "phone call"}:
+        return "On Phone"
+    # Preserve arbitrary real-world open-vocabulary actions (e.g. "Drinking Tea", "Fixing Glasses", "Stretching")
+    words = s.split(" ")[:3]
+    out = " ".join(w.capitalize() if not w.isupper() else w for w in words).strip()
+    return out[:28] if out else "Sitting"
+
+
 def parse_vlm_activity_json(raw_text: str) -> Optional[dict[str, Any]]:
     """Parse structured VLM JSON output safely even when wrapped in markdown fences or extra prose."""
     txt = str(raw_text or "").strip()
@@ -196,12 +219,21 @@ def parse_vlm_activity_json(raw_text: str) -> Optional[dict[str, Any]]:
         act = normalize_vlm_activity(txt)
         return {
             "activity": act,
+            "open_activity": clean_open_vocab_activity(act),
+            "using_phone": act in {"Using Phone", "On Phone Call"},
             "detail": txt[:72],
             "confidence": 0.62,
             "desk_clutter_clothes": ("clutter" in txt.lower() and "cloth" in txt.lower() and "true" in txt.lower()),
         }
 
-    act = normalize_vlm_activity(str(parsed.get("activity") or parsed.get("action") or ""))
+    raw_act_str = str(parsed.get("activity") or parsed.get("action") or "").strip()
+    act = normalize_vlm_activity(raw_act_str)
+    open_act = clean_open_vocab_activity(raw_act_str or act)
+    if "using_phone" in parsed:
+        up_raw = parsed.get("using_phone")
+        using_phone = up_raw.strip().lower() in {"true", "yes", "1"} if isinstance(up_raw, str) else bool(up_raw)
+    else:
+        using_phone = act in {"Using Phone", "On Phone Call"}
     detail = re.sub(r"\s+", " ", str(parsed.get("detail") or parsed.get("reason") or "")).strip()[:80]
     try:
         conf = float(parsed.get("confidence", 0.78))
@@ -215,6 +247,8 @@ def parse_vlm_activity_json(raw_text: str) -> Optional[dict[str, Any]]:
         clutter_bool = bool(clutter_val)
     return {
         "activity": act,
+        "open_activity": open_act,
+        "using_phone": using_phone,
         "detail": detail,
         "confidence": conf,
         "desk_clutter_clothes": clutter_bool,
@@ -233,6 +267,44 @@ class VLMActivityEngine:
         self._loaded_model_id: str = ""
         self._load_failed_until: float = 0.0
         self._last_error: str = ""
+        self._last_ok_at: float = 0.0
+
+    def local_model_dir(self, model_id: str = DEFAULT_LOCAL_VLM_MODEL) -> Path:
+        safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", (model_id or DEFAULT_LOCAL_VLM_MODEL).strip())
+        return self.model_cache_dir / "vlm" / safe_slug
+
+    def is_local_model_cached(self, model_id: str = DEFAULT_LOCAL_VLM_MODEL) -> bool:
+        local_dir = self.local_model_dir(model_id)
+        if not local_dir.exists():
+            return False
+        return any(local_dir.glob("*.xml")) or any(local_dir.glob("openvino_*.xml"))
+
+    def get_status(self, cfg: Optional[VLMConfig] = None) -> dict[str, Any]:
+        """Return live VLM health summary for telemetry & UI status badge."""
+        backend = (cfg.backend if cfg else "openvino_local").strip().lower()
+        enabled = bool(cfg.enabled) if cfg else True
+        model_id = (cfg.model_id if cfg else DEFAULT_LOCAL_VLM_MODEL).strip()
+        if not enabled or backend == "off":
+            return {"state": "off", "detail": "VLM disabled (pose/RF-DETR fallback)", "model": model_id}
+        if backend == "openai_compatible":
+            has_url = bool((cfg.api_base_url if cfg else "").strip())
+            if not has_url:
+                return {"state": "missing", "detail": "API Base URL not configured", "model": model_id}
+            if self._last_error:
+                return {"state": "error", "detail": self._last_error[:90], "model": model_id}
+            return {"state": "ready", "detail": f"API Active ({model_id})", "model": model_id}
+        # openvino_local
+        if self._ov_pipe is not None and self._loaded_model_id == model_id:
+            return {"state": "ready", "detail": f"Local OpenVINO VLM Active ({model_id})", "model": model_id}
+        if self.is_local_model_cached(model_id):
+            if self._last_error:
+                return {"state": "error", "detail": f"Cached but failed load: {self._last_error[:70]}", "model": model_id}
+            return {"state": "loading", "detail": f"Cached — warming up {model_id}", "model": model_id}
+        return {
+            "state": "missing",
+            "detail": "Not downloaded yet — run setup_local_vlm.bat (~2.5 GB once)",
+            "model": model_id,
+        }
 
     def _ensure_openvino_pipeline(self, model_id: str) -> Any:
         now = time.monotonic()
@@ -384,7 +456,12 @@ class VLMActivityEngine:
             return None
         backend = (cfg.backend or "openvino_local").strip().lower()
         if backend == "openai_compatible":
-            return self._infer_openai_compatible(crop_rgb, cfg, scene_context=scene_context)
-        if backend == "openvino_local":
-            return self._infer_openvino_local(crop_rgb, cfg, scene_context=scene_context)
-        return None
+            out = self._infer_openai_compatible(crop_rgb, cfg, scene_context=scene_context)
+        elif backend == "openvino_local":
+            out = self._infer_openvino_local(crop_rgb, cfg, scene_context=scene_context)
+        else:
+            out = None
+        if out is not None:
+            self._last_ok_at = time.monotonic()
+            self._last_error = ""
+        return out

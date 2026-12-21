@@ -3054,10 +3054,10 @@ class CameraZoneAnalyzer:
                     cur_tag == "Walking" and person_travel_span.get(tid, 0.0) >= 0.08
                 ):
                     continue
-                v_act_raw = str(verdict.get("activity") or "").strip()
+                v_act_raw = str(verdict.get("open_activity") or verdict.get("activity") or "").strip()
                 if v_act_raw:
                     v_act_canon = _vlm_to_canonical.get(v_act_raw.lower(), v_act_raw)
-                    is_vlm_phone = v_act_canon == "On Phone"
+                    is_vlm_phone = bool(verdict.get("using_phone", v_act_canon == "On Phone")) or v_act_canon == "On Phone"
                     prev_ts_s, prev_streak = self._vlm_phone_streak.get(tid, (-1e9, 0))
                     if abs(verdict_ts - prev_ts_s) > 1e-4:
                         vlm_streak = (prev_streak + 1) if is_vlm_phone else 0
@@ -3952,7 +3952,7 @@ class CameraZoneAnalyzer:
                 short_lbl = f"{who}  •  CALLING WAITER"
             elif on_phone or act_tag == "On Phone":
                 short_lbl = f"{who}  •  ON PHONE"
-            elif act_tag in {"Laptop Work", "Monitor Work", "Reading/Writing", "Eating/Drinking", "Talking", "Walking", "Grooming", "Resting"}:
+            elif act_tag and act_tag not in {"Sitting", "Empty", "Walkway"}:
                 short_lbl = f"{who}  •  {act_tag}"
             elif person["is_staff"]:
                 short_lbl = f"{who}  •  Staff"

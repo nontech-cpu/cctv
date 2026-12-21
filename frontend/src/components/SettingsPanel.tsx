@@ -1,14 +1,15 @@
 import { useEffect, useState } from "react";
 import { BrainCircuit, Plus, Save, Send, Trash2, Video } from "lucide-react";
 import { api } from "../api";
-import type { Camera, RetrainActionResponse, SystemSettings } from "../types";
+import type { Camera, HardwareTelemetry, RetrainActionResponse, SystemSettings } from "../types";
 
 interface Props {
   cameras: Camera[];
+  hardware?: HardwareTelemetry | null;
   onRefresh: () => Promise<void>;
 }
 
-export function SettingsPanel({ cameras, onRefresh }: Props) {
+export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
   const [form, setForm] = useState<SystemSettings | null>(null);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -801,8 +802,23 @@ export function SettingsPanel({ cameras, onRefresh }: Props) {
                           Semantic VLM Activity Engine (Async Zero-Lag Behavior Intelligence)
                         </span>
                         <span className="block text-[11px] text-slate-400">
-                          Accurately distinguishes Using Phone in front of open Laptop, Talking, Working, Eating &amp; Desk Clothes Clutter without hardcoded rules.
+                          Open-vocabulary real-world action understanding (zero hardcoded activity list).
                         </span>
+                        {hardware?.vlm_state && (
+                          <span
+                            className={`mt-1 inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                              hardware.vlm_state === "ready"
+                                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                : hardware.vlm_state === "loading"
+                                ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                                : hardware.vlm_state === "error" || hardware.vlm_state === "missing"
+                                ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                                : "border-slate-600/40 bg-slate-800/60 text-slate-300"
+                            }`}
+                          >
+                            {hardware.vlm_detail || `VLM: ${hardware.vlm_state}`}
+                          </span>
+                        )}
                       </label>
                     </div>
 

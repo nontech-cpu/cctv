@@ -326,6 +326,8 @@ class HardwareTelemetryPayload(BaseModel):
     staff_tracks_active: int = 0
     imgsz: int = 640
     threads_capped_to: int = 1
+    vlm_state: str = "off"
+    vlm_detail: str = ""
     timestamp: Optional[datetime] = None
 
 

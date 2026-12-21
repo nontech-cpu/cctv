@@ -467,3 +467,54 @@ def test_vlm_chin_rest_at_laptop_does_not_fake_using_phone():
     assert analyzer.last_overlay_persons[0]["activity_tag"] == "On Phone"
 
 
+def test_open_vocab_vlm_activity_passes_through_without_whitelist():
+    """Verify arbitrary open-vocabulary VLM actions (e.g. 'Drinking Tea', 'Fixing Glasses') render with no whitelist."""
+    from app.vlm_activity import clean_open_vocab_activity, parse_vlm_activity_json
+
+    assert clean_open_vocab_activity("drinking tea") == "Drinking Tea"
+    assert clean_open_vocab_activity("fixing glasses") == "Fixing Glasses"
+    assert clean_open_vocab_activity("typing on laptop") == "Laptop Work"
+
+    parsed = parse_vlm_activity_json(
+        '{"activity": "Drinking Tea", "using_phone": false, "detail": "holding ceramic mug", "confidence": 0.89, "desk_clutter_clothes": false}'
+    )
+    assert parsed is not None
+    assert parsed["open_activity"] == "Drinking Tea"
+    assert parsed["using_phone"] is False
+
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    thresholds = DynamicThresholds(enable_vlm_activity=True, vlm_ttl_seconds=12.0, vlm_min_confidence=0.55)
+    det_res = _CompatResult(
+        _CompatBoxes(
+            xyxy=np.array([[180, 120, 360, 420]], dtype=np.float32),
+            conf=np.array([0.92], dtype=np.float32),
+            cls=np.array([0.0], dtype=np.float32),
+        )
+    )
+    analyzer.process_frame(frame_shape=(480, 640), pose_result=None, detect_result=det_res, thresholds=thresholds, now=10.0)
+    tid = int(analyzer.last_overlay_persons[0]["tid"])
+    analyzer.process_frame(
+        frame_shape=(480, 640),
+        pose_result=None,
+        detect_result=det_res,
+        thresholds=thresholds,
+        now=11.0,
+        vlm_activities={tid: {**parsed, "updated_at": 10.8}},
+    )
+    assert analyzer.last_overlay_persons[0]["activity_tag"] == "Drinking Tea"
+    assert analyzer.last_overlay_persons[0]["on_phone"] is False
+
+    canvas = np.full((480, 640, 3), 200, dtype=np.uint8)
+    analyzer.render_overlay_on_frame(canvas, show_object_boxes=False)
+    assert any("Drinking Tea" in lbl for lbl, _ in analyzer.last_placed_person_pills)
+
+
+def test_vlm_status_reports_missing_when_not_cached(tmp_path):
+    """Verify VLMActivityEngine.get_status reports 'missing' honestly when local IR is not downloaded yet."""
+    eng = VLMActivityEngine(model_cache_dir=tmp_path)
+    st = eng.get_status(VLMConfig(enabled=True, backend="openvino_local"))
+    assert st["state"] == "missing"
+    assert "setup_local_vlm.bat" in st["detail"]
+
+
+

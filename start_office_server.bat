@@ -76,6 +76,12 @@ if not exist "frontend\node_modules" (
 
 if not exist "logs" mkdir "logs"
 
+:: Auto-kick off one-time local Qwen2.5-VL-3B OpenVINO download in background if not yet cached
+if not exist "vision-engine\models\vlm\llmware_Qwen2.5-VL-3B-Instruct-ov-int4\*.xml" (
+    echo [Setup] Starting one-time local Qwen2.5-VL-3B download in background (logs\vlm_download.log^)...
+    start "VisionOps VLM One-Time Download" /min cmd /c call "%~dp0.venv\Scripts\python.exe" "%~dp0vision-engine\scripts\download_vlm_model.py" --threads 2 ^>^> "%~dp0logs\vlm_download.log" 2^>^&1
+)
+
 echo [Launch] Starting auto-restarting Backend (port 8000) minimized...
 start "VisionOps Office Backend" /min cmd /c call "%~f0" --worker-backend
 

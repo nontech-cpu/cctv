@@ -1336,6 +1336,16 @@ class VisionEngineService:
                     staff_tracks_active=staff_active,
                     imgsz=thresholds.inference_imgsz,
                 )
+                vlm_st = self.vlm_engine.get_status(
+                    VLMConfig(
+                        enabled=bool(thresholds.enable_vlm_activity),
+                        backend=str(thresholds.vlm_backend or "openvino_local"),
+                        model_id=str(thresholds.vlm_model_id or DEFAULT_LOCAL_VLM_MODEL),
+                        api_base_url=str(thresholds.vlm_api_base_url or ""),
+                    )
+                )
+                hw["vlm_state"] = str(vlm_st.get("state") or "off")
+                hw["vlm_detail"] = str(vlm_st.get("detail") or "")
 
                 monitor_summary = None
                 if (now_proc - last_monitor_push.get(cid, 0.0)) >= 0.9:

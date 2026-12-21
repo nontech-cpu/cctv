@@ -69,7 +69,7 @@ function AppShell() {
           <Route
             path="/settings"
             element={
-              <SettingsPanel cameras={cameras} onRefresh={refreshStatic} />
+              <SettingsPanel cameras={cameras} hardware={hardware} onRefresh={refreshStatic} />
             }
           />
           <Route

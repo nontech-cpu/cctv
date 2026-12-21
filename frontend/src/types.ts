@@ -214,6 +214,8 @@ export interface HardwareTelemetry {
   staff_tracks_active: number;
   imgsz: number;
   threads_capped_to: number;
+  vlm_state?: string;
+  vlm_detail?: string;
   timestamp: string | null;
 }
 
