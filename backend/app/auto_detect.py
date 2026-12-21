@@ -451,7 +451,7 @@ def cluster_furniture_to_zones(
             zone = AutoDetectedZoneOut(
                 temp_id=uuid.uuid4().hex[:10],
                 name="",
-                zone_type="table",
+                zone_type="desk",
                 points=pts,
                 source_class=src_label,
                 chair_count=1,
@@ -506,9 +506,9 @@ def cluster_furniture_to_zones(
                 AutoDetectedZoneOut(
                     temp_id=uuid.uuid4().hex[:10],
                     name="",
-                    zone_type="table",
+                    zone_type="desk",
                     points=pts,
-                    source_class=tbl.source_label or "dining table",
+                    source_class=tbl.source_label or "office desk",
                     chair_count=len(grouped_seats),
                     confidence=round(avg_conf, 3),
                 ),
@@ -562,7 +562,7 @@ def cluster_furniture_to_zones(
         cx = (mx1 + mx2) * 0.5
         cy = (my1 + my2) * 0.5
         has_inferred = any(b.source_label == "inferred seated guest" for b in cluster)
-        src_desc = "inferred table (seated + chairs)" if has_inferred else "inferred table (chair cluster)"
+        src_desc = "inferred desk (seated + chairs)" if has_inferred else "inferred desk (chair cluster)"
         sortable_tables.append(
             (
                 cx,
@@ -570,7 +570,7 @@ def cluster_furniture_to_zones(
                 AutoDetectedZoneOut(
                     temp_id=uuid.uuid4().hex[:10],
                     name="",
-                    zone_type="table",
+                    zone_type="desk",
                     points=pts,
                     source_class=src_desc,
                     chair_count=len(cluster),
@@ -581,7 +581,7 @@ def cluster_furniture_to_zones(
 
     ordered_tables = _sort_zones_reading_order(sortable_tables)
     for idx, z in enumerate(ordered_tables, start=1):
-        z.name = f"Table {idx}"
+        z.name = f"Desk {idx}"
     return ordered_tables, len(tables), len(all_seats)
 
 
@@ -842,11 +842,11 @@ def select_best_snap_candidate(
         src_lbl = "Magic Snap (smart box)"
         conf = 0.35
 
-    prefix = "Seat" if mode == "individual_chairs" else "Table"
+    prefix = "Seat" if mode == "individual_chairs" else "Desk"
     return AutoDetectedZoneOut(
         temp_id=f"snap-{uuid.uuid4().hex[:8]}",
         name=prefix,
-        zone_type="table",
+        zone_type="desk",
         points=pts,
         source_class=src_lbl,
         chair_count=1 if mode == "individual_chairs" else 0,

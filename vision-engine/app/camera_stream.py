@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import sys
 import threading
 import time
 from typing import Optional, Union
@@ -31,11 +32,17 @@ class CameraStream:
         source: str,
         name: str = "",
         low_latency_drain: bool = True,
+        max_width: int = 1280,
+        max_height: int = 720,
+        target_capture_fps: float = 0.0,
     ) -> None:
         self.camera_id = camera_id
         self.source = source.strip()
         self.name = name or f"Camera {camera_id}"
         self.low_latency_drain = bool(low_latency_drain)
+        self.max_width = max(320, int(max_width or 1280))
+        self.max_height = max(240, int(max_height or 720))
+        self.target_capture_fps = max(0.0, float(target_capture_fps or 0.0))
         self._lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_timestamp: float = 0.0
@@ -45,6 +52,53 @@ class CameraStream:
         self._thread: Optional[threading.Thread] = None
         self._connected = False
         self._last_restart_at: float = 0.0
+        self._reconnect_count: int = 0
+        self._last_error: str = ""
+        self._capture_width: int = 0
+        self._capture_height: int = 0
+        self._measured_fps: float = 0.0
+        self._fps_window_t0: float = time.monotonic()
+        self._fps_window_frames: int = 0
+
+    def update_capture_profile(
+        self,
+        max_width: int,
+        max_height: int,
+        target_capture_fps: float = 0.0,
+    ) -> None:
+        self.max_width = max(320, int(max_width or 1280))
+        self.max_height = max(240, int(max_height or 720))
+        self.target_capture_fps = max(0.0, float(target_capture_fps or 0.0))
+
+    def _fit_frame_budget(self, frame: np.ndarray) -> np.ndarray:
+        """Downscale oversized RTSP/4K frames in RAM to the host PC resolution cap."""
+        if frame is None or frame.size == 0:
+            return frame
+        fh, fw = frame.shape[:2]
+        self._capture_width = int(fw)
+        self._capture_height = int(fh)
+        if fw <= self.max_width and fh <= self.max_height:
+            return frame
+        scale = min(self.max_width / float(fw), self.max_height / float(fh))
+        if scale >= 0.99:
+            return frame
+        nw = max(2, int(round(fw * scale)))
+        nh = max(2, int(round(fh * scale)))
+        return cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
+
+    def get_health_snapshot(self) -> dict:
+        with self._lock:
+            age = round(max(0.0, time.monotonic() - self._latest_timestamp), 1) if self._latest_timestamp > 0 else -1.0
+        return {
+            "camera_id": self.camera_id,
+            "name": self.name,
+            "connected": bool(self._connected),
+            "reconnect_count": int(self._reconnect_count),
+            "last_error": self._last_error,
+            "capture_res": f"{self._capture_width}x{self._capture_height}" if self._capture_width > 0 else "",
+            "measured_fps": round(self._measured_fps, 1),
+            "last_frame_age_s": age,
+        }
 
     @property
     def is_connected(self) -> bool:
@@ -192,11 +246,19 @@ class CameraStream:
             if isinstance(parsed_source, str) and parsed_source.lower().startswith("rtsp://"):
                 self._poke_rtsp_host(parsed_source)
                 cap = cv2.VideoCapture(parsed_source, cv2.CAP_FFMPEG)
+            elif isinstance(parsed_source, int) and sys.platform == "win32":
+                # DirectShow prevents Windows Media Foundation (CAP_MSMF) DXGI GPU flicker & hangs on laptops
+                cap = cv2.VideoCapture(parsed_source, cv2.CAP_DSHOW)
+                if not cap.isOpened():
+                    cap.release()
+                    cap = cv2.VideoCapture(parsed_source)
             else:
                 cap = cv2.VideoCapture(parsed_source)
 
             if not cap.isOpened():
                 self._connected = False
+                self._reconnect_count += 1
+                self._last_error = f"Unable to open camera source ({self.source[:48]})"
                 logger.warning(
                     "[%s] Unable to open source '%s'. Retrying in %.1fs...",
                     self.name,
@@ -209,16 +271,28 @@ class CameraStream:
                 continue
 
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if isinstance(parsed_source, int):
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.max_width))
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.max_height))
+                if self.target_capture_fps > 0.0:
+                    cap.set(cv2.CAP_PROP_FPS, float(self.target_capture_fps))
             self._connected = True
+            self._last_error = ""
             backoff = 1.0
-            logger.info("[%s] Connected to video source '%s'", self.name, self.source)
+            logger.info(
+                "[%s] Connected to video source '%s' (cap=%dx%d)",
+                self.name,
+                self.source,
+                self.max_width,
+                self.max_height,
+            )
 
             # Throttle video-file playback to source FPS so .mp4 test loops behave naturally
             file_fps = cap.get(cv2.CAP_PROP_FPS) if is_file else 0.0
             file_delay = (1.0 / file_fps) if (is_file and file_fps and file_fps > 1.0) else 0.0
 
             while self._running and self._generation == my_gen:
-                if not is_file and self.low_latency_drain:
+                if (not is_file) and (not isinstance(parsed_source, int)) and self.low_latency_drain:
                     t_grab0 = time.perf_counter()
                     ok_grab = cap.grab()
                     grab_elapsed = time.perf_counter() - t_grab0
@@ -244,24 +318,42 @@ class CameraStream:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                         ok, frame = cap.read()
                         if ok and frame is not None:
+                            fitted = self._fit_frame_budget(frame)
                             with self._lock:
                                 if self._generation == my_gen:
-                                    self._latest_frame = frame
+                                    self._latest_frame = fitted
                                     self._latest_timestamp = time.monotonic()
                                     self._frame_seq += 1
                             continue
                     self._connected = False
+                    self._reconnect_count += 1
+                    self._last_error = "Stream dropped / frame timeout"
                     logger.warning("[%s] Stream dropped. Reconnecting...", self.name)
                     break
 
+                fitted = self._fit_frame_budget(frame)
+                now_m = time.monotonic()
+                self._fps_window_frames += 1
+                dt_win = now_m - self._fps_window_t0
+                if dt_win >= 2.0:
+                    self._measured_fps = self._fps_window_frames / dt_win
+                    self._fps_window_frames = 0
+                    self._fps_window_t0 = now_m
+
                 with self._lock:
                     if self._generation == my_gen:
-                        self._latest_frame = frame
-                        self._latest_timestamp = time.monotonic()
+                        self._latest_frame = fitted
+                        self._latest_timestamp = now_m
                         self._frame_seq += 1
 
                 if file_delay > 0:
                     time.sleep(file_delay)
+                elif (not is_file) and self.target_capture_fps > 0.0:
+                    # Pace capture read slightly on high-FPS local/RTSP sources if client PC budget is capped
+                    min_interval = 1.0 / max(1.0, self.target_capture_fps * 1.25)
+                    elapsed_since_read = time.monotonic() - now_m
+                    if elapsed_since_read < min_interval:
+                        time.sleep(min(0.05, min_interval - elapsed_since_read))
 
             cap.release()
             if self._running and self._generation == my_gen:

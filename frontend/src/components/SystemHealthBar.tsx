@@ -31,6 +31,9 @@ export function SystemHealthBar({
 }: Props) {
   const isCuda = hardware.backend === "pytorch_cuda";
   const isOpenVino = hardware.backend === "openvino";
+  const tierLabel = (hardware.hardware_tier || "").toUpperCase();
+  const disconnectedCams = (hardware.camera_health || []).filter((c) => !c.connected);
+  const firstCamRes = (hardware.camera_health || []).find((c) => c.capture_res)?.capture_res;
 
   const navLinkClass = ({ isActive }: { isActive: boolean }) =>
     `flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
@@ -93,15 +96,45 @@ export function SystemHealthBar({
             >
               <Cpu className="h-3.5 w-3.5" />
               <span>{hardware.device_label}</span>
+              {tierLabel && tierLabel !== "AUTO" && (
+                <span className="rounded bg-slate-950/60 px-1.5 py-0.5 text-[10px] font-semibold">
+                  {tierLabel.replace("_", " ")}
+                </span>
+              )}
             </div>
 
-            <div className="flex items-center gap-2 rounded-full border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-slate-300">
+            {disconnectedCams.length > 0 && (
+              <div
+                className="flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-rose-300"
+                title={disconnectedCams.map((c) => `${c.name}: ${c.last_error || "Reconnecting"}`).join(" | ")}
+              >
+                <WifiOff className="h-3.5 w-3.5" />
+                <span>{disconnectedCams.length} Cam Offline</span>
+              </div>
+            )}
+
+            <div
+              className="flex items-center gap-2 rounded-full border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-slate-300"
+              title={
+                hardware.recommended_capture_res
+                  ? `Recommended PC Cap: ${hardware.recommended_capture_res} @ ${hardware.recommended_fps ?? "-"} FPS`
+                  : undefined
+              }
+            >
               <Activity className="h-3.5 w-3.5 text-indigo-400" />
               <span>{hardware.fps.toFixed(1)} FPS</span>
               <span className="text-slate-600">|</span>
               <span>{hardware.inference_latency_ms.toFixed(0)} ms</span>
+              {firstCamRes && (
+                <>
+                  <span className="hidden md:inline text-slate-600">|</span>
+                  <span className="hidden md:inline text-slate-400">{firstCamRes}</span>
+                </>
+              )}
               <span className="text-slate-600">|</span>
               <span>CPU {hardware.cpu_percent.toFixed(0)}%</span>
+              <span className="text-slate-600">|</span>
+              <span>RAM {hardware.memory_percent.toFixed(0)}%</span>
               {hardware.gpu_memory_mb !== null && (
                 <>
                   <span className="text-slate-600">|</span>

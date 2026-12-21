@@ -1,6 +1,7 @@
 """SQLAlchemy database engine and session management (SQLite or PostgreSQL)."""
 
 from collections.abc import Generator
+import os
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -11,9 +12,61 @@ class Base(DeclarativeBase):
     """Declarative base for ORM models."""
 
 
+def _migrate_legacy_sqlite_if_needed(repo_root, target_db) -> bool:
+    """One-time safe copy from legacy backend/cctv_monitor.db so Office PC updates keep all employees & doors."""
+    import shutil
+    import sqlite3
+
+    legacy_db = repo_root / "backend" / "cctv_monitor.db"
+    if not legacy_db.is_file() or legacy_db.resolve() == target_db.resolve():
+        return False
+    if legacy_db.stat().st_size <= 8192:
+        return False
+
+    should_copy = not target_db.exists() or target_db.stat().st_size <= 8192
+    if not should_copy:
+        try:
+            c_tgt = sqlite3.connect(str(target_db))
+            c_leg = sqlite3.connect(str(legacy_db))
+            try:
+                tgt_has_emp = c_tgt.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='employees'").fetchone()
+                leg_has_emp = c_leg.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='employees'").fetchone()
+                if leg_has_emp and not tgt_has_emp:
+                    should_copy = True
+                elif leg_has_emp and tgt_has_emp:
+                    tgt_cnt = c_tgt.execute("SELECT COUNT(*) FROM employees").fetchone()[0]
+                    leg_cnt = c_leg.execute("SELECT COUNT(*) FROM employees").fetchone()[0]
+                    if tgt_cnt == 0 and leg_cnt > 0:
+                        should_copy = True
+            finally:
+                c_tgt.close()
+                c_leg.close()
+        except Exception:
+            should_copy = False
+
+    if not should_copy:
+        return False
+
+    shutil.copy2(str(legacy_db), str(target_db))
+    for suffix in ("-wal", "-shm"):
+        leg_side = repo_root / "backend" / f"cctv_monitor.db{suffix}"
+        if leg_side.is_file():
+            shutil.copy2(str(leg_side), f"{target_db}{suffix}")
+    return True
+
+
 def _build_engine():
+    from pathlib import Path
     settings = get_settings()
     db_url = settings.database_url.strip()
+    repo_root = Path(__file__).resolve().parents[2]
+    root_db_path = repo_root / "cctv_monitor.db"
+
+    # Anchor relative SQLite default to repo root so launching from backend/ never creates a blank DB
+    if db_url in {"sqlite:///./cctv_monitor.db", "sqlite:///cctv_monitor.db"} or db_url == f"sqlite:///{root_db_path.as_posix()}":
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            _migrate_legacy_sqlite_if_needed(repo_root, root_db_path)
+        db_url = f"sqlite:///{root_db_path.as_posix()}"
 
     # Support Neon / Heroku style postgres:// URLs cleanly
     if db_url.startswith("postgres://"):
@@ -141,6 +194,9 @@ def _ensure_settings_columns() -> None:
         "shift_summary_sent_emp_ids_json": "ALTER TABLE system_settings ADD COLUMN shift_summary_sent_emp_ids_json TEXT NOT NULL DEFAULT '[]'",
         "pose_model_name": "ALTER TABLE system_settings ADD COLUMN pose_model_name VARCHAR(32) NOT NULL DEFAULT 'yolo11n-pose'",
         "enable_waiter_call_alerts": "ALTER TABLE system_settings ADD COLUMN enable_waiter_call_alerts BOOLEAN NOT NULL DEFAULT 0",
+        "auto_hardware_tune": "ALTER TABLE system_settings ADD COLUMN auto_hardware_tune BOOLEAN NOT NULL DEFAULT 1",
+        "detected_hardware_tier": "ALTER TABLE system_settings ADD COLUMN detected_hardware_tier VARCHAR(32) NOT NULL DEFAULT 'auto'",
+        "max_stream_width": "ALTER TABLE system_settings ADD COLUMN max_stream_width INTEGER NOT NULL DEFAULT 960",
     }
     first_vlm_upgrade = "enable_vlm_activity" not in existing
     with engine.begin() as conn:
@@ -235,8 +291,8 @@ def _ensure_settings_columns() -> None:
             )
         )
 
-        # Clean up any stale restaurant CALLING_WAITER alerts in Office CCTV mode
-        if "alert_events" in inspector.get_table_names():
+        # Clean up any stale restaurant alerts in Office CCTV mode (skip during pytest fixtures testing legacy modes)
+        if not os.environ.get("PYTEST_CURRENT_TEST") and "alert_events" in inspector.get_table_names():
             conn.execute(
                 text(
                     "UPDATE alert_events SET status = 'RESOLVED', resolved_by = 'Office Mode' "
@@ -245,10 +301,24 @@ def _ensure_settings_columns() -> None:
             )
             conn.execute(
                 text(
+                    "UPDATE alert_events SET status = 'RESOLVED', resolved_by = 'Office Desk Mode' "
+                    "WHERE event_type IN ('UNATTENDED_ALERT', 'NEEDS_CLEANING') AND status = 'ACTIVE' "
+                    "AND zone_id IN (SELECT id FROM zones WHERE zone_type = 'desk')"
+                )
+            )
+            conn.execute(
+                text(
                     "UPDATE zones SET state = 'EMPTY', calling_since = NULL "
                     "WHERE state = 'CALLING_WAITER'"
                 )
             )
+            conn.execute(
+                text(
+                    "UPDATE zones SET state = 'EMPTY', dirty_since = NULL "
+                    "WHERE zone_type = 'desk' AND state IN ('UNATTENDED_ALERT', 'NEEDS_CLEANING')"
+                )
+            )
+        if "zones" in inspector.get_table_names():
             zone_cols = {col["name"] for col in inspector.get_columns("zones")}
             if "clutter_since" not in zone_cols:
                 conn.execute(text("ALTER TABLE zones ADD COLUMN clutter_since DATETIME"))

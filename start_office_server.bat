@@ -89,11 +89,11 @@ if not exist "frontend\dist\index.html" if not exist "frontend\node_modules" (
 
 if not exist "logs" mkdir "logs"
 
-:: Auto-kick off one-time local Qwen2.5-VL-3B download in background ONLY on >= 12 GB RAM PCs
+:: Auto-kick off one-time local Qwen2.5-VL-3B download ONLY if BOTH Total RAM >= 11.5 GB AND Free Available RAM >= 6.5 GB
 if not exist "vision-engine\models\vlm\llmware_Qwen2.5-VL-3B-Instruct-ov-int4\*.xml" (
-    powershell -NoProfile -Command "if ((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB -ge 11.5) { exit 0 } else { exit 1 }" >nul 2>&1
+    powershell -NoProfile -Command "$os = Get-CimInstance Win32_OperatingSystem; $cs = Get-CimInstance Win32_ComputerSystem; if (($cs.TotalPhysicalMemory / 1GB -ge 11.5) -and ($os.FreePhysicalMemory / 1MB -ge 6.5)) { exit 0 } else { exit 1 }" >nul 2>&1
     if !errorlevel!==0 (
-        echo [Setup] Starting one-time local Qwen2.5-VL-3B download in background (logs\vlm_download.log^)...
+        echo [Setup] Starting one-time local Qwen2.5-VL-3B download in background ^(logs\vlm_download.log^)...
         start "VisionOps VLM One-Time Download" /min cmd /c call "%~dp0.venv\Scripts\python.exe" "%~dp0vision-engine\scripts\download_vlm_model.py" --threads 2 ^>^> "%~dp0logs\vlm_download.log" 2^>^&1
     )
 )
@@ -157,9 +157,17 @@ goto :LOOP_FRONTEND
 
 :WORKER_VISION
 if not exist "logs" mkdir "logs"
+set /a "_VIS_CRASHES=0"
 :LOOP_VISION
 cd /d "%~dp0vision-engine"
 "%~dp0.venv\Scripts\python.exe" -m app.main >> "%~dp0logs\vision.log" 2>&1
-echo [%date% %time%] Vision Engine exited, restarting in 5s... >> "%~dp0logs\vision.log"
-ping -n 6 127.0.0.1 >nul
+set /a "_VIS_CRASHES+=1"
+if %_VIS_CRASHES% GEQ 5 (
+    echo [%date% %time%] Vision Engine crashed 5 times - pausing 30s to protect PC stability... >> "%~dp0logs\vision.log"
+    ping -n 31 127.0.0.1 >nul
+    set /a "_VIS_CRASHES=0"
+) else (
+    echo [%date% %time%] Vision Engine exited, restarting in 5s... >> "%~dp0logs\vision.log"
+    ping -n 6 127.0.0.1 >nul
+)
 goto :LOOP_VISION

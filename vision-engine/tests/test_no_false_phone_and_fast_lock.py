@@ -189,3 +189,52 @@ def test_newcomer_fast_path_skips_locked_tracks_and_locks_1hit(tmp_path):
     assert (320, 320) in seen_sizes
     # Newcomer #2 locked as Aman on HIT #1!
     assert 2 in ids and ids[2]["name"] == "Aman"
+
+
+def test_lateral_ear_call_beside_laptop_prioritizes_scan_and_confirms_with_roi():
+    """Hand near ear beside an open laptop must flag priority ROI/VLM scan without chin-rest false positives, and confirm On Phone when phone ROI sees the device."""
+    clf = ActionSequenceClassifier()
+    kps = np.zeros((17, 3), dtype=np.float32)
+    kps[0] = [0.50, 0.22, 0.92]
+    kps[1] = [0.48, 0.20, 0.85]
+    kps[2] = [0.52, 0.20, 0.85]
+    kps[3] = [0.45, 0.22, 0.85]
+    kps[4] = [0.55, 0.22, 0.85]
+    kps[5] = [0.42, 0.34, 0.95]
+    kps[6] = [0.58, 0.34, 0.95]
+    kps[7] = [0.38, 0.36, 0.90]
+    kps[8] = [0.60, 0.50, 0.90]
+    kps[9] = [0.44, 0.22, 0.92]   # left wrist pressed right against left ear!
+    kps[10] = [0.56, 0.52, 0.90]  # right wrist near open laptop!
+    kps[11] = [0.44, 0.65, 0.85]
+    kps[12] = [0.56, 0.65, 0.85]
+
+    laptop_boxes = [(0.48, 0.44, 0.64, 0.62)]
+    _, ev_scan = clf.evaluate_track(
+        track_id=401,
+        kps_norm=kps,
+        now=60.0,
+        laptop_boxes_norm=laptop_boxes,
+        phone_in_hand_confirmed=False,
+    )
+    assert ev_scan.needs_phone_roi_scan is True
+
+    clf.evaluate_track(
+        track_id=401,
+        kps_norm=kps,
+        now=60.8,
+        laptop_boxes_norm=laptop_boxes,
+        phone_in_hand_confirmed=True,
+        phone_in_hand_conf=0.45,
+    )
+    _, ev_final = clf.evaluate_track(
+        track_id=401,
+        kps_norm=kps,
+        now=61.45,
+        laptop_boxes_norm=laptop_boxes,
+        phone_in_hand_confirmed=True,
+        phone_in_hand_conf=0.45,
+    )
+    assert ev_final.active_phone_use is True
+    assert ev_final.activity_tag == "On Phone"
+    assert ev_final.phone_evidence == "box_in_hand"

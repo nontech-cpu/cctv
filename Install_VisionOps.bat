@@ -33,7 +33,7 @@ if errorlevel 1 (
 set "PYTHON_CMD=%VISION_PYTHON_CMD%"
 set "NPM_CMD=%VISION_NPM_CMD%"
 
-echo [2/6] Setting up isolated Python environment (.venv)...
+echo [2/6] Setting up isolated Python environment (.venv) & Hardware Acceleration...
 if not exist ".venv\Scripts\python.exe" (
     "%PYTHON_CMD%" -m venv .venv
     if errorlevel 1 (
@@ -43,6 +43,13 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 ".venv\Scripts\python.exe" -m pip install --upgrade pip --quiet
+
+where nvidia-smi >nul 2>&1
+if %errorlevel%==0 (
+    echo [GPU] NVIDIA GPU detected - checking/installing CUDA-accelerated PyTorch...
+    ".venv\Scripts\python.exe" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124 --quiet >nul 2>&1
+)
+
 ".venv\Scripts\python.exe" -m pip install -r backend\requirements.txt -r vision-engine\requirements.txt
 if errorlevel 1 (
     echo [Error] Failed installing Python packages. Check internet connection and retry.
@@ -66,11 +73,11 @@ if not exist "frontend\dist\index.html" (
     echo [OK] Pre-built frontend\dist already present.
 )
 
-echo [4/6] Downloading & verifying AI Models (OpenVINO + InsightFace + Re-ID)...
+echo [4/6] Profiling PC specs, downloading ^& verifying hardware-matched AI Models...
 if "%_SKIP_VLM%"=="1" (
-    ".venv\Scripts\python.exe" "vision-engine\scripts\bootstrap_all_models.py" --skip-vlm
+    ".venv\Scripts\python.exe" "vision-engine\scripts\bootstrap_all_models.py" --skip-vlm --write-env
 ) else (
-    ".venv\Scripts\python.exe" "vision-engine\scripts\bootstrap_all_models.py"
+    ".venv\Scripts\python.exe" "vision-engine\scripts\bootstrap_all_models.py" --write-env
 )
 if errorlevel 1 (
     echo [Warn] Some models had a download hiccup; they will retry automatically at runtime.

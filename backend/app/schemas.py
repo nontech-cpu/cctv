@@ -107,6 +107,9 @@ class SystemSettingsBase(BaseModel):
     shift_summary_absent_minutes: float = Field(default=10.0, ge=1.0, le=120.0)
     pose_model_name: str = Field(default="yolo11n-pose", pattern="^(yolo11n-pose|yolo11s-pose)$")
     enable_waiter_call_alerts: bool = False
+    auto_hardware_tune: bool = True
+    detected_hardware_tier: str = Field(default="auto", max_length=32)
+    max_stream_width: int = Field(default=960, ge=480, le=1920)
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -199,6 +202,9 @@ class SystemSettingsUpdate(BaseModel):
     shift_summary_absent_minutes: Optional[float] = Field(default=None, ge=1.0, le=120.0)
     pose_model_name: Optional[str] = Field(default=None, pattern="^(yolo11n-pose|yolo11s-pose)$")
     enable_waiter_call_alerts: Optional[bool] = None
+    auto_hardware_tune: Optional[bool] = None
+    detected_hardware_tier: Optional[str] = Field(default=None, max_length=32)
+    max_stream_width: Optional[int] = Field(default=None, ge=480, le=1920)
 
 
 class SystemSettingsOut(SystemSettingsBase):
@@ -332,6 +338,16 @@ class ZoneObservation(BaseModel):
 class HardwareTelemetryPayload(BaseModel):
     device_label: str = "Initializing..."
     backend: str = "unknown"
+    hardware_tier: str = "auto"
+    total_ram_gb: float = 0.0
+    vram_gb: float = 0.0
+    cpu_cores: int = 0
+    recommended_fps: float = 0.0
+    recommended_imgsz: int = 640
+    recommended_capture_res: str = ""
+    recommended_stream_width: int = 960
+    recommended_vlm_backend: str = "openvino_local"
+    camera_health: list[dict] = Field(default_factory=list)
     fps: float = 0.0
     inference_latency_ms: float = 0.0
     cpu_percent: float = 0.0
@@ -482,7 +498,7 @@ class AutoDetectRequest(BaseModel):
 class AutoDetectedZoneOut(BaseModel):
     temp_id: str
     name: str
-    zone_type: Literal["table", "desk"] = "table"
+    zone_type: Literal["table", "desk"] = "desk"
     points: list[list[float]]
     source_class: str
     chair_count: int = 0

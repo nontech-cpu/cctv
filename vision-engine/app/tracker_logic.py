@@ -231,6 +231,8 @@ class DynamicThresholds:
     vlm_min_confidence: float = 0.55
     pose_model_name: str = "yolo11n-pose"
     enable_waiter_call_alerts: bool = True
+    auto_hardware_tune: bool = True
+    max_stream_width: int = 960
 
 
 @dataclass
@@ -2807,19 +2809,21 @@ class CameraZoneAnalyzer:
                 hist.is_staff = True
                 hist.staff_from_multi_zone = True
 
-            # Self-healing STAFF recovery: if single-zone track sits still in ONE chair (trailing 5s span < 0.07), un-tag
+            # Self-healing STAFF recovery: un-tag any seated stationary track (even without calibrated desk zones)
+            office_mode = not bool(thresholds.enable_waiter_call_alerts)
             if (
                 hist.is_staff
-                and not hist.staff_from_multi_zone
+                and (office_mode or (not hist.staff_from_multi_zone and len(inside_ids) == 1))
                 and not in_walkway
-                and len(inside_ids) == 1
                 and is_sitting
                 and recent_5s_span < 0.07
             ):
-                only_zid = inside_ids[0]
+                only_zid = inside_ids[0] if inside_ids else -1
                 hist.staff_stationary_since.setdefault(only_zid, now)
-                if (now - hist.staff_stationary_since[only_zid]) >= thresholds.stationary_staff_recovery_seconds:
+                rec_sec = min(4.0, float(thresholds.stationary_staff_recovery_seconds)) if office_mode else float(thresholds.stationary_staff_recovery_seconds)
+                if (now - hist.staff_stationary_since[only_zid]) >= rec_sec:
                     hist.is_staff = False
+                    hist.staff_from_multi_zone = False
                     hist.motion_history = [(motion_pt[0], motion_pt[1], now)]
                     hist.staff_stationary_since.clear()
             else:
@@ -2957,9 +2961,24 @@ class CameraZoneAnalyzer:
             person_activity_reason[tid] = str(getattr(action_eval, "activity_reason", "") or "")
             person_phone_scan_priority[tid] = bool(getattr(action_eval, "needs_phone_roi_scan", False))
 
-            # Single unified phone state (no duplicate hold-timer stacking when action_eval already smoothed it)
+            # Single unified phone state + brief occlusion hysteresis latch (prevents flicker behind laptops/mugs)
             if action_eval is not None:
-                on_phone_now = bool(action_eval.active_phone_use or action_eval.activity_tag == "On Phone")
+                on_phone_raw = bool(action_eval.active_phone_use or action_eval.activity_tag == "On Phone")
+                if on_phone_raw:
+                    self._person_on_phone_last[tid] = now
+                    on_phone_now = True
+                else:
+                    last_ph_at = self._person_on_phone_last.get(tid, -999.0)
+                    occlusion_grace = max(2.5, float(thresholds.phone_hold_grace_seconds))
+                    reason_low = str(getattr(action_eval, "activity_reason", "") or "").lower()
+                    tag_now = str(getattr(action_eval, "activity_tag", "") or "")
+                    clear_work_posture = bool(
+                        not is_sitting
+                        or tag_now in {"Standing", "Walking", "Talking"}
+                        or ("typing" in reason_low)
+                        or ("keyboard" in reason_low)
+                    )
+                    on_phone_now = bool((now - last_ph_at) <= occlusion_grace and not clear_work_posture)
                 self._person_on_phone_nokps_hits.pop(tid, None)
             else:
                 if tid_phone_in_hand:
@@ -3009,7 +3028,7 @@ class CameraZoneAnalyzer:
                 if on_phone_now:
                     person_activity_tag[tid] = "On Phone"
                     person_action_label[tid] = "On Phone"
-                elif hist.is_staff:
+                elif hist.is_staff and thresholds.enable_waiter_call_alerts:
                     person_activity_tag[tid] = "Walking" if recent_travel_span >= 0.07 else "Staff"
                     person_action_label[tid] = "Walking | Staff" if recent_travel_span >= 0.07 else "Staff"
                 elif in_walkway:
@@ -3591,10 +3610,22 @@ class CameraZoneAnalyzer:
                     "torso_norm": person_torso_norm.get(tid_v),
                     "last_ts": now,
                 }
-        for eid_old in [k for k, v in self._recent_verified_identities.items() if (now - float(v.get("last_ts", 0.0))) > 15.0]:
+        for eid_old in [k for k, v in self._recent_verified_identities.items() if (now - float(v.get("last_ts", 0.0))) > 3.5]:
             self._recent_verified_identities.pop(eid_old, None)
 
         claimed_carryover_emps: set[int] = set(active_emp_ids_now)
+        tracked_boxes_norm_all = [
+            (
+                t_i,
+                (
+                    float(b_i[0]) / max(1, frame_w),
+                    float(b_i[1]) / max(1, frame_h),
+                    float(b_i[2]) / max(1, frame_w),
+                    float(b_i[3]) / max(1, frame_h),
+                ),
+            )
+            for t_i, b_i, _ in tracked_persons
+        ]
         for tid, bbox, kps in tracked_persons:
             hist = self.tracks.get(tid)
             ident = id_map.get(tid)
@@ -3604,7 +3635,11 @@ class CameraZoneAnalyzer:
                 float(bbox[2]) / max(1, frame_w),
                 float(bbox[3]) / max(1, frame_h),
             )
-            if ident is None and self._recent_verified_identities:
+            overlaps_other_track = any(
+                other_t != tid and self._norm_box_iou(b_norm_t, other_b) >= 0.20
+                for other_t, other_b in tracked_boxes_norm_all
+            )
+            if ident is None and (not overlaps_other_track) and self._recent_verified_identities:
                 t_pt = person_torso_norm.get(tid)
                 best_carry = None
                 best_carry_score = -1.0
@@ -3614,7 +3649,7 @@ class CameraZoneAnalyzer:
                     iou_c = self._norm_box_iou(b_norm_t, info_c["bbox_norm"])
                     t_c = info_c.get("torso_norm")
                     tdist_c = math.hypot(t_pt[0] - t_c[0], t_pt[1] - t_c[1]) if (t_pt and t_c) else 999.0
-                    if iou_c >= 0.35 or tdist_c <= 0.09:
+                    if iou_c >= 0.45 or tdist_c <= 0.06:
                         sc_c = iou_c + max(0.0, 0.12 - tdist_c)
                         if sc_c > best_carry_score:
                             best_carry_score = sc_c
@@ -3677,6 +3712,7 @@ class CameraZoneAnalyzer:
                 }
             )
         self.last_overlay_persons = overlay_persons
+        self._last_office_mode = not bool(thresholds.enable_waiter_call_alerts)
 
         return observations, staff_tracks_active
 
@@ -4004,7 +4040,7 @@ class CameraZoneAnalyzer:
             emp_name = person.get("employee_name")
             if is_call or on_phone:
                 pill_bg, box_col = (72, 29, 225), (112, 82, 252)    # Vivid crimson banner + bright rose box
-            elif person["is_staff"]:
+            elif person["is_staff"] and not getattr(self, "_last_office_mode", True):
                 pill_bg, box_col = (6, 119, 217), (36, 178, 250)    # Deep amber banner
             elif emp_name:
                 pill_bg, box_col = (199, 132, 2), (250, 200, 56)    # Deep ocean blue banner + crisp cyan box
@@ -4033,7 +4069,7 @@ class CameraZoneAnalyzer:
                 short_lbl = f"{who}  •  ON PHONE"
             elif act_tag and act_tag not in {"Sitting", "Empty", "Walkway"}:
                 short_lbl = f"{who}  •  {act_tag}"
-            elif person["is_staff"]:
+            elif person["is_staff"] and not getattr(self, "_last_office_mode", True):
                 short_lbl = f"{who}  •  Staff"
             else:
                 short_lbl = who

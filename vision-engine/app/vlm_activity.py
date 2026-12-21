@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -328,8 +329,17 @@ class VLMActivityEngine:
 
                 has_model_files = any(local_dir.glob("*.xml")) or any(local_dir.glob("openvino_*.xml"))
                 if not has_model_files:
+                    allow_dl = str(os.environ.get("VLM_ALLOW_RUNTIME_DOWNLOAD", "")).strip().lower() in {"1", "true", "yes"}
+                    if not allow_dl:
+                        logger.info(
+                            "Local OpenVINO VLM '%s' not cached at %s — keeping Lite CV mode active (run setup_local_vlm.bat to enable VLM).",
+                            model_id,
+                            local_dir,
+                        )
+                        self._load_failed_until = time.monotonic() + 300.0
+                        return None
                     logger.warning(
-                        "Local OpenVINO VLM '%s' is not yet cached at %s — attempting one-time download (pose + RF-DETR active meanwhile).",
+                        "Local OpenVINO VLM '%s' downloading to %s ...",
                         model_id,
                         local_dir,
                     )

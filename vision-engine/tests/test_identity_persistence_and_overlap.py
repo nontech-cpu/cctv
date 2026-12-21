@@ -191,3 +191,98 @@ def test_render_overlay_overlapping_people_both_names_visible_no_collision():
             ax1, ay1, ax2, ay2 = pills[j][1]
             separated = (x2 <= ax1) or (x1 >= ax2) or (y2 <= ay1) or (y1 >= ay2)
             assert separated, f"PILL COLLISION between {pills[i]} and {pills[j]}!"
+
+
+def test_overlapping_seated_person_blocked_from_body_reid_hijack_and_expires(tmp_path):
+    """Overlapping seated tracks must NEVER steal another absent person's identity via OSNet Re-ID."""
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    rng = np.random.default_rng(7)
+    deepak_face = rng.standard_normal(512).astype(np.float32)
+    deepak_face /= np.linalg.norm(deepak_face)
+    deepak_body = np.ones(256, dtype=np.float32)
+    deepak_body /= np.linalg.norm(deepak_body)
+
+    matcher.reload_employees(
+        [
+            {"id": 10, "name": "Deepak", "role": "employee", "active": True, "face_embeddings": [deepak_face.tolist()]},
+        ]
+    )
+    matcher._face_verified_today.add(10)
+    matcher._profiles[10].body_embeddings = [deepak_body]
+
+    class _NoDet:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    class _MockReID:
+        def extract_dual(self, *args, **kwargs):
+            # Even if noisy OSNet looks ~0.68 similar to Deepak, overlapping tracks must reject it!
+            return [deepak_body]
+
+    matcher._detector = _NoDet()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+    matcher._body_reid = _MockReID()
+
+    frame = np.full((720, 1280, 3), 150, dtype=np.uint8)
+    # Track 1 (Mitali) and Track 2 (Parul) overlap tightly (IoU > 0.25)
+    ids, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[
+            (1, (0.28, 0.35, 0.45, 0.72)),
+            (2, (0.30, 0.28, 0.48, 0.56)),
+        ],
+        now=100.0,
+        enable_body_reid=True,
+        body_reid_threshold=0.62,
+    )
+    assert 1 not in ids and 2 not in ids
+
+    # Also verify unverified body_reid lock expires after 25s
+    matcher._track_states[3] = _TrackIdentityState(
+        locked_emp_id=10,
+        locked_name="Deepak",
+        locked_role="employee",
+        locked_conf=0.66,
+        locked_by_body_reid=True,
+        strong_face_verified=False,
+        first_seen_at=10.0,
+        last_verified_at=10.0,
+        last_seen_at=38.0,
+    )
+    ids_exp, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(3, (0.70, 0.30, 0.85, 0.75))],
+        now=40.0,
+        enable_body_reid=False,
+    )
+    assert 3 not in ids_exp
+
+
+def test_office_mode_never_renders_staff_waiter_pill():
+    """Office CCTV seated trackers must never render legacy restaurant '• Staff' tags."""
+    from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds
+
+    analyzer = CameraZoneAnalyzer(camera_id=55)
+    th = DynamicThresholds(enable_waiter_call_alerts=False)
+    analyzer.tracks[1] = analyzer.tracks.get(1) or __import__("app.tracker_logic", fromlist=["TrackHistory"]).TrackHistory()
+    analyzer.tracks[1].is_staff = True
+    analyzer._last_office_mode = True
+    analyzer.last_overlay_persons = [
+        {
+            "tid": 1,
+            "bbox_norm": [0.25, 0.30, 0.45, 0.75],
+            "head_norm": (0.35, 0.36),
+            "is_staff": True,
+            "employee_name": "Parul",
+            "activity_tag": "Sitting",
+            "on_phone": False,
+            "action_is_call": False,
+        }
+    ]
+    canvas = np.full((720, 1280, 3), 180, dtype=np.uint8)
+    analyzer.render_overlay_on_frame(canvas)
+    labels = [lbl for lbl, _ in analyzer.last_placed_person_pills]
+    assert labels == ["Parul"]
+    assert th.enable_waiter_call_alerts is False

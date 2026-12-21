@@ -22,15 +22,15 @@ EXEMPT_PATH_PREFIXES = (
 def validate_license_key(key: str, expected_key: str) -> tuple[bool, str]:
     """Validate configured license key.
 
-    Supports matching the configured LICENSE_KEY or a valid DINESTROOM-* offline signed token.
+    Supports matching LICENSE_KEY or offline signed VISIONOPS-* / legacy DINESTROOM-* tokens.
     """
     if not key:
         return False, "Missing license key"
     if expected_key and key == expected_key:
         return True, "Active Local/Enterprise License"
-    # Support offline checksum keys formatted as DINESTROOM-PRO-<8hex>-<4hex_sig>
+    # Support offline checksum keys formatted as VISIONOPS-PRO-<8hex>-<4hex_sig> or DINESTROOM-...
     parts = key.split("-")
-    if len(parts) == 4 and parts[0] == "DINESTROOM" and parts[1] in {"PRO", "ENT"}:
+    if len(parts) == 4 and parts[0] in {"VISIONOPS", "DINESTROOM"} and parts[1] in {"PRO", "ENT"}:
         digest = hashlib.sha256(f"{parts[1]}:{parts[2]}".encode()).hexdigest()[:4].upper()
         if parts[3] == digest:
             return True, f"Verified {parts[1]} Subscription"

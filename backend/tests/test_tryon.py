@@ -51,6 +51,7 @@ def _make_png_bytes(w: int = 320, h: int = 420, color: tuple[int, int, int] = (4
 
 
 def setup_module(module):
+    os.environ["ENABLE_TRYON_MODULE"] = "true"
     if TEST_DB_PATH.exists():
         TEST_DB_PATH.unlink()
     if TEST_MEDIA_DIR.exists():
@@ -59,6 +60,8 @@ def setup_module(module):
 
 
 def teardown_module(module):
+    os.environ.pop("ENABLE_TRYON_MODULE", None)
+    get_settings.cache_clear()
     if TEST_DB_PATH.exists():
         try:
             TEST_DB_PATH.unlink()

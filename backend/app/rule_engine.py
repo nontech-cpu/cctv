@@ -209,7 +209,40 @@ def apply_zone_observation(
         )
         return changed, created_alerts
 
-    # Track staff attendance when staff approaches an occupied zone
+    if zone.zone_type == "desk":
+        # Office workstations strictly track OCCUPIED <-> EMPTY (water bottles/mugs never fire NEEDS_CLEANING or UNATTENDED_ALERT)
+        _resolve_active_alerts(
+            db,
+            zone.id,
+            {"CALLING_WAITER", "UNATTENDED_ALERT", "NEEDS_CLEANING"},
+            now,
+            resolved_by="Office Desk Mode",
+        )
+        zone.dirty_since = None
+        zone.calling_since = None
+        if obs.occupied_confirmed:
+            if zone.state != "OCCUPIED":
+                zone.state = "OCCUPIED"
+                zone.state_changed_at = now
+                zone.occupied_since = zone.occupied_since or now
+        else:
+            if zone.state != "EMPTY":
+                zone.state = "EMPTY"
+                zone.state_changed_at = now
+            zone.occupied_since = None
+            zone.last_staff_visit_at = None
+
+        zone.updated_at = now
+        changed = (
+            zone.state != prev_state
+            or zone.occupant_count != prev_occ
+            or zone.dishware_count != prev_dish
+            or zone.clutter_count != prev_clutter
+            or len(created_alerts) > 0
+        )
+        return changed, created_alerts
+
+    # Track staff attendance when staff approaches an occupied dining table zone
     if obs.staff_present_near_zone and zone.state in {
         "OCCUPIED",
         "CALLING_WAITER",
@@ -383,10 +416,9 @@ def mark_zone_attended(
 
 
 def compute_daily_kpis(db: Session) -> KPIStatsOut:
-    """Compute today's operational KPIs from persisted zones and alerts."""
-    today_start = datetime.now(timezone.utc).replace(
-        hour=0, minute=0, second=0, microsecond=0, tzinfo=None
-    )
+    """Compute today's operational KPIs from persisted zones and alerts (using local midnight)."""
+    local_midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = local_midnight.astimezone(timezone.utc).replace(tzinfo=None)
 
     total_hand_raises = (
         db.query(func.count(AlertEvent.id))

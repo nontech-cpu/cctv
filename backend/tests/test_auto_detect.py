@@ -128,9 +128,9 @@ def test_top_down_facing_chairs_with_occluded_table_cluster_together():
     assert tbl_cnt == 0
     assert seat_cnt == 2
     assert len(tables) == 1
-    assert tables[0].name == "Table 1"
+    assert tables[0].name == "Desk 1"
     assert tables[0].chair_count == 2
-    assert "inferred table" in tables[0].source_class
+    assert "inferred desk" in tables[0].source_class
     # Polygon spans across both the left chair (0.22) and right seated guest (0.52), covering the table center (0.36)
     xs = [p[0] for p in tables[0].points]
     assert min(xs) <= 0.22
@@ -157,7 +157,7 @@ def test_auto_detect_endpoint_and_batch_save():
             assert data["confidence"] == 0.20
             assert data["zone_padding_ratio"] == 0.10
             assert len(data["zones"]) == 1
-            assert data["zones"][0]["name"] == "Table 1"
+            assert data["zones"][0]["name"] == "Desk 1"
 
         renamed_payload = {
             "zones": [

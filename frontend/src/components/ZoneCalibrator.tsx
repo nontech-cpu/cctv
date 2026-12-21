@@ -633,11 +633,11 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
 
       if (res.zones.length === 0 && manualDrafts.length === 0) {
         setErrorMsg(
-          `No chairs or tables detected at confidence >= ${res.confidence}. Try dragging rectangles manually.`
+          `No desks or chairs detected at confidence >= ${res.confidence}. Try dragging rectangles manually.`
         );
       } else {
         const parts = [
-          `Added ${nonOverlappingAuto.length} AI-detected zone(s) (${res.raw_tables_count} table(s), ${res.raw_chairs_count} seat(s))`,
+          `Added ${nonOverlappingAuto.length} AI-detected zone(s) (${res.raw_tables_count} desk(s), ${res.raw_chairs_count} seat(s))`,
         ];
         if (manualDrafts.length > 0) {
           parts.push(`preserved ${manualDrafts.length} manual draft(s)`);
@@ -667,14 +667,14 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
       }
       const res = await api.magicSnapZone(selectedCamId, pt[0], pt[1], autoMode);
       const nextNumber = cameraZones.length + draftZones.length + 1;
-      const prefix = autoMode === "individual_chairs" ? "Seat" : "Table";
+      const prefix = autoMode === "individual_chairs" ? "Seat" : "Desk";
       const snappedId = res.zone.temp_id || `snap-${Date.now()}`;
       setDraftZones((prev) => [
         ...prev,
         {
           tempId: snappedId,
           name: `${prefix} ${nextNumber}`,
-          zone_type: res.zone.zone_type || "table",
+          zone_type: res.zone.zone_type || "desk",
           points: res.zone.points,
           origin: "manual",
           sourceLabel: `${res.zone.source_class} (${Math.round(res.zone.confidence * 100)}%)`,
@@ -827,14 +827,14 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
     }
 
     const nextNumber = cameraZones.length + draftZones.length + 1;
-    const prefix = autoMode === "individual_chairs" ? "Seat" : "Table";
+    const prefix = autoMode === "individual_chairs" ? "Seat" : "Desk";
     const newId = `rect-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setDraftZones((prev) => [
       ...prev,
       {
         tempId: newId,
         name: `${prefix} ${nextNumber}`,
-        zone_type: "table",
+        zone_type: "desk",
         points: [
           [x1, y1],
           [x2, y1],
@@ -855,14 +855,14 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
       return;
     }
     const nextNumber = cameraZones.length + draftZones.length + 1;
-    const prefix = autoMode === "individual_chairs" ? "Seat" : "Table";
+    const prefix = autoMode === "individual_chairs" ? "Seat" : "Desk";
     const newId = `poly-${Date.now()}`;
     setDraftZones((prev) => [
       ...prev,
       {
         tempId: newId,
         name: `${prefix} ${nextNumber}`,
-        zone_type: "table",
+        zone_type: "desk",
         points,
         origin: "manual",
         sourceLabel: "manual",
@@ -948,7 +948,7 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
             Smart Zone Calibrator
           </h2>
           <p className="text-xs text-slate-400">
-            Auto-detect tables &amp; seated guests, click any box to drag corners
+            Auto-detect office desks, chairs &amp; doors, click any box to drag corners
             or move, rename inline, and save.
           </p>
         </div>
@@ -1030,7 +1030,7 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
             ) : (
               <Wand2 className="h-4 w-4" />
             )}
-            {autoDetecting ? "Detecting..." : "Auto-Detect Tables & Chairs"}
+            {autoDetecting ? "Detecting..." : "Auto-Detect Desks & Seats"}
           </button>
         </div>
       </div>
@@ -1051,7 +1051,7 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
                   : "text-slate-400 hover:text-white"
               }`}
             >
-              Group by Table
+              Group by Desk
             </button>
             <button
               type="button"
@@ -1211,9 +1211,9 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
             <span className="flex items-center gap-1.5">
               <MousePointerClick className="h-3.5 w-3.5 text-sky-400" />
               {snappingPoint
-                ? "Snapping furniture rectangle around clicked point..."
+                ? "Snapping workstation rectangle around clicked point..."
                 : drawTool === "magic_snap"
-                ? "Magic Snap: Click once directly inside any table or chair to snap an exact box automatically."
+                ? "Magic Snap: Click once directly inside any desk or chair to snap an exact box automatically."
                 : drawTool === "select"
                 ? "Click any zone to select it. Drag the 8px white corner handles to resize, or drag inside the box to move."
                 : drawTool === "rect"
@@ -1280,7 +1280,7 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
 
             {draftZones.length === 0 ? (
               <p className="text-xs text-slate-400">
-                Click <strong>Auto-Detect Tables &amp; Chairs</strong> or switch
+                Click <strong>Auto-Detect Desks &amp; Seats</strong> or switch
                 to <strong>Drag Rectangle</strong> to stage zones here for quick
                 renaming.
               </p>
@@ -1315,7 +1315,7 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
                               )
                             )
                           }
-                          placeholder="e.g. VIP Table, Seat 3, Desk 1"
+                          placeholder="e.g. Desk 1, Seat 3, Main Door"
                           className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-sm text-white focus:border-amber-500 focus:outline-none"
                         />
                         <select
@@ -1334,12 +1334,12 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
                           }
                           className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200 focus:outline-none"
                         >
-                          <option value="table">Table</option>
-                          <option value="desk">Desk</option>
+                          <option value="desk">Office Desk</option>
                           <option value="walkway">Walkway (No-Sit)</option>
-                          <option value="entry_exit">Main Exit Door (Brown Gate)</option>
+                          <option value="entry_exit">Main Exit Door (Outer)</option>
                           <option value="inner_door">Inner Office Door (No Exit)</option>
-                          <option value="floor_display">Floor / Display (Clothes Clutter)</option>
+                          <option value="floor_display">Floor / Display</option>
+                          <option value="table">Table (Legacy)</option>
                         </select>
                         <button
                           type="button"
@@ -1446,12 +1446,12 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
                           }}
                           className="min-w-0 flex-1 rounded border border-slate-800 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none"
                         >
-                          <option value="table">Table</option>
-                          <option value="desk">Desk</option>
+                          <option value="desk">Office Desk</option>
                           <option value="walkway">Walkway</option>
                           <option value="entry_exit">Main Exit Door</option>
                           <option value="inner_door">Inner Room Door</option>
                           <option value="floor_display">Floor / Clothes</option>
+                          <option value="table">Table (Legacy)</option>
                         </select>
                         {isDirty && (
                           <button

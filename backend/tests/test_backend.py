@@ -376,6 +376,7 @@ def test_unassigned_floor_call_alert_creation_and_dedup():
     sample_seq = [[[0.5, 0.4, 0.9] for _ in range(17)] for _ in range(10)]
 
     with TestClient(app) as client:
+        client.put("/api/settings", json={"enable_waiter_call_alerts": True})
         cam_id = client.get("/api/cameras").json()[0]["id"]
 
         # 1. With 0 zones calibrated, unassigned floor call creates 1 CALLING_WAITER alert
@@ -569,7 +570,7 @@ def test_object_monitoring_settings_and_camera_monitor_summary_relay():
     """Verify object monitoring settings CRUD and live camera monitor telemetry relay."""
     with TestClient(app) as client:
         s0 = client.get("/api/settings").json()
-        assert s0["object_detect_model"] == "yolo11m"
+        assert s0["object_detect_model"] == "rfdetr-small"
         assert s0["object_detect_imgsz"] == 640
         assert abs(s0["object_detect_interval_seconds"] - 1.25) < 1e-6
         assert abs(s0["phone_confidence"] - 0.22) < 1e-6

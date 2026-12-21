@@ -36,6 +36,8 @@ def test_single_port_spa_does_not_shadow_api():
 def test_bootstrap_all_models_dry_run_and_installer_scripts_present():
     required_files = [
         REPO_ROOT / "Install_VisionOps.bat",
+        REPO_ROOT / "Stop_VisionOps.bat",
+        REPO_ROOT / "Uninstall_VisionOps.bat",
         REPO_ROOT / "Build_Shareable_Package.bat",
         REPO_ROOT / "start_office_server.bat",
         REPO_ROOT / "update_office_pc.bat",

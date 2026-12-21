@@ -381,7 +381,8 @@ class ActionSequenceClassifier:
             ear_pts_only = [curr[i, :2] for i in (3, 4) if curr[i, 2] >= 0.25]
             if ear_pts_only:
                 nearest_ear = min(ear_pts_only, key=lambda ep: float(np.linalg.norm(curr[w_idx, :2] - ep)))
-                ear_dist_ratio = float(np.linalg.norm(curr[w_idx, :2] - nearest_ear)) / eff_sh_w
+                ear_dist = float(np.linalg.norm(curr[w_idx, :2] - nearest_ear))
+                ear_dist_ratio = ear_dist / eff_sh_w
                 # Strict ear-call: wrist pressed tightly at ear/temple level (not down at chin/cheek/jaw)
                 if (
                     ear_dist_ratio <= min(0.36, float(ear_phone_clearance_ratio))

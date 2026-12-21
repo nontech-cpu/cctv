@@ -28,6 +28,40 @@ class HardwareProfile:
     device_label: str
     use_fp16: bool
     threads_capped_to: int
+    cpu_logical_cores: int = 4
+    total_ram_gb: float = 16.0
+    available_ram_gb: float = 12.0
+    vram_gb: float = 0.0
+    gpu_name: str = ""
+    tier: str = "balanced"  # high_gpu | balanced | lite
+    vlm_capable: bool = True
+
+
+@dataclass
+class HardwareSpecPreset:
+    tier: str
+    total_ram_gb: float
+    vram_gb: float
+    cpu_logical_cores: int
+    gpu_name: str
+    vlm_capable: bool
+    active_cameras: int
+    target_fps: float
+    inference_imgsz: int
+    object_detect_imgsz: int
+    capture_width: int
+    capture_height: int
+    capture_fps: float
+    stream_max_width: int
+    jpeg_quality: int
+    vlm_backend: str
+    enable_vlm_activity: bool
+    vlm_interval_seconds: float
+    available_ram_gb: float = 12.0
+
+    @property
+    def capture_res_label(self) -> str:
+        return f"{self.capture_width}x{self.capture_height}@{int(round(self.capture_fps))}fps"
 
 
 class AdaptiveModelManager:
@@ -54,9 +88,17 @@ class AdaptiveModelManager:
 
     def _configure_and_profile_hardware(self) -> HardwareProfile:
         """Apply safe resource throttling and detect optimal compute hardware."""
-        logical_cores = os.cpu_count() or 2
-        # Keep inference <= 4 threads so RTSP decoding, live MJPEG, and UI remain responsive
-        max_threads = max(2, min(4, logical_cores // 3))
+        logical_cores = int(os.cpu_count() or 2)
+        try:
+            vm = psutil.virtual_memory()
+            total_ram_gb = round(float(vm.total) / (1024 ** 3), 1)
+            available_ram_gb = round(float(vm.available) / (1024 ** 3), 1)
+        except Exception:
+            total_ram_gb = 16.0
+            available_ram_gb = 12.0
+        low_free_ram = available_ram_gb < 6.5
+        # Keep inference <= 4 threads (<= 3 on constrained RAM) so desktop/UI & RTSP decode stay fluid
+        max_threads = max(2, min(3 if low_free_ram else 4, logical_cores // 3))
 
         # Prevent OpenCV / PyTorch / OpenMP from saturating billing PC / laptop UI
         cv2.setNumThreads(2)
@@ -76,15 +118,29 @@ class AdaptiveModelManager:
 
         # 1. NVIDIA GPU
         if forced in {"auto", "cuda"} and torch.cuda.is_available():
-            gpu_name = torch.cuda.get_device_name(0)
+            gpu_name = str(torch.cuda.get_device_name(0) or "")
+            vram_gb = 0.0
+            try:
+                vram_gb = round(float(torch.cuda.get_device_properties(0).total_memory) / (1024 ** 3), 1)
+            except Exception:
+                pass
+            tier = "lite" if low_free_ram else ("high_gpu" if (vram_gb >= 6.0 and total_ram_gb >= 16.0) else ("balanced" if total_ram_gb >= 12.0 else "lite"))
+            vlm_capable = bool((not low_free_ram) and (vram_gb >= 6.0 or total_ram_gb >= 12.0))
             label = f"CUDA: {gpu_name}"
-            logger.info("Hardware Profiler selected %s (FP16 enabled)", label)
+            logger.info("Hardware Profiler selected %s (%.1f GB VRAM, %.1f/%.1f GB RAM free/total, tier=%s)", label, vram_gb, available_ram_gb, total_ram_gb, tier)
             return HardwareProfile(
                 backend="pytorch_cuda",
                 device="cuda:0",
                 device_label=label,
                 use_fp16=True,
                 threads_capped_to=max_threads,
+                cpu_logical_cores=logical_cores,
+                total_ram_gb=total_ram_gb,
+                available_ram_gb=available_ram_gb,
+                vram_gb=vram_gb,
+                gpu_name=gpu_name,
+                tier=tier,
+                vlm_capable=vlm_capable,
             )
 
         # 2. Apple Silicon MPS
@@ -92,18 +148,26 @@ class AdaptiveModelManager:
             getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
         )
         if forced in {"auto", "mps"} and mps_available:
+            tier = "balanced" if (total_ram_gb >= 12.0 and not low_free_ram) else "lite"
             label = "Apple MPS (Metal)"
-            logger.info("Hardware Profiler selected %s", label)
+            logger.info("Hardware Profiler selected %s (%.1f/%.1f GB RAM free/total, tier=%s)", label, available_ram_gb, total_ram_gb, tier)
             return HardwareProfile(
                 backend="pytorch_mps",
                 device="mps",
                 device_label=label,
                 use_fp16=False,
                 threads_capped_to=max_threads,
+                cpu_logical_cores=logical_cores,
+                total_ram_gb=total_ram_gb,
+                available_ram_gb=available_ram_gb,
+                tier=tier,
+                vlm_capable=bool(total_ram_gb >= 12.0 and not low_free_ram),
             )
 
         # 3. Intel / AMD CPU via OpenVINO IR
         cpu_name = platform.processor() or platform.machine() or "x86_64"
+        tier = "balanced" if (total_ram_gb >= 12.0 and not low_free_ram and logical_cores >= 4) else "lite"
+        vlm_capable = bool(total_ram_gb >= 12.0 and not low_free_ram and logical_cores >= 4)
         if forced in {"auto", "openvino"}:
             try:
                 import openvino as ov
@@ -122,10 +186,13 @@ class AdaptiveModelManager:
                     core.set_property("CPU", {"INFERENCE_NUM_THREADS": max_threads})
                 label = f"CPU: OpenVINO ({cpu_name[:32]})"
                 logger.info(
-                    "Hardware Profiler selected %s (threads capped to %d/%d)",
+                    "Hardware Profiler selected %s (threads %d/%d, %.1f/%.1f GB RAM free/total, tier=%s)",
                     label,
                     max_threads,
                     logical_cores,
+                    available_ram_gb,
+                    total_ram_gb,
+                    tier,
                 )
                 return HardwareProfile(
                     backend="openvino",
@@ -133,6 +200,11 @@ class AdaptiveModelManager:
                     device_label=label,
                     use_fp16=False,
                     threads_capped_to=max_threads,
+                    cpu_logical_cores=logical_cores,
+                    total_ram_gb=total_ram_gb,
+                    available_ram_gb=available_ram_gb,
+                    tier=tier,
+                    vlm_capable=vlm_capable,
                 )
             except Exception as exc:
                 logger.warning(
@@ -142,13 +214,106 @@ class AdaptiveModelManager:
 
         # 4. Fallback plain PyTorch CPU
         label = f"CPU: PyTorch ({cpu_name[:32]})"
-        logger.info("Hardware Profiler selected %s (threads capped to %d)", label, max_threads)
+        logger.info("Hardware Profiler selected %s (threads=%d, %.1f/%.1f GB RAM free/total, tier=lite)", label, max_threads, available_ram_gb, total_ram_gb)
         return HardwareProfile(
             backend="pytorch_cpu",
             device="cpu",
             device_label=label,
             use_fp16=False,
             threads_capped_to=max_threads,
+            cpu_logical_cores=logical_cores,
+            total_ram_gb=total_ram_gb,
+            available_ram_gb=available_ram_gb,
+            tier="lite" if (low_free_ram or self.profile_is_cpu_fallback(total_ram_gb, logical_cores)) else tier,
+            vlm_capable=vlm_capable,
+        )
+
+    @staticmethod
+    def profile_is_cpu_fallback(total_ram_gb: float, logical_cores: int) -> bool:
+        return total_ram_gb < 16.0 or logical_cores < 6
+
+    @staticmethod
+    def recommend_preset_for_specs(
+        backend: str,
+        total_ram_gb: float,
+        cpu_logical_cores: int,
+        vram_gb: float = 0.0,
+        gpu_name: str = "",
+        num_cameras: int = 1,
+        available_ram_gb: Optional[float] = None,
+    ) -> HardwareSpecPreset:
+        """Compute deterministic camera, inference, and VLM preset purely from PC specs + free RAM + camera count."""
+        cams = max(1, int(num_cameras or 1))
+        avail = float(available_ram_gb) if available_ram_gb is not None else float(total_ram_gb)
+        low_free_ram = avail < 6.5
+
+        if low_free_ram:
+            tier = "lite"
+            base_fps, inf_sz, obj_sz = 4.5, 480, 640
+            cap_w, cap_h, cap_fps = 960, 540, 8.0
+            stream_w, jpeg_q = 768, 72
+            vlm_backend, vlm_on, vlm_int = "off", False, 6.0
+        elif backend == "pytorch_cuda" and vram_gb >= 6.0 and total_ram_gb >= 16.0:
+            tier = "high_gpu"
+            base_fps, inf_sz, obj_sz = 12.0, 640, 960
+            cap_w, cap_h, cap_fps = 1280, 720, 15.0
+            stream_w, jpeg_q = 1024, 82
+            vlm_backend, vlm_on, vlm_int = "openvino_local", True, 2.5
+        elif total_ram_gb >= 12.0 and cpu_logical_cores >= 4 and backend in {"openvino", "pytorch_cuda", "pytorch_mps"}:
+            tier = "balanced"
+            base_fps, inf_sz, obj_sz = 8.0, 640, 960
+            cap_w, cap_h, cap_fps = 1280, 720, 10.0
+            stream_w, jpeg_q = 960, 78
+            vlm_backend, vlm_on, vlm_int = "openvino_local", True, 4.5
+        else:
+            tier = "lite"
+            base_fps, inf_sz, obj_sz = 4.5, 480, 640
+            cap_w, cap_h, cap_fps = 960, 540, 8.0
+            stream_w, jpeg_q = 768, 72
+            vlm_backend, vlm_on, vlm_int = "off", False, 6.0
+
+        # Scale FPS & capture bandwidth gracefully across multiple concurrent cameras
+        scale = 1.0 if cams == 1 else (0.65 if cams == 2 else max(0.35, 1.4 / cams))
+        target_fps = round(max(1.5, base_fps * scale), 1)
+        if cams >= 3 and tier != "high_gpu":
+            cap_w, cap_h = min(cap_w, 960), min(cap_h, 540)
+            stream_w = min(stream_w, 768)
+
+        return HardwareSpecPreset(
+            tier=tier,
+            total_ram_gb=round(float(total_ram_gb), 1),
+            vram_gb=round(float(vram_gb), 1),
+            cpu_logical_cores=int(cpu_logical_cores),
+            gpu_name=str(gpu_name or ""),
+            vlm_capable=bool(vlm_on),
+            active_cameras=cams,
+            target_fps=target_fps,
+            inference_imgsz=inf_sz,
+            object_detect_imgsz=obj_sz,
+            capture_width=cap_w,
+            capture_height=cap_h,
+            capture_fps=cap_fps,
+            stream_max_width=stream_w,
+            jpeg_quality=jpeg_q,
+            vlm_backend=vlm_backend,
+            enable_vlm_activity=vlm_on,
+            vlm_interval_seconds=round(vlm_int / min(1.0, scale), 1) if vlm_on else vlm_int,
+            available_ram_gb=round(avail, 1),
+        )
+
+    def recommend_runtime_preset(self, num_cameras: int = 1) -> HardwareSpecPreset:
+        try:
+            avail_now = round(float(psutil.virtual_memory().available) / (1024 ** 3), 1)
+        except Exception:
+            avail_now = self.profile.available_ram_gb
+        return self.recommend_preset_for_specs(
+            backend=self.profile.backend,
+            total_ram_gb=self.profile.total_ram_gb,
+            cpu_logical_cores=self.profile.cpu_logical_cores,
+            vram_gb=self.profile.vram_gb,
+            gpu_name=self.profile.gpu_name,
+            num_cameras=num_cameras,
+            available_ram_gb=avail_now,
         )
 
     def _ensure_pt_model(self, filename: str) -> Path:
@@ -411,8 +576,9 @@ class AdaptiveModelManager:
         active_cameras: int,
         staff_tracks_active: int,
         imgsz: int,
+        camera_health: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
-        """Collect real-time CPU, RAM, and optional GPU telemetry."""
+        """Collect real-time CPU, RAM, GPU, and hardware-preset telemetry."""
         gpu_memory_mb: Optional[float] = None
         gpu_util: Optional[float] = None
 
@@ -427,9 +593,20 @@ class AdaptiveModelManager:
             except Exception:
                 pass
 
+        preset = self.recommend_runtime_preset(num_cameras=max(1, active_cameras))
         return {
             "device_label": self.profile.device_label,
             "backend": self.profile.backend,
+            "hardware_tier": preset.tier,
+            "total_ram_gb": preset.total_ram_gb,
+            "vram_gb": preset.vram_gb,
+            "cpu_cores": preset.cpu_logical_cores,
+            "recommended_fps": preset.target_fps,
+            "recommended_imgsz": preset.inference_imgsz,
+            "recommended_capture_res": preset.capture_res_label,
+            "recommended_stream_width": preset.stream_max_width,
+            "recommended_vlm_backend": preset.vlm_backend,
+            "camera_health": list(camera_health or []),
             "fps": round(fps, 2),
             "inference_latency_ms": round(latency_ms, 1),
             "cpu_percent": round(psutil.cpu_percent(interval=None), 1),

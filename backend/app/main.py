@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import sys
 import time
@@ -22,6 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 from sqlalchemy.orm import Session, selectinload
 
 from app.auto_detect import (
@@ -31,7 +33,7 @@ from app.auto_detect import (
     select_best_snap_candidate,
 )
 from app.config import get_settings
-from app.database import SessionLocal, get_db, init_db
+from app.database import SessionLocal, engine, get_db, init_db
 from app.middleware import LicenseCheckMiddleware, validate_license_key
 from app.models import AlertEvent, AttendanceLog, Camera, Employee, PhoneUsageSession, SystemSettings, Zone, utcnow
 from app.rule_engine import (
@@ -92,8 +94,42 @@ from app.telegram_notifier import (
     resolve_telegram_config,
     send_telegram_message_sync,
 )
-from app.tryon_routes import router as tryon_router
 from app.ws_manager import ws_manager
+
+
+def _setup_rotating_logging() -> None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        log_dir = Path(__file__).resolve().parents[2] / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            str(log_dir / "backend_app.log"), maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s"))
+        root_logger = logging.getLogger("backend")
+        if not any(isinstance(h, RotatingFileHandler) for h in root_logger.handlers):
+            root_logger.addHandler(handler)
+            root_logger.setLevel(logging.INFO)
+    except Exception:
+        pass
+
+
+_setup_rotating_logging()
+
+
+async def _sqlite_wal_checkpoint_loop() -> None:
+    """Periodically checkpoint SQLite WAL so 24/7 client PCs never accumulate multi-GB -wal files."""
+    while True:
+        await asyncio.sleep(600.0)
+        try:
+            if str(engine.url).startswith("sqlite"):
+                with engine.connect() as conn:
+                    conn.execute(text("PRAGMA wal_checkpoint(PASSIVE)"))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
 
 def _get_or_create_settings(db: Session) -> SystemSettings:
@@ -327,24 +363,27 @@ async def lifespan(_: FastAPI):
     finally:
         db_up.close()
     summary_task = None
+    wal_task = None
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         summary_task = asyncio.create_task(
             run_shift_summary_loop(lambda: ws_manager.camera_monitors)
         )
+        wal_task = asyncio.create_task(_sqlite_wal_checkpoint_loop())
     try:
         yield
     finally:
-        if summary_task is not None:
-            summary_task.cancel()
-            try:
-                await summary_task
-            except asyncio.CancelledError:
-                pass
+        for task in (summary_task, wal_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
 
 app = FastAPI(
-    title="Dinestroom-Style CCTV AI Monitoring Backend",
-    version="1.0.0",
+    title="VisionOps Office CCTV AI",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -358,8 +397,22 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+def _require_tryon_enabled() -> None:
+    if not get_settings().enable_tryon_module:
+        raise HTTPException(status_code=404, detail="Not found")
+
+
 app.add_middleware(LicenseCheckMiddleware)
-app.include_router(tryon_router)
+try:
+    from app.tryon_routes import router as tryon_router
+
+    app.include_router(
+        tryon_router,
+        dependencies=[Depends(_require_tryon_enabled)],
+        include_in_schema=bool(cfg.enable_tryon_module),
+    )
+except ImportError:
+    pass
 
 
 @app.get("/health")
@@ -1340,9 +1393,139 @@ def get_kpis(db: Session = Depends(get_db)):
     return compute_daily_kpis(db)
 
 
+class HardwarePresetApplyBody(BaseModel):
+    hardware_tier: Optional[str] = Field(default=None, max_length=32)
+    target_fps: Optional[float] = Field(default=None, ge=0.5, le=30.0)
+    inference_imgsz: Optional[int] = Field(default=None, ge=320, le=1280)
+    object_detect_imgsz: Optional[int] = Field(default=None, ge=320, le=1280)
+    vlm_backend: Optional[str] = Field(default=None, pattern="^(openvino_local|openai_compatible|off)$")
+    enable_vlm_activity: Optional[bool] = None
+    vlm_interval_seconds: Optional[float] = Field(default=None, ge=1.5, le=30.0)
+    max_stream_width: Optional[int] = Field(default=None, ge=480, le=1920)
+    live_stream_jpeg_quality: Optional[int] = Field(default=None, ge=50, le=98)
+    force: bool = False
+
+
+def _probe_host_hardware_preset(active_cameras: int = 1) -> dict:
+    """Compute PC hardware tier & recommended camera/model parameters cleanly from host specs."""
+    try:
+        import psutil
+        ram_gb = round(psutil.virtual_memory().total / (1024 ** 3), 1)
+        cpu_cores = int(os.cpu_count() or 4)
+    except Exception:
+        ram_gb = 16.0
+        cpu_cores = int(os.cpu_count() or 4)
+
+    vram_gb = 0.0
+    gpu_name = ""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            vram_gb = round(float(props.total_memory) / (1024 ** 3), 1)
+            gpu_name = str(props.name or "")
+    except Exception:
+        pass
+
+    cams = max(1, int(active_cameras or 1))
+    if vram_gb >= 6.0 and ram_gb >= 16.0:
+        tier = "high_gpu"
+        base_fps, base_inf, base_obj = 12.0, 640, 960
+        cap_w, cap_h, cap_fps = 1280, 720, 15.0
+        vlm_backend, vlm_on, vlm_int = "openvino_local", True, 2.5
+        stream_w, jpeg_q = 1024, 82
+    elif ram_gb >= 12.0 and cpu_cores >= 4:
+        tier = "balanced"
+        base_fps, base_inf, base_obj = 8.0, 640, 960
+        cap_w, cap_h, cap_fps = 1280, 720, 10.0
+        vlm_backend, vlm_on, vlm_int = "openvino_local", True, 4.5
+        stream_w, jpeg_q = 960, 78
+    else:
+        tier = "lite"
+        base_fps, base_inf, base_obj = 4.5, 480, 640
+        cap_w, cap_h, cap_fps = 960, 540, 8.0
+        vlm_backend, vlm_on, vlm_int = "off", False, 6.0
+        stream_w, jpeg_q = 768, 72
+
+    scale = 1.0 if cams == 1 else (0.65 if cams == 2 else max(0.35, 1.4 / cams))
+    rec_fps = round(max(1.5, base_fps * scale), 1)
+    return {
+        "hardware_tier": tier,
+        "total_ram_gb": ram_gb,
+        "vram_gb": vram_gb,
+        "gpu_name": gpu_name,
+        "cpu_cores": cpu_cores,
+        "active_cameras": cams,
+        "target_fps": rec_fps,
+        "inference_imgsz": base_inf,
+        "object_detect_imgsz": base_obj,
+        "capture_width": cap_w,
+        "capture_height": cap_h,
+        "capture_fps": cap_fps,
+        "recommended_capture_res": f"{cap_w}x{cap_h}@{int(cap_fps)}fps",
+        "vlm_backend": vlm_backend,
+        "enable_vlm_activity": vlm_on,
+        "vlm_interval_seconds": round(vlm_int / min(1.0, scale), 1) if vlm_on else vlm_int,
+        "max_stream_width": stream_w,
+        "live_stream_jpeg_quality": jpeg_q,
+    }
+
+
 @app.get("/api/hardware", response_model=HardwareTelemetryPayload)
 def get_hardware_status():
     return HardwareTelemetryPayload(**ws_manager.latest_hardware)
+
+
+@app.get("/api/hardware/profile")
+def get_hardware_profile(db: Session = Depends(get_db)):
+    cams = max(1, db.query(Camera).filter(Camera.enabled.is_(True)).count())
+    preset = _probe_host_hardware_preset(cams)
+    return {
+        "preset": preset,
+        "live_hardware": ws_manager.latest_hardware,
+    }
+
+
+@app.post("/api/hardware/apply-preset", response_model=SystemSettingsOut)
+async def apply_hardware_preset(
+    payload: Optional[HardwarePresetApplyBody] = None,
+    db: Session = Depends(get_db),
+):
+    """Apply PC hardware-recommended FPS, inference resolution, stream cap & VLM preset."""
+    row = _get_or_create_settings(db)
+    force = bool(payload.force) if payload else False
+    if not force and not bool(getattr(row, "auto_hardware_tune", True)):
+        return row
+
+    cams = max(1, db.query(Camera).filter(Camera.enabled.is_(True)).count())
+    rec = _probe_host_hardware_preset(cams)
+
+    row.detected_hardware_tier = (payload.hardware_tier if payload and payload.hardware_tier else rec["hardware_tier"])
+    row.target_fps = float(payload.target_fps if payload and payload.target_fps is not None else rec["target_fps"])
+    row.inference_imgsz = int(payload.inference_imgsz if payload and payload.inference_imgsz is not None else rec["inference_imgsz"])
+    row.object_detect_imgsz = int(
+        payload.object_detect_imgsz if payload and payload.object_detect_imgsz is not None else rec["object_detect_imgsz"]
+    )
+    row.vlm_backend = str(payload.vlm_backend if payload and payload.vlm_backend else rec["vlm_backend"])
+    row.enable_vlm_activity = bool(
+        payload.enable_vlm_activity if payload and payload.enable_vlm_activity is not None else rec["enable_vlm_activity"]
+    )
+    row.vlm_interval_seconds = float(
+        payload.vlm_interval_seconds if payload and payload.vlm_interval_seconds is not None else rec["vlm_interval_seconds"]
+    )
+    row.max_stream_width = int(
+        payload.max_stream_width if payload and payload.max_stream_width is not None else rec["max_stream_width"]
+    )
+    row.live_stream_jpeg_quality = int(
+        payload.live_stream_jpeg_quality if payload and payload.live_stream_jpeg_quality is not None else rec["live_stream_jpeg_quality"]
+    )
+    if force:
+        row.auto_hardware_tune = True
+    row.updated_at = utcnow()
+    db.commit()
+    db.refresh(row)
+    await ws_manager.notify_config_updated()
+    return row
 
 
 @app.get("/api/cameras/{camera_id}/monitor", response_model=CameraMonitorSummary)

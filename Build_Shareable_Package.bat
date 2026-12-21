@@ -29,8 +29,8 @@ if exist "frontend\node_modules" (
     popd
 )
 
-echo [2/4] Copying clean application source (excluding private DB/MP4/logs/.env)...
-robocopy "%~dp0backend" "%STAGE_DIR%\backend" /E /XD __pycache__ tests .pytest_cache tryon_media /XF *.db *.db-wal *.db-shm *.pyc >nul
+echo [2/4] Copying clean Office CCTV source (excluding private DB/MP4/logs/.env ^& unused Try-On/Waiter files)...
+robocopy "%~dp0backend" "%STAGE_DIR%\backend" /E /XD __pycache__ tests .pytest_cache tryon_media /XF tryon_routes.py tryon_schemas.py *.db *.db-wal *.db-shm *.pyc >nul
 robocopy "%~dp0vision-engine\app" "%STAGE_DIR%\vision-engine\app" /E /XD __pycache__ /XF *.pyc >nul
 robocopy "%~dp0vision-engine\scripts" "%STAGE_DIR%\vision-engine\scripts" /E /XD __pycache__ /XF *.pyc >nul
 copy /Y "%~dp0vision-engine\requirements.txt" "%STAGE_DIR%\vision-engine\requirements.txt" >nul
@@ -41,11 +41,13 @@ if "%_BUNDLE_MODELS%"=="1" (
     robocopy "%~dp0vision-engine\models" "%STAGE_DIR%\vision-engine\models" /E >nul
 )
 
-robocopy "%~dp0frontend" "%STAGE_DIR%\frontend" /E /XD node_modules .vite >nul
+robocopy "%~dp0frontend" "%STAGE_DIR%\frontend" /E /XD node_modules .vite /XF TryOn360Viewer.tsx VirtualTryOnPage.tsx WaiterMobileView.tsx >nul
 
 for %%F in (
     .env.example
     Install_VisionOps.bat
+    Stop_VisionOps.bat
+    Uninstall_VisionOps.bat
     start_office_server.bat
     ensure_runtime.bat
     setup_office_pc.bat
@@ -57,17 +59,22 @@ for %%F in (
 
 echo [3/4] Writing client Quick-Start instructions...
 (
-echo VisionOps CCTV AI - Quick Start Guide
-echo ====================================
+echo VisionOps Office CCTV AI - Quick Start Guide
+echo ===========================================
 echo.
 echo 1. Extract this entire ZIP folder to C:\VisionOps
 echo 2. Double-click: Install_VisionOps.bat
-echo    - Automatically installs Python, Node.js, Dependencies ^& AI Models
+echo    - Detects your PC specs ^(Total + Free RAM, CPU cores, NVIDIA GPU/VRAM^)
+echo    - Installs Python, Node.js, optimal CUDA/OpenVINO runtime ^& AI Models
+echo    - Auto-tunes Camera Resolution, FPS ^& VLM to match available resources
 echo    - Creates a Desktop shortcut "VisionOps CCTV AI"
 echo    - Opens the dashboard automatically at http://localhost:8000
 echo.
-echo Optional Flags:
-echo    Install_VisionOps.bat --skip-vlm   ^(For PCs with ^<12 GB RAM^)
+echo Controls:
+echo    start_office_server.bat            ^(Start Dashboard ^& AI Engine^)
+echo    Stop_VisionOps.bat                 ^(Stop all VisionOps background tasks^)
+echo    Uninstall_VisionOps.bat            ^(Cleanly remove .venv, models, shortcuts ^& rules^)
+echo    Install_VisionOps.bat --skip-vlm   ^(Force Lite CPU mode, skip 2.5 GB VLM^)
 ) > "%STAGE_DIR%\HOW_TO_INSTALL.txt"
 
 echo [4/4] Creating shareable ZIP: %ZIP_PATH% ...

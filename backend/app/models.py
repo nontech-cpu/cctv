@@ -109,6 +109,9 @@ class SystemSettings(Base):
     shift_summary_sent_emp_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     pose_model_name: Mapped[str] = mapped_column(String(32), default="yolo11n-pose", nullable=False)
     enable_waiter_call_alerts: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    auto_hardware_tune: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    detected_hardware_tier: Mapped[str] = mapped_column(String(32), default="auto", nullable=False)
+    max_stream_width: Mapped[int] = mapped_column(Integer, default=960, nullable=False)
     tryon_gpu_dispatch_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 

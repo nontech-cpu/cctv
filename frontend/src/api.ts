@@ -88,7 +88,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const raw = err instanceof Error ? err.message : String(err);
     if (/failed to fetch|networkerror|load failed/i.test(raw)) {
       throw new Error(
-        `Backend unreachable (${API_BASE_URL}${path}). Start local server with start_tryon_local.bat (or start_office_server.bat on Office PC) and refresh.`
+        `Backend unreachable (${API_BASE_URL}${path}). Start VisionOps server with start_office_server.bat and refresh.`
       );
     }
     throw err;
@@ -116,6 +116,11 @@ export const api = {
     request<SystemSettings>("/api/settings", {
       method: "PUT",
       body: JSON.stringify(data),
+    }),
+  applyHardwarePreset: (force = true) =>
+    request<SystemSettings>("/api/hardware/apply-preset", {
+      method: "POST",
+      body: JSON.stringify({ force }),
     }),
   sendTestTelegram: (data?: { bot_token?: string; chat_id?: string }) =>
     request<{ ok: boolean; detail: string }>("/api/settings/telegram-test", {

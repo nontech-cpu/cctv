@@ -4,7 +4,9 @@ from functools import lru_cache
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ROOT_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
+ROOT_DIR = Path(__file__).resolve().parents[2]
+ROOT_ENV_PATH = ROOT_DIR / ".env"
+DEFAULT_SQLITE_URL = f"sqlite:///{(ROOT_DIR / 'cctv_monitor.db').as_posix()}"
 
 
 class Settings(BaseSettings):
@@ -16,21 +18,22 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    database_url: str = "sqlite:///./cctv_monitor.db"
+    database_url: str = DEFAULT_SQLITE_URL
     backend_host: str = "0.0.0.0"
     backend_port: int = 8000
     default_camera_source: str = "0"
-    default_camera_name: str = "Main Dining Camera"
-    default_camera_location: str = "Main Floor"
+    default_camera_name: str = "Main Office Camera"
+    default_camera_location: str = "Office Floor"
     license_enforcement: str = "optional"
-    license_key: str = "DINESTROOM-DEV-LOCAL-2026"
+    license_key: str = "VISIONOPS-OFFICE-2026"
+    enable_tryon_module: bool = False
     cors_origins: str = "*"
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     telegram_attendance_only: bool = True
 
-    # Virtual Try-On & Modal Serverless GPU Configuration
+    # Optional Virtual Try-On & Serverless GPU Configuration (disabled unless ENABLE_TRYON_MODULE=true)
     backend_public_url: str = "http://localhost:8000"
     tryon_storage_backend: str = "local"  # local | s3
     tryon_media_dir: str = "./tryon_media"

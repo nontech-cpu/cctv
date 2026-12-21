@@ -118,9 +118,10 @@ class VisionEngineService:
     def __init__(self) -> None:
         self.cfg = get_vision_settings()
         self.headers = {"X-License-Key": self.cfg.license_key}
+        model_dir = self.cfg.resolved_model_cache_dir()
         self.model_manager = AdaptiveModelManager(
             force_device=self.cfg.force_device,
-            model_cache_dir=self.cfg.model_cache_dir,
+            model_cache_dir=model_dir,
         )
         self.thresholds = DynamicThresholds()
         self.streams: dict[int, CameraStream] = {}
@@ -132,7 +133,7 @@ class VisionEngineService:
         self._object_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="obj-det")
         self._object_futures: dict[int, Future] = {}
         self.vlm_engine = VLMActivityEngine(
-            model_cache_dir=self.cfg.model_cache_dir,
+            model_cache_dir=model_dir,
             threads=self.model_manager.profile.threads_capped_to,
         )
         self._vlm_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vlm-act")
@@ -157,6 +158,8 @@ class VisionEngineService:
         self._ws_send_queue: Optional[asyncio.Queue[str]] = None
         self._live_notify: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._auto_preset_pushed_sig: Optional[tuple[str, int]] = None
+        self._last_auto_preset_push: float = 0.0
 
     def fetch_and_apply_config(self) -> bool:
         """Pull cameras, zones, and rule thresholds dynamically from backend."""
@@ -250,7 +253,54 @@ class VisionEngineService:
             vlm_min_confidence=float(s.get("vlm_min_confidence", 0.55)),
             pose_model_name=str(s.get("pose_model_name", "yolo11n-pose") or "yolo11n-pose"),
             enable_waiter_call_alerts=bool(s.get("enable_waiter_call_alerts", False)),
+            auto_hardware_tune=bool(s.get("auto_hardware_tune", True)),
+            max_stream_width=int(s.get("max_stream_width", 960)),
         )
+
+        cameras = data.get("cameras", [])
+        enabled_cams_count = max(1, sum(1 for c in cameras if c.get("enabled", True)))
+        hw_preset = self.model_manager.recommend_runtime_preset(num_cameras=enabled_cams_count)
+        backend_tier = str(s.get("detected_hardware_tier", "auto") or "auto").lower()
+        now_m = time.monotonic()
+        if (
+            self.cfg.auto_hardware_tune
+            and new_thresholds.auto_hardware_tune
+            and (
+                backend_tier in {"", "auto"}
+                or self._auto_preset_pushed_sig != (hw_preset.tier, enabled_cams_count)
+            )
+            and (now_m - self._last_auto_preset_push) > 10.0
+        ):
+            self._auto_preset_pushed_sig = (hw_preset.tier, enabled_cams_count)
+            self._last_auto_preset_push = now_m
+            # Override thresholds locally immediately & persist to backend settings without ping-pong
+            new_thresholds.target_fps = hw_preset.target_fps
+            new_thresholds.inference_imgsz = hw_preset.inference_imgsz
+            new_thresholds.object_detect_imgsz = hw_preset.object_detect_imgsz
+            new_thresholds.vlm_backend = hw_preset.vlm_backend
+            new_thresholds.enable_vlm_activity = hw_preset.enable_vlm_activity
+            new_thresholds.vlm_interval_seconds = hw_preset.vlm_interval_seconds
+            new_thresholds.max_stream_width = hw_preset.stream_max_width
+            new_thresholds.live_stream_jpeg_quality = hw_preset.jpeg_quality
+            try:
+                requests.post(
+                    f"{self.cfg.backend_url.rstrip('/')}/api/hardware/apply-preset",
+                    headers=self.headers,
+                    json={
+                        "hardware_tier": hw_preset.tier,
+                        "target_fps": hw_preset.target_fps,
+                        "inference_imgsz": hw_preset.inference_imgsz,
+                        "object_detect_imgsz": hw_preset.object_detect_imgsz,
+                        "vlm_backend": hw_preset.vlm_backend,
+                        "enable_vlm_activity": hw_preset.enable_vlm_activity,
+                        "vlm_interval_seconds": hw_preset.vlm_interval_seconds,
+                        "max_stream_width": hw_preset.stream_max_width,
+                        "live_stream_jpeg_quality": hw_preset.jpeg_quality,
+                    },
+                    timeout=3.0,
+                )
+            except Exception as push_exc:
+                logger.debug("Auto hardware preset sync skipped: %s", push_exc)
 
         # Ensure models are loaded/exported for current pose & object resolutions
         self.model_manager.load_models(
@@ -260,7 +310,6 @@ class VisionEngineService:
             pose_model_name=new_thresholds.pose_model_name,
         )
 
-        cameras = data.get("cameras", [])
         zones_raw = data.get("zones", [])
         zones_by_cam: dict[int, list[ZoneConfig]] = {}
         new_zone_states: dict[int, str] = {}
@@ -303,6 +352,9 @@ class VisionEngineService:
                         source=source,
                         name=name,
                         low_latency_drain=new_thresholds.rtsp_low_latency_drain,
+                        max_width=hw_preset.capture_width,
+                        max_height=hw_preset.capture_height,
+                        target_capture_fps=hw_preset.capture_fps,
                     )
                     stream.start()
                     self.streams[cid] = stream
@@ -317,6 +369,11 @@ class VisionEngineService:
                 else:
                     self.streams[cid].update_source(source=source, name=name)
                     self.streams[cid].set_low_latency_drain(new_thresholds.rtsp_low_latency_drain)
+                    self.streams[cid].update_capture_profile(
+                        max_width=hw_preset.capture_width,
+                        max_height=hw_preset.capture_height,
+                        target_capture_fps=hw_preset.capture_fps,
+                    )
 
                 cam_zones = zones_by_cam.get(cid, [])
                 self.analyzers[cid].update_zones(cam_zones)
@@ -628,6 +685,12 @@ class VisionEngineService:
                 continue
 
             frame_interval = 1.0 / max(0.5, thresholds.target_fps)
+            try:
+                import psutil as _ps_loop
+                if _ps_loop.virtual_memory().percent >= 88.0:
+                    frame_interval = max(frame_interval * 1.5, 0.35)
+            except Exception:
+                pass
             did_work = False
 
             for cid, stream in cam_items:
@@ -762,23 +825,28 @@ class VisionEngineService:
                                 bw_px = max(40.0, bx1_p - bx0_p)
                                 bh_px = max(40.0, by1_p - by0_p)
                                 w_pts_px: list[tuple[float, float]] = []
+                                # Focus tight ROI crop on raised ear/head wrist when wrists are far apart vertically (laptop + ear call)
+                                ear_pts_px: list[tuple[float, float]] = []
                                 if kpn and len(kpn) >= 11:
+                                    sh_ys_c = [float(kpn[si][1]) * raw_h_f for si in (5, 6) if float(kpn[si][2]) >= 0.22]
+                                    sh_ref_c = min(sh_ys_c) if sh_ys_c else (by0_p + 0.25 * bh_px)
                                     for wi, ei in ((9, 7), (10, 8)):
                                         if float(kpn[wi][2]) >= 0.22:
                                             wx_p = float(kpn[wi][0]) * raw_w_f
                                             wy_p = float(kpn[wi][1]) * raw_h_f
-                                            w_pts_px.append((wx_p, wy_p))
+                                            target_list = ear_pts_px if wy_p <= (sh_ref_c + 0.08 * bh_px) else w_pts_px
+                                            target_list.append((wx_p, wy_p))
                                             if float(kpn[ei][2]) >= 0.22:
                                                 ex_p = float(kpn[ei][0]) * raw_w_f
                                                 ey_p = float(kpn[ei][1]) * raw_h_f
-                                                w_pts_px.append((wx_p + 0.35 * (wx_p - ex_p), wy_p + 0.35 * (wy_p - ey_p)))
-                                # Always prefer tight wrist+hand ROI crop so distant/small phones fill the crop; fall back to upper body only if wrists are occluded
-                                if w_pts_px:
-                                    pad_px = max(52.0, min(115.0, 0.40 * max(bw_px, bh_px)))
-                                    cx0 = max(0, int(min(p[0] for p in w_pts_px) - pad_px))
-                                    cy0 = max(0, int(min(p[1] for p in w_pts_px) - pad_px))
-                                    cx1 = min(raw_w_f, int(max(p[0] for p in w_pts_px) + pad_px))
-                                    cy1 = min(raw_h_f, int(max(p[1] for p in w_pts_px) + pad_px))
+                                                target_list.append((wx_p + 0.35 * (wx_p - ex_p), wy_p + 0.35 * (wy_p - ey_p)))
+                                crop_anchor_pts = ear_pts_px if ear_pts_px else w_pts_px
+                                if crop_anchor_pts:
+                                    pad_px = max(46.0, min(96.0 if ear_pts_px else 115.0, 0.36 * max(bw_px, bh_px)))
+                                    cx0 = max(0, int(min(p[0] for p in crop_anchor_pts) - pad_px))
+                                    cy0 = max(0, int(min(p[1] for p in crop_anchor_pts) - pad_px))
+                                    cx1 = min(raw_w_f, int(max(p[0] for p in crop_anchor_pts) + pad_px))
+                                    cy1 = min(raw_h_f, int(max(p[1] for p in crop_anchor_pts) + pad_px))
                                 else:
                                     pad_b = max(24.0, 0.16 * max(bw_px, bh_px))
                                     cx0 = max(0, int(bx0_p - pad_b))
@@ -1455,6 +1523,7 @@ class VisionEngineService:
                     active_cameras=sum(1 for _, s in cam_items if s.is_connected),
                     staff_tracks_active=staff_active,
                     imgsz=thresholds.inference_imgsz,
+                    camera_health=[s.get_health_snapshot() for _, s in cam_items],
                 )
                 vlm_st = self.vlm_engine.get_status(
                     VLMConfig(
@@ -1540,7 +1609,10 @@ class VisionEngineService:
                     with self._config_lock:
                         stream = self.streams.get(cid)
                         analyzer = self.analyzers.get(cid)
-                        live_max_dim = max(480, min(2560, int(self.thresholds.live_stream_max_dim)))
+                        live_max_dim = min(
+                            max(480, min(2560, int(self.thresholds.live_stream_max_dim))),
+                            max(480, int(self.thresholds.max_stream_width or 960)),
+                        )
                         live_jpeg_quality = max(50, min(98, int(self.thresholds.live_stream_jpeg_quality)))
                         live_sharpen = bool(self.thresholds.live_stream_sharpening)
                         low_latency_mode = bool(self.thresholds.live_stream_low_latency)
@@ -1815,7 +1887,19 @@ class VisionEngineService:
         logger.info("Vision Engine shut down cleanly.")
 
 
+def _configure_safe_process_priority() -> None:
+    """Keep Windows Desktop compositor (dwm.exe) & UI flicker-free by lowering AI worker priority."""
+    try:
+        if os.name == "nt":
+            import psutil
+
+            psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+    except Exception:
+        pass
+
+
 def main() -> None:
+    _configure_safe_process_priority()
     service = VisionEngineService()
 
     def _handle_sig(*_):

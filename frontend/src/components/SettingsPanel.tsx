@@ -17,8 +17,9 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
 
   const [newCamName, setNewCamName] = useState("");
   const [newCamSource, setNewCamSource] = useState("");
-  const [newCamLocation, setNewCamLocation] = useState("Main Floor");
+  const [newCamLocation, setNewCamLocation] = useState("Office Floor");
   const [addingCam, setAddingCam] = useState(false);
+  const [applyingPreset, setApplyingPreset] = useState(false);
   const [testingTelegram, setTestingTelegram] = useState(false);
   const [detectingTelegram, setDetectingTelegram] = useState(false);
   const [previewingShift, setPreviewingShift] = useState(false);
@@ -121,6 +122,8 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
         shift_summary_enabled: form.shift_summary_enabled,
         shift_summary_absent_minutes: form.shift_summary_absent_minutes,
         pose_model_name: form.pose_model_name,
+        auto_hardware_tune: form.auto_hardware_tune,
+        max_stream_width: form.max_stream_width,
       });
       setForm(updated);
       setStatusMsg(
@@ -234,6 +237,58 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
             <div className="text-sm text-slate-400">Loading settings...</div>
           ) : (
             <>
+              <div className="rounded-lg border border-indigo-500/30 bg-indigo-950/20 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-indigo-200">
+                      PC Hardware Auto-Tuner ({(hardware?.hardware_tier || form.detected_hardware_tier || "auto").toUpperCase()})
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {hardware?.total_ram_gb ? `${hardware.total_ram_gb} GB RAM` : "Auto RAM"}{" "}
+                      {hardware?.cpu_cores ? `• ${hardware.cpu_cores} Threads` : ""}{" "}
+                      {hardware?.recommended_capture_res ? `• Cam Cap ${hardware.recommended_capture_res}` : ""}{" "}
+                      {hardware?.recommended_fps ? `• ${hardware.recommended_fps} FPS` : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={applyingPreset}
+                    onClick={() => {
+                      setApplyingPreset(true);
+                      setErrorMsg(null);
+                      setStatusMsg(null);
+                      void api
+                        .applyHardwarePreset(true)
+                        .then((res) => {
+                          setForm(res);
+                          setStatusMsg(
+                            `Applied PC-matched profile (${(res.detected_hardware_tier || "auto").toUpperCase()}): ${res.target_fps} FPS, ${res.inference_imgsz}px, stream ${res.max_stream_width}px.`
+                          );
+                        })
+                        .catch((err) =>
+                          setErrorMsg(err instanceof Error ? err.message : "Failed to apply hardware preset.")
+                        )
+                        .finally(() => setApplyingPreset(false));
+                    }}
+                    className="rounded-lg border border-indigo-500/40 bg-indigo-600/25 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-600/40 disabled:opacity-50"
+                  >
+                    {applyingPreset ? "Optimizing..." : "Auto-Optimize for This PC"}
+                  </button>
+                </div>
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={form.auto_hardware_tune ?? true}
+                    onChange={(e) =>
+                      setForm({ ...form, auto_hardware_tune: e.target.checked })
+                    }
+                    className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600"
+                  />
+                  <span>
+                    Auto-tune Camera Resolution, FPS &amp; VLM dynamically to PC specs on startup
+                  </span>
+                </label>
+              </div>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 {numField(
                   "Target Processing FPS",

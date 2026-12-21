@@ -99,6 +99,9 @@ export interface SystemSettings {
   shift_summary_absent_minutes: number;
   pose_model_name: "yolo11n-pose" | "yolo11s-pose";
   enable_waiter_call_alerts?: boolean;
+  auto_hardware_tune?: boolean;
+  detected_hardware_tier?: string;
+  max_stream_width?: number;
   updated_at: string;
 }
 
@@ -247,9 +250,30 @@ export interface CameraMonitorSummary {
   timestamp?: string | null;
 }
 
+export interface CameraHealthTelemetry {
+  camera_id: number;
+  name: string;
+  connected: boolean;
+  reconnect_count: number;
+  last_error: string;
+  capture_res: string;
+  measured_fps: number;
+  last_frame_age_s: number;
+}
+
 export interface HardwareTelemetry {
   device_label: string;
   backend: string;
+  hardware_tier?: string;
+  total_ram_gb?: number;
+  vram_gb?: number;
+  cpu_cores?: number;
+  recommended_fps?: number;
+  recommended_imgsz?: number;
+  recommended_capture_res?: string;
+  recommended_stream_width?: number;
+  recommended_vlm_backend?: string;
+  camera_health?: CameraHealthTelemetry[];
   fps: number;
   inference_latency_ms: number;
   cpu_percent: number;

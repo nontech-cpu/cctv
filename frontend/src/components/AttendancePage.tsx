@@ -231,7 +231,7 @@ export function AttendancePage({ attendanceVersion }: Props) {
             Office &amp; Cleaning Attendance
           </h1>
           <p className="text-xs text-slate-400">
-            Face recognition (YuNet + SFace ONNX) + ByteTrack continuity tracks arrival, shift punctuality, and automatic exit times.
+            Face recognition (InsightFace SCRFD + ArcFace 512-D) + BoT-SORT OSNet-AIN 360° Re-ID tracks arrival, shift punctuality, and automatic exit times.
           </p>
         </div>
 

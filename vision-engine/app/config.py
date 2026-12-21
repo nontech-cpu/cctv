@@ -4,7 +4,9 @@ from functools import lru_cache
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+VISION_ROOT_DIR = Path(__file__).resolve().parents[1]
 ROOT_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
+DEFAULT_MODELS_DIR = str(VISION_ROOT_DIR / "models")
 
 
 class VisionSettings(BaseSettings):
@@ -17,8 +19,16 @@ class VisionSettings(BaseSettings):
     backend_url: str = "http://localhost:8000"
     backend_ws_url: str = "ws://localhost:8000"
     force_device: str = "auto"  # auto | cuda | openvino | mps | cpu
-    model_cache_dir: str = "./models"
-    license_key: str = "DINESTROOM-DEV-LOCAL-2026"
+    model_cache_dir: str = DEFAULT_MODELS_DIR
+    auto_hardware_tune: bool = True
+    license_key: str = "VISIONOPS-OFFICE-2026"
+
+    def resolved_model_cache_dir(self) -> str:
+        raw = (self.model_cache_dir or "").strip()
+        if not raw or raw in {"./models", "models", ".\\models"}:
+            return DEFAULT_MODELS_DIR
+        p = Path(raw)
+        return str(p if p.is_absolute() else (VISION_ROOT_DIR / p).resolve())
 
 
 @lru_cache(maxsize=1)
