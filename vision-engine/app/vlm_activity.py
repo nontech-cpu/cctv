@@ -232,8 +232,21 @@ class VLMActivityEngine:
                     )
                     snapshot_download(repo_id=model_id.strip(), local_dir=str(local_dir))
 
-                logger.info("Loading OpenVINO GenAI VLMPipeline on CPU from %s ...", local_dir)
-                self._ov_pipe = openvino_genai.VLMPipeline(str(local_dir), "CPU")
+                vlm_threads = max(1, min(2, self.threads // 2))
+                logger.info(
+                    "Loading OpenVINO GenAI VLMPipeline on CPU from %s (threads=%d) ...",
+                    local_dir,
+                    vlm_threads,
+                )
+                try:
+                    self._ov_pipe = openvino_genai.VLMPipeline(
+                        str(local_dir),
+                        "CPU",
+                        INFERENCE_NUM_THREADS=vlm_threads,
+                        PERFORMANCE_HINT="LATENCY",
+                    )
+                except TypeError:
+                    self._ov_pipe = openvino_genai.VLMPipeline(str(local_dir), "CPU")
                 self._loaded_model_id = model_id
                 self._last_error = ""
                 logger.info("OpenVINO GenAI VLM ready (%s)", model_id)

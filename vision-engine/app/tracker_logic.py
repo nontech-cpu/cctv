@@ -341,11 +341,15 @@ class _AppearanceEncoder:
 
     HSV_DIM = 48
     OSNET_DIM = 256
+    OSNET_REFRESH_INTERVAL = 12
 
     def __init__(self, model_cache_dir: Optional[Any] = None) -> None:
         self._model_cache_dir = model_cache_dir
         self._reid_checked = False
         self._reid_model: Any = None
+        self._call_frame_idx = 0
+        # Cached tuples: (xyxy_4f, hsv_48f, osnet_256f, last_refresh_frame_idx)
+        self._osnet_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, int]] = []
 
     def _get_reid_model(self) -> Any:
         if self._reid_checked:
@@ -396,9 +400,15 @@ class _AppearanceEncoder:
     def __call__(self, img: np.ndarray, bboxes: np.ndarray) -> list[Optional[np.ndarray]]:
         if img is None or img.size == 0 or bboxes is None or len(bboxes) == 0:
             return [None for _ in range(0 if bboxes is None else len(bboxes))]
+        self._call_frame_idx += 1
+        frame_idx = self._call_frame_idx
         img_h, img_w = img.shape[:2]
         reid = self._get_reid_model()
-        feats: list[Optional[np.ndarray]] = []
+
+        # Precompute pixel xyxy & fast HSV descriptors for all detections
+        n_det = len(bboxes)
+        boxes_xyxy: list[Optional[np.ndarray]] = []
+        hsv_vecs: list[Optional[np.ndarray]] = []
         for row in bboxes:
             cx, cy, w, h = float(row[0]), float(row[1]), float(row[2]), float(row[3])
             x1 = max(0, int(round(cx - w * 0.5)))
@@ -406,22 +416,85 @@ class _AppearanceEncoder:
             x2 = min(img_w, int(round(cx + w * 0.5)))
             y2 = min(img_h, int(round(cy + h * 0.5)))
             if (x2 - x1) < 12 or (y2 - y1) < 16:
+                boxes_xyxy.append(None)
+                hsv_vecs.append(None)
+                continue
+            boxes_xyxy.append(np.array([x1, y1, x2, y2], dtype=np.float32))
+            hsv_vecs.append(self._extract_hsv_spatial(img[y1:y2, x1:x2]))
+
+        if reid is None:
+            return hsv_vecs
+
+        # Mark detections that are near/overlapping another person so OSNet ALWAYS runs fresh during crossings
+        is_crowded = [False] * n_det
+        for i in range(n_det):
+            bi = boxes_xyxy[i]
+            if bi is None:
+                continue
+            icx = float(bi[0] + bi[2]) * 0.5
+            icy = float(bi[1] + bi[3]) * 0.5
+            iscale = max(32.0, float(bi[2] - bi[0]), float(bi[3] - bi[1]))
+            for j in range(i + 1, n_det):
+                bj = boxes_xyxy[j]
+                if bj is None:
+                    continue
+                jcx = float(bj[0] + bj[2]) * 0.5
+                jcy = float(bj[1] + bj[3]) * 0.5
+                jscale = max(32.0, float(bj[2] - bj[0]), float(bj[3] - bj[1]))
+                if _bbox_iou(bi, bj) >= 0.05 or math.hypot(icx - jcx, icy - jcy) < 0.75 * max(iscale, jscale):
+                    is_crowded[i] = True
+                    is_crowded[j] = True
+
+        # Prune stale OSNet cache entries
+        valid_cache = [
+            entry for entry in self._osnet_cache if (frame_idx - entry[3]) <= (self.OSNET_REFRESH_INTERVAL * 2)
+        ]
+        next_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, int]] = []
+        feats: list[Optional[np.ndarray]] = []
+
+        for i in range(n_det):
+            bi = boxes_xyxy[i]
+            hv = hsv_vecs[i]
+            if bi is None or hv is None:
                 feats.append(None)
                 continue
-            hsv_vec = self._extract_hsv_spatial(img[y1:y2, x1:x2])
-            if reid is not None:
+
+            osnet_vec: Optional[np.ndarray] = None
+            reused_ts = frame_idx
+            if not is_crowded[i] and valid_cache:
+                best_iou = 0.0
+                best_entry = None
+                for c_box, c_hsv, c_osnet, c_ts in valid_cache:
+                    if (frame_idx - c_ts) >= self.OSNET_REFRESH_INTERVAL:
+                        continue
+                    ov = _bbox_iou(bi, c_box)
+                    if ov > best_iou:
+                        best_iou = ov
+                        best_entry = (c_box, c_hsv, c_osnet, c_ts)
+                if best_entry is not None and best_iou >= 0.72:
+                    hsv_sim = float(np.dot(hv, best_entry[1]))
+                    if hsv_sim >= 0.80:
+                        osnet_vec = best_entry[2]
+                        reused_ts = best_entry[3]
+
+            if osnet_vec is None:
+                x1, y1, x2, y2 = int(bi[0]), int(bi[1]), int(bi[2]), int(bi[3])
                 osnet_vec = reid.extract(
                     img,
                     (x1 / max(1, img_w), y1 / max(1, img_h), x2 / max(1, img_w), y2 / max(1, img_h)),
                 )
-                if osnet_vec is None or hsv_vec is None:
-                    feats.append(None)
-                    continue
-                fused = np.concatenate([0.85 * osnet_vec, 0.52 * hsv_vec]).astype(np.float32)
-                norm = float(np.linalg.norm(fused))
-                feats.append((fused / norm).astype(np.float32) if norm > 1e-6 else None)
-            else:
-                feats.append(hsv_vec)
+                reused_ts = frame_idx
+
+            if osnet_vec is None:
+                feats.append(None)
+                continue
+
+            next_cache.append((bi, hv, osnet_vec, reused_ts))
+            fused = np.concatenate([0.85 * osnet_vec, 0.52 * hv]).astype(np.float32)
+            norm = float(np.linalg.norm(fused))
+            feats.append((fused / norm).astype(np.float32) if norm > 1e-6 else None)
+
+        self._osnet_cache = next_cache[-32:]
         return feats
 
 

@@ -130,6 +130,7 @@ class VisionEngineService:
         self._latest_live_frames: dict[int, bytes | str] = {}
         self._config_lock = threading.Lock()
         self._infer_lock = threading.Lock()
+        self._obj_infer_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._ws_send_queue: Optional[asyncio.Queue[str]] = None
         self._live_notify: Optional[asyncio.Event] = None
@@ -560,6 +561,15 @@ class VisionEngineService:
             )
 
     def _inference_worker(self) -> None:
+        """Crash-proof outer supervisor so transient frame/model errors never freeze live CV tracking."""
+        while not self._stop_event.is_set():
+            try:
+                self._inference_worker_loop()
+            except Exception as exc:
+                logger.warning("Inference worker recovered from error: %s", exc, exc_info=True)
+                time.sleep(0.25)
+
+    def _inference_worker_loop(self) -> None:
         """Main CV loop running in a dedicated thread with configurable frame-skipping."""
         last_processed: dict[int, float] = {}
         last_det_run: dict[int, float] = {}
@@ -625,6 +635,11 @@ class VisionEngineService:
                         float(thresholds.dishware_interval_seconds),
                     ),
                 )
+                if (
+                    str(thresholds.object_detect_model or "").strip().lower().startswith("rfdetr-")
+                    and self.model_manager.profile.device == "cpu"
+                ):
+                    det_interval = max(1.5, det_interval)
                 immediate_check = bool(
                     analyzer is not None
                     and analyzer.wants_immediate_dishware_check(
@@ -740,7 +755,7 @@ class VisionEngineService:
                             mname=obj_model_name_snap,
                             wconf=wrist_phone_conf_snap,
                         ) -> tuple[Any, tuple[int, int], list[tuple[float, float, float, float, float]]]:
-                            with self._infer_lock:
+                            with self._obj_infer_lock:
                                 r_list = dm.predict(
                                     dimg,
                                     imgsz=dsz,
@@ -757,7 +772,7 @@ class VisionEngineService:
                                         imgsz=320,
                                     )
                                     for cx0, cy0, up_sc, cimg in wcrops:
-                                        with self._infer_lock:
+                                        with self._obj_infer_lock:
                                             wr = roi_m.predict(
                                                 cimg,
                                                 imgsz=320,
@@ -1021,7 +1036,7 @@ class VisionEngineService:
                         imgsz=320,
                     )
                     try:
-                        with self._infer_lock:
+                        with self._obj_infer_lock:
                             r_list = roi_model.predict(
                                 crop,
                                 imgsz=320,

@@ -287,19 +287,22 @@ class AdaptiveModelManager:
         )
 
     def get_phone_roi_model(self, model_name: str = "rfdetr-small", imgsz: int = 320) -> Any:
-        """Lazy-load cached small-crop object detector for optional hand/lap phone verification."""
+        """Lazy-load cached small-crop object detector for optional hand/lap phone verification.
+
+        When full-frame object detection uses RF-DETR (512x512 ViT ~650ms on CPU),
+        small hand/wrist ROI crops use fast OpenVINO yolo11s @ 320 (~15ms/crop) so
+        per-person wrist crops never stall CPU inference or lock real-time tracking.
+        """
         obj_name = self._normalize_object_model_name(model_name)
-        # Re-use already loaded RF-DETR instance cleanly without duplicating memory!
-        if obj_name.startswith("rfdetr-") and self.detect_model is not None and self.loaded_object_model_name == obj_name:
-            return self.detect_model
-        key = (obj_name, int(imgsz))
+        roi_name = "yolo11s" if obj_name.startswith("rfdetr-") else obj_name
+        key = (roi_name, int(imgsz))
         cached = self._phone_roi_models.get(key)
         if cached is not None:
             return cached
 
-        model = self._build_object_detector(obj_name, int(imgsz))
+        model = self._build_object_detector(roi_name, int(imgsz))
         self._phone_roi_models[key] = model
-        logger.info("Hand/Lap phone ROI model (%s @ %d) ready on %s", obj_name, imgsz, self.profile.device_label)
+        logger.info("Hand/Lap phone ROI model (%s @ %d) ready on %s", roi_name, imgsz, self.profile.device_label)
         return model
 
     def get_hires_autodetect_model(self, imgsz: int = 1280) -> Any:

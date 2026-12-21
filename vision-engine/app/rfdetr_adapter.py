@@ -162,8 +162,8 @@ class RFDETRDetector:
                     str(xml_path),
                     device="cpu",
                     runtime_options={
-                        "INFERENCE_NUM_THREADS": self.threads,
-                        "PERFORMANCE_HINT": "LATENCY",
+                        "num_threads": self.threads,
+                        "config": {"PERFORMANCE_HINT": "LATENCY"},
                     },
                 )
                 self._is_inference_engine = True
