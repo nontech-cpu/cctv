@@ -118,10 +118,26 @@ def _setup_rotating_logging() -> None:
 _setup_rotating_logging()
 
 
+def _set_windows_stay_awake(enable: bool = True) -> None:
+    """Keep Windows system & network stack awake while the CCTV server runs (no admin rights required)."""
+    if os.name != "nt" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        import ctypes
+
+        es_continuous = 0x80000000
+        es_system_required = 0x00000001
+        flags = (es_continuous | es_system_required) if enable else es_continuous
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
 async def _sqlite_wal_checkpoint_loop() -> None:
-    """Periodically checkpoint SQLite WAL so 24/7 client PCs never accumulate multi-GB -wal files."""
+    """Periodically checkpoint SQLite WAL and refresh OS stay-awake execution state for 24/7 PCs."""
     while True:
-        await asyncio.sleep(600.0)
+        await asyncio.sleep(60.0)
+        _set_windows_stay_awake(True)
         try:
             if str(engine.url).startswith("sqlite"):
                 with engine.connect() as conn:
@@ -363,6 +379,7 @@ def _auto_upgrade_legacy_face_embeddings(db: Session) -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    _set_windows_stay_awake(True)
     init_db()
     _seed_initial_data()
     db_up = SessionLocal()
@@ -380,6 +397,7 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        _set_windows_stay_awake(False)
         for task in (summary_task, wal_task):
             if task is not None:
                 task.cancel()

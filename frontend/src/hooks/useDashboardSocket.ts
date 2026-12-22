@@ -77,18 +77,50 @@ export function useDashboardSocket(soundEnabled: boolean) {
 
     let ws: WebSocket | null = null;
     let reconnectTimer: number | undefined;
+    let heartbeatTimer: number | undefined;
+    let lastServerActivityAt = Date.now();
     let closedByUser = false;
+    let wakeLockSentinel: { release?: () => Promise<void> } | null = null;
+
+    const requestWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: "screen") => Promise<{ release?: () => Promise<void> }> };
+        };
+        if (document.visibilityState === "visible" && nav.wakeLock?.request) {
+          wakeLockSentinel = await nav.wakeLock.request("screen");
+        }
+      } catch {
+        // Ignored on HTTP or browsers without WakeLock permission
+      }
+    };
+
+    const scheduleReconnect = (delayMs = 2000) => {
+      if (closedByUser) return;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      reconnectTimer = window.setTimeout(connect, delayMs);
+    };
 
     const connect = () => {
+      if (closedByUser) return;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
       ws = new WebSocket(`${WS_BASE_URL}/ws/dashboard`);
+      lastServerActivityAt = Date.now();
 
       ws.onopen = () => {
+        lastServerActivityAt = Date.now();
         setConnected(true);
       };
 
       ws.onmessage = (event) => {
+        lastServerActivityAt = Date.now();
         try {
           const msg = JSON.parse(event.data as string);
+          if (msg.type === "pong") {
+            return;
+          }
           if (msg.type === "initial_state") {
             setZones(msg.zones || []);
             setAlerts(msg.alerts || []);
@@ -172,9 +204,8 @@ export function useDashboardSocket(soundEnabled: boolean) {
 
       ws.onclose = () => {
         setConnected(false);
-        if (!closedByUser) {
-          reconnectTimer = window.setTimeout(connect, 2000);
-        }
+        ws = null;
+        scheduleReconnect(2000);
       };
 
       ws.onerror = () => {
@@ -183,11 +214,59 @@ export function useDashboardSocket(soundEnabled: boolean) {
     };
 
     connect();
+    void requestWakeLock();
+
+    // Active 15s ping/pong keepalive + 38s half-open dead-socket recovery after Wi-Fi/OS sleep
+    heartbeatTimer = window.setInterval(() => {
+      if (closedByUser) return;
+      const nowMs = Date.now();
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        if (nowMs - lastServerActivityAt > 38_000) {
+          setConnected(false);
+          try {
+            ws.close();
+          } catch {
+            ws = null;
+          }
+          scheduleReconnect(250);
+          return;
+        }
+        try {
+          ws.send("ping");
+        } catch {
+          ws.close();
+        }
+      } else if (!ws || ws.readyState === WebSocket.CLOSED) {
+        scheduleReconnect(500);
+      }
+    }, 15_000);
+
+    const handleResumeOrOnline = () => {
+      if (closedByUser) return;
+      void requestWakeLock();
+      void refreshStatic();
+      if (!ws || ws.readyState === WebSocket.CLOSED) {
+        scheduleReconnect(100);
+      } else if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send("ping");
+        } catch {
+          ws.close();
+        }
+      }
+    };
+
+    window.addEventListener("online", handleResumeOrOnline);
+    document.addEventListener("visibilitychange", handleResumeOrOnline);
 
     return () => {
       closedByUser = true;
+      window.removeEventListener("online", handleResumeOrOnline);
+      document.removeEventListener("visibilitychange", handleResumeOrOnline);
+      if (heartbeatTimer) window.clearInterval(heartbeatTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       ws?.close();
+      void wakeLockSentinel?.release?.();
     };
   }, [refreshStatic]);
 

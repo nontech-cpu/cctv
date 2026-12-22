@@ -667,8 +667,13 @@ class VisionEngineService:
         ema_fps = 0.0
         ema_latency_ms = 0.0
         last_hw_push = 0.0
+        last_awake_ping = 0.0
 
         while not self._stop_event.is_set():
+            now_awake = time.monotonic()
+            if (now_awake - last_awake_ping) >= 30.0:
+                _set_windows_stay_awake(True)
+                last_awake_ping = now_awake
             with self._config_lock:
                 thresholds = self.thresholds
                 cam_items = list(self.streams.items())
@@ -1912,6 +1917,7 @@ class VisionEngineService:
                 backoff = min(15.0, backoff * 2.0)
 
     def run(self) -> None:
+        _set_windows_stay_awake(True)
         # Wait for backend initial config before starting inference
         while not self._stop_event.is_set():
             if self.fetch_and_apply_config():
@@ -1943,11 +1949,27 @@ class VisionEngineService:
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        _set_windows_stay_awake(False)
         for stream in list(self.streams.values()):
             stream.stop()
         self._face_executor.shutdown(wait=False)
         self._object_executor.shutdown(wait=False)
         logger.info("Vision Engine shut down cleanly.")
+
+
+def _set_windows_stay_awake(enable: bool = True) -> None:
+    """Keep Windows system & network adapter awake (no Modern Standby/Idle Wi-Fi sleep) without admin rights."""
+    if os.name != "nt" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        import ctypes
+
+        es_continuous = 0x80000000
+        es_system_required = 0x00000001
+        flags = (es_continuous | es_system_required) if enable else es_continuous
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
 
 
 def _configure_safe_process_priority() -> None:

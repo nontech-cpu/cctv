@@ -113,6 +113,7 @@ class CameraStream:
         if self._running:
             return
         self._running = True
+        self._started_at = time.monotonic()
         self._generation += 1
         gen = self._generation
         self._thread = threading.Thread(
@@ -137,10 +138,14 @@ class CameraStream:
         with self._lock:
             last_ts = self._latest_timestamp
         if last_ts <= 0.0:
-            return False
-        age = now - last_ts
-        if age < max(4.0, float(stall_seconds)):
-            return False
+            started_at = float(getattr(self, "_started_at", 0.0))
+            if started_at <= 0.0 or (now - started_at) < max(12.0, float(stall_seconds) * 1.5):
+                return False
+            age = now - started_at
+        else:
+            age = now - last_ts
+            if age < max(4.0, float(stall_seconds)):
+                return False
         if (now - self._last_restart_at) < max(6.0, float(stall_seconds)):
             return False
         self._last_restart_at = now

@@ -83,7 +83,11 @@ if errorlevel 1 (
     echo [Warn] Some models had a download hiccup; they will retry automatically at runtime.
 )
 
-echo [5/6] Configuring Windows Firewall (port 8000) & Desktop Shortcut...
+echo [5/6] Configuring Windows Firewall (port 8000), Anti-Sleep Power Policy & Desktop Shortcut...
+powercfg /change standby-timeout-ac 0 >nul 2>&1
+powercfg /change hibernate-timeout-ac 0 >nul 2>&1
+powercfg /setacvalueindex SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1 12bbebe6-58d6-4636-95bb-3217ef867c1a 0 >nul 2>&1
+powercfg /setactive SCHEME_CURRENT >nul 2>&1
 net session >nul 2>&1
 if %errorlevel%==0 (
     netsh advfirewall firewall delete rule name="VisionOps Unified 8000" >nul 2>&1

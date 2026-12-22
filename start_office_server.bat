@@ -20,6 +20,12 @@ for %%A in (%*) do (
 
 title VisionOps Always-On Office Server
 
+:: Prevent AC idle sleep and Wi-Fi adapter power-saving sleep while plugged in
+powercfg /change standby-timeout-ac 0 >nul 2>&1
+powercfg /change hibernate-timeout-ac 0 >nul 2>&1
+powercfg /setacvalueindex SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1 12bbebe6-58d6-4636-95bb-3217ef867c1a 0 >nul 2>&1
+powercfg /setactive SCHEME_CURRENT >nul 2>&1
+
 echo ============================================================
 echo   VisionOps CCTV AI - Always-On Office Server Launcher
 echo ============================================================
