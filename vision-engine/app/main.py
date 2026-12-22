@@ -151,8 +151,9 @@ class VisionEngineService:
         self._enrolled_employees_cache: list[dict[str, Any]] = []
         self.zone_states: dict[int, str] = {}
         self._live_stream_prefs: dict[int, dict[str, Any]] = {}
+        self._live_force_push: set[int] = set()
         self._latest_live_lock = threading.Lock()
-        self._latest_live_frames: dict[int, bytes | str] = {}
+        self._latest_live_frames: dict[tuple[int, bool], bytes | str] = {}
         self._config_lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._obj_infer_lock = threading.Lock()
@@ -472,18 +473,20 @@ class VisionEngineService:
     def _enqueue_live_frame_bytes(
         self, camera_id: int, jpeg_bytes: bytes, overlay: bool = False
     ) -> None:
-        """Pack a compact 12-byte LVF1 binary frame and replace any older unsent frame for camera_id."""
+        """Pack a compact 12-byte LVF1 binary frame and replace any older unsent frame for (camera_id, overlay)."""
         header = b"LVF1" + struct.pack(">IB3x", int(camera_id), 1 if overlay else 0)
         with self._latest_live_lock:
-            self._latest_live_frames[camera_id] = header + jpeg_bytes
+            self._latest_live_frames[(int(camera_id), bool(overlay))] = header + jpeg_bytes
         if self._loop is not None and self._live_notify is not None:
             self._loop.call_soon_threadsafe(self._live_notify.set)
 
-    def _enqueue_live_frame_message(self, camera_id: int, payload: dict[str, Any]) -> None:
-        """Keep only the single freshest serialized live JPEG per camera so WS telemetry/pings never stall."""
+    def _enqueue_live_frame_message(
+        self, camera_id: int, payload: dict[str, Any], overlay: bool = False
+    ) -> None:
+        """Keep only the single freshest serialized live JPEG per (camera_id, overlay) so WS telemetry never stalls."""
         msg = json.dumps(payload)
         with self._latest_live_lock:
-            self._latest_live_frames[camera_id] = msg
+            self._latest_live_frames[(int(camera_id), bool(overlay))] = msg
         if self._loop is not None and self._live_notify is not None:
             self._loop.call_soon_threadsafe(self._live_notify.set)
 
@@ -1751,8 +1754,8 @@ class VisionEngineService:
 
     def _live_stream_worker_loop(self) -> None:
         """On-demand RAM-only MJPEG frame sender (0% idle CPU/network when no viewers)."""
-        last_sent: dict[int, float] = {}
-        last_seq_sent: dict[int, tuple[int, bool, bool, float]] = {}
+        last_sent: dict[tuple[int, bool], float] = {}
+        last_seq_sent: dict[tuple[int, bool], tuple[int, bool, bool, float]] = {}
 
         while not self._stop_event.is_set():
             with self._config_lock:
@@ -1761,6 +1764,8 @@ class VisionEngineService:
                     for cid, pref in self._live_stream_prefs.items()
                     if pref.get("enabled", False)
                 ]
+                forced_cids = set(self._live_force_push)
+                self._live_force_push.clear()
 
             if not active:
                 last_seq_sent.clear()
@@ -1776,8 +1781,14 @@ class VisionEngineService:
                     fps_cap = min(15.0, max(1.0, float(pref.get("fps", 15.0))))
                     interval = 1.0 / fps_cap
                     now = time.monotonic()
-                    if now - last_sent.get(cid, 0.0) < interval:
-                        continue
+                    force_push = cid in forced_cids
+                    need_overlay = bool(pref.get("overlay", False))
+                    need_raw = bool(pref.get("raw", not need_overlay))
+                    emit_modes: list[bool] = []
+                    if need_raw or not need_overlay:
+                        emit_modes.append(False)
+                    if need_overlay:
+                        emit_modes.append(True)
 
                     with self._config_lock:
                         stream = self.streams.get(cid)
@@ -1800,56 +1811,68 @@ class VisionEngineService:
                     frame, seq, frame_ts = stream.get_latest_frame_info()
                     if frame is None:
                         continue
-                    need_overlay = bool(pref.get("overlay", False))
                     frame_age = max(0.0, now - frame_ts) if frame_ts > 0.0 else 999.0
-                    state_sig = (seq, need_overlay, show_obj_boxes, round(overlay_font_scale, 2))
-                    prev_sig = last_seq_sent.get(cid)
-                    if prev_sig == state_sig:
-                        # Never emit fake heartbeats for frozen streams (allow 2s refresh ONLY while camera is genuinely live <= 3s age)
-                        if frame_age > 3.0 or (now - last_sent.get(cid, 0.0)) < 2.0:
+                    modes_to_send: list[bool] = []
+                    for is_ovr in emit_modes:
+                        mode_key = (cid, is_ovr)
+                        if not force_push and (now - last_sent.get(mode_key, 0.0)) < interval:
                             continue
+                        state_sig = (seq, is_ovr, show_obj_boxes, round(overlay_font_scale, 2))
+                        if (
+                            not force_push
+                            and last_seq_sent.get(mode_key) == state_sig
+                            and (frame_age > 3.0 or (now - last_sent.get(mode_key, 0.0)) < 2.0)
+                        ):
+                            continue
+                        modes_to_send.append(is_ovr)
+                    if not modes_to_send:
+                        continue
 
-                    did_send = True
-                    last_sent[cid] = now
-                    last_seq_sent[cid] = state_sig
                     preview_frame = _resize_for_inference(frame, live_max_dim)
                     # Avoid heavyweight CPU Gaussian unsharp pass above 1280p when low-latency mode is enabled
                     if live_sharpen and not (low_latency_mode and preview_frame.shape[1] > 1280):
                         preview_frame = _sharpen_preview_frame(preview_frame)
-                    out_frame = (
-                        analyzer.render_overlay_on_frame(
-                            preview_frame,
-                            show_object_boxes=show_obj_boxes,
-                            font_scale_mult=overlay_font_scale,
+
+                    for is_ovr in modes_to_send:
+                        mode_key = (cid, is_ovr)
+                        did_send = True
+                        last_sent[mode_key] = now
+                        last_seq_sent[mode_key] = (seq, is_ovr, show_obj_boxes, round(overlay_font_scale, 2))
+                        out_frame = (
+                            analyzer.render_overlay_on_frame(
+                                preview_frame,
+                                show_object_boxes=show_obj_boxes,
+                                font_scale_mult=overlay_font_scale,
+                            )
+                            if (is_ovr and analyzer is not None)
+                            else preview_frame
                         )
-                        if (need_overlay and analyzer is not None)
-                        else preview_frame
-                    )
-                    enc_params = [
-                        int(cv2.IMWRITE_JPEG_QUALITY),
-                        max(90, live_jpeg_quality) if need_overlay else live_jpeg_quality,
-                    ]
-                    if need_overlay and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR") and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444"):
-                        enc_params.extend([
-                            int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR),
-                            int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444),
-                        ])
-                    ok_enc, buf = cv2.imencode(".jpg", out_frame, enc_params)
-                    if not ok_enc:
-                        continue
-                    if low_latency_mode:
-                        self._enqueue_live_frame_bytes(cid, buf.tobytes(), overlay=need_overlay)
-                    else:
-                        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-                        self._enqueue_live_frame_message(
-                            cid,
-                            {
-                                "type": "live_frame",
-                                "camera_id": cid,
-                                "overlay": need_overlay,
-                                "jpeg_b64": b64,
-                            },
-                        )
+                        enc_params = [
+                            int(cv2.IMWRITE_JPEG_QUALITY),
+                            max(90, live_jpeg_quality) if is_ovr else live_jpeg_quality,
+                        ]
+                        if is_ovr and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR") and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444"):
+                            enc_params.extend([
+                                int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR),
+                                int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444),
+                            ])
+                        ok_enc, buf = cv2.imencode(".jpg", out_frame, enc_params)
+                        if not ok_enc:
+                            continue
+                        if low_latency_mode:
+                            self._enqueue_live_frame_bytes(cid, buf.tobytes(), overlay=is_ovr)
+                        else:
+                            b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+                            self._enqueue_live_frame_message(
+                                cid,
+                                {
+                                    "type": "live_frame",
+                                    "camera_id": cid,
+                                    "overlay": is_ovr,
+                                    "jpeg_b64": b64,
+                                },
+                                overlay=is_ovr,
+                            )
                 except Exception as live_exc:
                     logger.debug("Live frame render skipped for cam %d: %s", cid, live_exc)
 
@@ -1963,21 +1986,26 @@ class VisionEngineService:
                                 cam_id = int(data["camera_id"])
                                 enabled = bool(data.get("enabled", False))
                                 overlay = bool(data.get("overlay", False))
+                                raw_mode = bool(data.get("raw", not overlay))
                                 fps = min(15.0, float(data.get("fps", 15.0)))
                                 with self._config_lock:
                                     if enabled:
                                         self._live_stream_prefs[cam_id] = {
                                             "enabled": True,
                                             "overlay": overlay,
+                                            "raw": raw_mode,
                                             "fps": fps,
                                         }
+                                        self._live_force_push.add(cam_id)
                                     else:
                                         self._live_stream_prefs.pop(cam_id, None)
+                                        self._live_force_push.discard(cam_id)
                                 logger.info(
-                                    "Live stream camera %d -> enabled=%s overlay=%s fps=%.1f",
+                                    "Live stream camera %d -> enabled=%s overlay=%s raw=%s fps=%.1f",
                                     cam_id,
                                     enabled,
                                     overlay,
+                                    raw_mode,
                                     fps,
                                 )
                             elif msg_type == "reload_action_model":

@@ -3272,6 +3272,85 @@ def test_vid_420pm_strict_laptop_ownership_talking_and_phone_accuracy():
     assert r6["Sunil"]["on_phone"] is True and r6["Sunil"]["activity_tag"] == "On Phone", f"f_0695 Sunil wrong: {r6['Sunil']}"
 
 
+def test_door_trajectory_walkout_velocity_ray_and_midroom_non_inner():
+    """Verify Main Door walkouts with mid-walk lock drop still classify MAIN_EXIT, and mid-room vanishes are NOT faked as INNER_DOOR."""
+    from app.face_attendance import FaceAttendanceMatcher, _EnrolledProfile, _TrackIdentityState
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=Path("vision-engine/models"))
+
+    class _EmptyDetector:
+        def detect(self, *args, **kwargs):
+            return []
+
+    matcher._detector = _EmptyDetector()
+    matcher._recognizer = object()
+    dummy_emb = np.ones((1, 512), dtype=np.float32) / np.sqrt(512.0)
+    matcher._profiles = {
+        1: _EnrolledProfile(employee_id=1, name="Mitali", role="employee", base_embeddings=dummy_emb, embeddings=dummy_emb, centroid=dummy_emb[0]),
+        2: _EnrolledProfile(employee_id=2, name="Pari", role="employee", base_embeddings=dummy_emb, embeddings=dummy_emb, centroid=dummy_emb[0]),
+        3: _EnrolledProfile(employee_id=3, name="Parul", role="employee", base_embeddings=dummy_emb, embeddings=dummy_emb, centroid=dummy_emb[0]),
+    }
+    door_zones = [
+        {"zone_type": "entry_exit", "points": [[0.40, 0.05], [0.55, 0.05], [0.55, 0.42], [0.40, 0.42]]},
+        {"zone_type": "inner_door", "points": [[0.01, 0.10], [0.12, 0.10], [0.12, 0.70], [0.01, 0.70]]},
+    ]
+    matcher._face_verified_today = {1, 2, 3}
+    matcher._track_states[21] = _TrackIdentityState(
+        locked_emp_id=1, locked_name="Mitali", locked_role="employee", locked_conf=0.88,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    matcher._track_states[22] = _TrackIdentityState(
+        locked_emp_id=2, locked_name="Pari", locked_role="employee", locked_conf=0.86,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    matcher._track_states[23] = _TrackIdentityState(
+        locked_emp_id=3, locked_name="Parul", locked_role="employee", locked_conf=0.87,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    blank = np.zeros((360, 640, 3), dtype=np.uint8)
+
+    # Frame 1 (t=100.0): Mitali starts walking from center toward Main Door; Pari at far-right desk; Parul walking toward Inner Door
+    matcher.identify_tracks(
+        blank,
+        tracked_norms=[
+            (21, (0.45, 0.56, 0.53, 0.80)),
+            (22, (0.72, 0.48, 0.82, 0.78)),
+            (23, (0.18, 0.30, 0.25, 0.65)),
+        ],
+        now=100.0,
+        door_zones=door_zones,
+    )
+    # Frame 2 (t=101.0): Mitali walked halfway toward Main Door & lock drops right on Frame 3!
+    matcher.identify_tracks(
+        blank,
+        tracked_norms=[
+            (21, (0.45, 0.46, 0.53, 0.70)),
+            (22, (0.72, 0.48, 0.82, 0.78)),
+            (23, (0.05, 0.30, 0.11, 0.65)),
+        ],
+        now=101.0,
+        door_zones=door_zones,
+    )
+    # Simulate lock drop on track 21 while ByteTrack keeps walking into Main Door margin (t=101.5)
+    matcher._track_states.pop(21, None)
+    matcher.identify_tracks(
+        blank,
+        tracked_norms=[
+            (21, (0.45, 0.38, 0.53, 0.60)),
+            (22, (0.72, 0.48, 0.82, 0.78)),
+        ],
+        now=101.5,
+        door_zones=door_zones,
+    )
+    # All gone at t=102.5 -> Mitali = MAIN_EXIT, Parul = INNER_DOOR, Pari (mid-room vanish) = NEITHER!
+    matcher.update_departures_when_empty(now=102.5, door_zones=door_zones)
+    exit_cfg, main_ids, inner_ids = matcher.get_departure_summary()
+    assert exit_cfg is True
+    assert 1 in main_ids and 1 not in inner_ids
+    assert 3 in inner_ids and 3 not in main_ids
+    assert 2 not in inner_ids and 2 not in main_ids
+
+
 
 
 

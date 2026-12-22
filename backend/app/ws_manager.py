@@ -230,6 +230,21 @@ class ConnectionManager:
         if fut and not fut.done():
             fut.set_result(candidates)
 
+    def _live_stream_prefs_payload(self, camera_id: int) -> dict[str, Any]:
+        """Build unified `set_live_stream` payload declaring exact overlay + raw viewer needs."""
+        total = max(0, int(self.active_live_viewers.get(camera_id, 0)))
+        ovr = max(0, int(self.active_overlay_viewers.get(camera_id, 0)))
+        need_overlay = ovr > 0
+        need_raw = total > ovr
+        return {
+            "type": "set_live_stream",
+            "camera_id": camera_id,
+            "enabled": total > 0,
+            "overlay": need_overlay,
+            "raw": need_raw,
+            "fps": 15.0,
+        }
+
     async def register_live_viewer(self, camera_id: int, overlay: bool = False) -> int:
         """Increment viewer count for camera_id and enable Vision Engine stream if > 0."""
         async with self._lock:
@@ -239,19 +254,11 @@ class ConnectionManager:
                 self.active_overlay_viewers[camera_id] = (
                     self.active_overlay_viewers.get(camera_id, 0) + 1
                 )
-            need_overlay = self.active_overlay_viewers.get(camera_id, 0) > 0
             if camera_id not in self._live_frame_conds:
                 self._live_frame_conds[camera_id] = asyncio.Condition()
+            payload = self._live_stream_prefs_payload(camera_id)
 
-        await self.broadcast_vision(
-            {
-                "type": "set_live_stream",
-                "camera_id": camera_id,
-                "enabled": True,
-                "overlay": need_overlay,
-                "fps": 15.0,
-            }
-        )
+        await self.broadcast_vision(payload)
         return new_count
 
     async def unregister_live_viewer(self, camera_id: int, overlay: bool = False) -> int:
@@ -264,22 +271,16 @@ class ConnectionManager:
             if overlay:
                 cur_ov = self.active_overlay_viewers.get(camera_id, 0)
                 self.active_overlay_viewers[camera_id] = max(0, cur_ov - 1)
-            need_overlay = self.active_overlay_viewers.get(camera_id, 0) > 0
+            elif new_count < self.active_overlay_viewers.get(camera_id, 0):
+                self.active_overlay_viewers[camera_id] = new_count
 
             if new_count == 0:
                 self._live_raw_frames.pop(camera_id, None)
                 self._live_overlay_frames.pop(camera_id, None)
                 self._live_last_rx_at.pop(camera_id, None)
+            payload = self._live_stream_prefs_payload(camera_id)
 
-        await self.broadcast_vision(
-            {
-                "type": "set_live_stream",
-                "camera_id": camera_id,
-                "enabled": new_count > 0,
-                "overlay": need_overlay,
-                "fps": 15.0,
-            }
-        )
+        await self.broadcast_vision(payload)
         return new_count
 
     def _schedule_cond_notify(self, cond: asyncio.Condition) -> None:
@@ -353,6 +354,7 @@ class ConnectionManager:
     ) -> tuple[Optional[bytes], float]:
         """Wait atomically for a newer RAM live frame for camera_id, returning (jpeg_bytes, ts)."""
         store = self._live_overlay_frames if overlay else self._live_raw_frames
+        alt_store = self._live_raw_frames if overlay else self._live_overlay_frames
         entry = store.get(camera_id)
         if entry and entry[1] > last_ts:
             return entry[0], entry[1]
@@ -375,10 +377,11 @@ class ConnectionManager:
         entry = store.get(camera_id)
         if entry and entry[1] > last_ts:
             return entry[0], entry[1]
-        if overlay:
-            raw_entry = self._live_raw_frames.get(camera_id)
-            if raw_entry and raw_entry[1] > last_ts:
-                return raw_entry[0], raw_entry[1]
+        # Cross-stream fallback only if preferred store is absent or stale (>1.5s) while alternate store is active
+        if entry is None or (time.monotonic() - entry[1]) > 1.5:
+            alt_entry = alt_store.get(camera_id)
+            if alt_entry and alt_entry[1] > last_ts:
+                return alt_entry[0], alt_entry[1]
         return None, last_ts
 
 

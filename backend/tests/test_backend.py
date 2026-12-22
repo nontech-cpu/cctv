@@ -232,21 +232,30 @@ def test_live_stream_viewer_refcounting_and_zero_idle_shutdown():
             "camera_id": 1,
             "enabled": True,
             "overlay": False,
+            "raw": True,
             "fps": 15.0,
         }
 
         assert await mgr.register_live_viewer(1, overlay=True) == 2
         assert mgr.active_live_viewers[1] == 2
         assert sent_messages[-1]["overlay"] is True
+        assert sent_messages[-1]["raw"] is True
+
+        # Cross-stream fallback: raw viewer (overlay=False) still receives frame if only overlay frame exists
+        mgr.handle_live_frame_bytes(1, b"fake_ovr_jpeg", overlay=True)
+        fb_bytes, fb_ts = await mgr.get_next_live_frame(1, overlay=False, last_ts=0.0, timeout=0.05)
+        assert fb_bytes == b"fake_ovr_jpeg" and fb_ts > 0.0
 
         # First viewer leaves: still 1 active -> enabled remains True
         assert await mgr.unregister_live_viewer(1, overlay=True) == 1
         assert sent_messages[-1]["enabled"] is True
         assert sent_messages[-1]["overlay"] is False
+        assert sent_messages[-1]["raw"] is True
 
         # Last viewer leaves: count hits 0 -> enabled immediately False (0% idle overhead)
         assert await mgr.unregister_live_viewer(1, overlay=False) == 0
         assert sent_messages[-1]["enabled"] is False
+        assert sent_messages[-1]["raw"] is False
         mgr.vision_clients.clear()
 
     asyncio.run(_exercise_refcounts())

@@ -839,12 +839,13 @@ def process_attendance_observations(
             elif row.employee_id in inner_door_set:
                 row.last_departure_route = "INNER_DOOR"
             if row.last_departure_route == "MAIN_EXIT":
-                effective_grace: Optional[float] = exit_grace
-            elif raw_inner_grace > 0.0:
-                effective_grace = max(exit_grace, raw_inner_grace)
+                effective_grace: Optional[float] = min(exit_grace, 15.0)
+            elif row.last_departure_route == "INNER_DOOR":
+                # Only confirmed Inner Door crossings hold IN until Main Exit Door crossing
+                effective_grace = max(exit_grace, raw_inner_grace) if raw_inner_grace > 0.0 else None
             else:
-                # inner_room_grace_seconds == 0.0 holds IN indefinitely until Main Exit Door crossing
-                effective_grace = None
+                # Unclassified departures use standard exit grace (plus desk-occupied check below)
+                effective_grace = exit_grace
         else:
             effective_grace = exit_grace
         if effective_grace is None:

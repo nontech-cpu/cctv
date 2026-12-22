@@ -797,6 +797,7 @@ async def stream_camera_live(
         await ws_manager.register_live_viewer(camera_id, overlay=overlay)
         started_at = time.monotonic()
         last_ts = 0.0
+        cold_misses = 0
         fallback_cap: Optional[cv2.VideoCapture] = None
 
         try:
@@ -817,6 +818,18 @@ async def stream_camera_live(
                         last_ts=last_ts,
                         timeout=0.5,
                     )
+                    if not frame_bytes and last_ts == 0.0:
+                        cold_misses += 1
+                        if cold_misses >= 2:
+                            # Seed initial frame so <img> connects without HTTP zero-byte timeout
+                            frame_bytes = await ws_manager.request_live_snapshot(
+                                camera_id, timeout=1.5
+                            )
+                            if not frame_bytes:
+                                frame_bytes = await asyncio.to_thread(
+                                    _grab_fallback_snapshot_ram, cam_source
+                                )
+                            cold_misses = 0
                 else:
                     if fallback_cap is None:
                         fallback_cap = await asyncio.to_thread(_open_fallback_capture, cam_source)

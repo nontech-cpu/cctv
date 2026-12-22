@@ -887,6 +887,56 @@ def _point_near_polygon(pt: tuple[float, float], poly: list[list[float]], margin
     return _polygon_edge_distance(pt, poly) <= margin
 
 
+def _segments_intersect(
+    a1: tuple[float, float],
+    a2: tuple[float, float],
+    b1: tuple[float, float],
+    b2: tuple[float, float],
+) -> bool:
+    """Return True if 2D segments a1-a2 and b1-b2 intersect (including endpoints)."""
+    def _orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    def _on_seg(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> bool:
+        return (
+            min(p[0], r[0]) - 1e-6 <= q[0] <= max(p[0], r[0]) + 1e-6
+            and min(p[1], r[1]) - 1e-6 <= q[1] <= max(p[1], r[1]) + 1e-6
+        )
+
+    o1, o2 = _orient(a1, a2, b1), _orient(a1, a2, b2)
+    o3, o4 = _orient(b1, b2, a1), _orient(b1, b2, a2)
+    if (o1 * o2 < 0.0) and (o3 * o4 < 0.0):
+        return True
+    if abs(o1) <= 1e-6 and _on_seg(a1, b1, a2):
+        return True
+    if abs(o2) <= 1e-6 and _on_seg(a1, b2, a2):
+        return True
+    if abs(o3) <= 1e-6 and _on_seg(b1, a1, b2):
+        return True
+    if abs(o4) <= 1e-6 and _on_seg(b1, a2, b2):
+        return True
+    return False
+
+
+def _segment_intersects_polygon(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    poly: list[list[float]],
+) -> bool:
+    """Return True if segment a->b enters or crosses polygon."""
+    if len(poly) < 3:
+        return False
+    if _polygon_edge_distance(a, poly) == 0.0 or _polygon_edge_distance(b, poly) == 0.0:
+        return True
+    n = len(poly)
+    for i in range(n):
+        p1 = (float(poly[i][0]), float(poly[i][1]))
+        p2 = (float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1]))
+        if _segments_intersect(a, b, p1, p2):
+            return True
+    return False
+
+
 class FaceAttendanceMatcher:
     """Matches live ByteTrack persons against SFace embeddings with 5-layer anti-false-match guards."""
 
@@ -904,6 +954,7 @@ class FaceAttendanceMatcher:
         self._face_verified_today: set[int] = set()
         self._lost_verified_tracks: dict[int, dict[str, Any]] = {}
         self._emp_trajectories: dict[int, list[tuple[float, float, float]]] = {}
+        self._emp_last_tid: dict[int, int] = {}
         self._departed_main_door_emps: set[int] = set()
         self._inner_room_emps: set[int] = set()
         self._exit_gate_configured: bool = False
@@ -2384,9 +2435,11 @@ class FaceAttendanceMatcher:
         for tid in stale:
             self._track_states.pop(tid, None)
 
-        # Update per-employee trajectory & classify Main Exit vs Inner Door departures (zero hardcoding)
+        # Update per-employee trajectory & follow unclaimed walking tracks past lock-drop toward doors
         for eid, info in present_employees.items():
-            b = bbox_map.get(int(info["track_id"]))
+            tid = int(info["track_id"])
+            self._emp_last_tid[eid] = tid
+            b = bbox_map.get(tid)
             if b is not None:
                 cx_t = (b[0] + b[2]) * 0.5
                 cy_t = (b[1] + b[3]) * 0.5
@@ -2397,6 +2450,24 @@ class FaceAttendanceMatcher:
                 self._emp_trajectories[eid] = [p for p in traj if p[2] >= now - 6.0][-16:]
             self._departed_main_door_emps.discard(eid)
             self._inner_room_emps.discard(eid)
+
+        for eid, last_tid in list(self._emp_last_tid.items()):
+            if eid in present_employees:
+                continue
+            b = bbox_map.get(last_tid)
+            traj = self._emp_trajectories.get(eid)
+            if (
+                b is not None
+                and traj
+                and (now - traj[-1][2]) <= 4.0
+                and last_tid not in track_identities
+            ):
+                cx_t = (b[0] + b[2]) * 0.5
+                cy_t = (b[1] + b[3]) * 0.5
+                foot_y_t = b[3]
+                traj.append((cx_t, cy_t, now))
+                traj.append((cx_t, foot_y_t, now))
+                self._emp_trajectories[eid] = [p for p in traj if p[2] >= now - 6.0][-16:]
 
         self._classify_departures(
             now=now,
@@ -2414,7 +2485,7 @@ class FaceAttendanceMatcher:
         door_proximity_margin: float,
         present_emp_ids: set[int],
     ) -> None:
-        """Classify departed tracks using tail-end trajectory (last 4s) and velocity extrapolation."""
+        """Classify departed tracks using strict tail trajectory + forward velocity ray (no false Inner Door catch-all)."""
         entry_polys = [
             dz.get("points", [])
             for dz in (door_zones or [])
@@ -2430,48 +2501,82 @@ class FaceAttendanceMatcher:
             return
 
         margin = max(0.02, float(door_proximity_margin))
+        ray_margin = max(margin, 0.11)
         for eid, traj in list(self._emp_trajectories.items()):
             if eid in present_emp_ids or not traj:
                 continue
-            # Use only the strict tail-end (<= 4s / last 4 samples) so earlier walks past
-            # another door cannot poison where the person actually disappeared.
-            tail = [p for p in traj if p[2] >= now - 4.0][-4:] or traj[-2:]
-            candidate_pts: list[tuple[float, float]] = [(px, py) for px, py, _ in tail]
+            # Use strict tail-end (<= 4s / last 8 points = 4 center+foot pairs) so earlier
+            # walks past another door never poison where the person actually disappeared.
+            tail = [p for p in traj if p[2] >= now - 4.0][-8:] or traj[-2:]
+            static_pts: list[tuple[float, float]] = [(px, py) for px, py, _ in tail[-4:]]
+            ray_pts: list[tuple[float, float]] = []
+            ray_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
 
-            # Add 0.5s velocity-extrapolated endpoint in case ByteTrack dropped just shy of door
-            t0, t1 = traj[0][2], traj[-1][2]
+            t0, t1 = tail[0][2], tail[-1][2]
             dt = t1 - t0
-            if dt >= 0.25:
-                early_pts = [p for p in traj if abs(p[2] - t0) < 0.05]
-                late_pts = [p for p in traj if abs(p[2] - t1) < 0.05]
+            if dt >= 0.15:
+                early_pts = [p for p in tail if abs(p[2] - t0) < 0.05] or [tail[0]]
+                late_pts = [p for p in tail if abs(p[2] - t1) < 0.05] or [tail[-1]]
                 fx = sum(p[0] for p in early_pts) / len(early_pts)
                 fy = sum(p[1] for p in early_pts) / len(early_pts)
                 lx = sum(p[0] for p in late_pts) / len(late_pts)
                 ly = sum(p[1] for p in late_pts) / len(late_pts)
-                vx = max(-0.5, min(0.5, (lx - fx) / dt))
-                vy = max(-0.5, min(0.5, (ly - fy) / dt))
-                candidate_pts.append(
-                    (max(0.0, min(1.0, lx + vx * 0.5)), max(0.0, min(1.0, ly + vy * 0.5)))
+                disp = math.hypot(lx - fx, ly - fy)
+                vx = max(-0.6, min(0.6, (lx - fx) / dt))
+                vy = max(-0.6, min(0.6, (ly - fy) / dt))
+                speed = math.hypot(vx, vy)
+                if disp >= 0.05 and speed >= 0.04:
+                    for step in (0.35, 0.75, 1.2, 1.7):
+                        ray_pts.append(
+                            (max(0.0, min(1.0, lx + vx * step)), max(0.0, min(1.0, ly + vy * step)))
+                        )
+                    ray_end = (
+                        max(-0.05, min(1.05, lx + vx * 1.7)),
+                        max(-0.05, min(1.05, ly + vy * 1.7)),
+                    )
+                    ray_segments.append(((lx, ly), ray_end))
+
+            d_entry_static = min(
+                (_polygon_edge_distance(pt, poly) for pt in static_pts for poly in entry_polys),
+                default=float("inf"),
+            )
+            d_inner_static = min(
+                (_polygon_edge_distance(pt, poly) for pt in static_pts for poly in inner_polys),
+                default=float("inf"),
+            )
+
+            d_entry_ray = (
+                0.0
+                if any(_segment_intersects_polygon(a, b, poly) for a, b in ray_segments for poly in entry_polys)
+                else min(
+                    (_polygon_edge_distance(pt, poly) for pt in ray_pts for poly in entry_polys),
+                    default=float("inf"),
                 )
-
-            d_entry = min(
-                (_polygon_edge_distance(pt, poly) for pt in candidate_pts for poly in entry_polys),
-                default=float("inf"),
             )
-            d_inner = min(
-                (_polygon_edge_distance(pt, poly) for pt in candidate_pts for poly in inner_polys),
-                default=float("inf"),
+            d_inner_ray = (
+                0.0
+                if any(_segment_intersects_polygon(a, b, poly) for a, b in ray_segments for poly in inner_polys)
+                else min(
+                    (_polygon_edge_distance(pt, poly) for pt in ray_pts for poly in inner_polys),
+                    default=float("inf"),
+                )
             )
 
-            if d_inner <= margin and d_inner <= d_entry + 0.02:
+            if d_inner_static <= margin and d_inner_static <= d_entry_static + 0.02:
                 self._inner_room_emps.add(eid)
                 self._departed_main_door_emps.discard(eid)
-            elif d_entry <= margin:
+            elif d_entry_static <= margin:
+                self._departed_main_door_emps.add(eid)
+                self._inner_room_emps.discard(eid)
+            elif d_inner_ray <= ray_margin and d_inner_ray < d_entry_ray - 0.01:
+                self._inner_room_emps.add(eid)
+                self._departed_main_door_emps.discard(eid)
+            elif d_entry_ray <= ray_margin:
                 self._departed_main_door_emps.add(eid)
                 self._inner_room_emps.discard(eid)
             else:
-                self._inner_room_emps.add(eid)
-                self._departed_main_door_emps.discard(eid)
+                # Never fabricate an Inner Door hold when employee disappeared away from all doors
+                self._inner_room_emps.discard(eid)
 
     def update_departures_when_empty(
         self,

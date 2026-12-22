@@ -756,3 +756,98 @@ def test_door_aware_main_exit_vs_inner_door_and_clothes_clutter_alert():
         assert active_c == 0
     finally:
         db.close()
+
+
+def test_main_door_exit_return_and_unclassified_absence_never_stuck_in():
+    """Verify Main Door clocks OUT until return (e.g. 5-min call) and unclassified leaves are not held IN forever."""
+    from app.models import AttendanceSession, Zone
+
+    db = SessionLocal()
+    try:
+        cam = Camera(name="Office Cam", source="0", location="Main", enabled=True)
+        db.add(cam)
+        settings = SystemSettings(
+            id=1,
+            attendance_exit_grace_seconds=45.0,
+            inner_room_grace_seconds=0.0,
+        )
+        db.add(settings)
+        e_main = Employee(name="Mitali", role="employee", shift_start_time="10:00", active=True)
+        e_inner = Employee(name="Parul", role="employee", shift_start_time="10:00", active=True)
+        e_uncls = Employee(name="Pari", role="employee", shift_start_time="10:00", active=True)
+        db.add_all([e_main, e_inner, e_uncls])
+        db.flush()
+        db.add_all([
+            Zone(
+                camera_id=cam.id,
+                name="Main Door",
+                zone_type="entry_exit",
+                points_json='[[0.40, 0.05], [0.55, 0.05], [0.55, 0.42], [0.40, 0.42]]',
+            ),
+            Zone(
+                camera_id=cam.id,
+                name="Inner Door",
+                zone_type="inner_door",
+                points_json='[[0.01, 0.10], [0.12, 0.10], [0.12, 0.70], [0.01, 0.70]]',
+            ),
+        ])
+        db.commit()
+        for e in (e_main, e_inner, e_uncls):
+            db.refresh(e)
+
+        local_tz = datetime.now().astimezone().tzinfo
+        t0 = datetime(2026, 12, 22, 10, 0, 0, tzinfo=local_tz).astimezone(timezone.utc).replace(tzinfo=None)
+        lt0 = datetime(2026, 12, 22, 10, 0, 0, tzinfo=local_tz)
+        process_attendance_observations(
+            db, cam.id,
+            [
+                AttendanceObservation(employee_id=e_main.id, track_id=1, confidence=0.90),
+                AttendanceObservation(employee_id=e_inner.id, track_id=2, confidence=0.90),
+                AttendanceObservation(employee_id=e_uncls.id, track_id=3, confidence=0.90),
+            ],
+            settings, now=t0, local_now_override=lt0, exit_gate_configured=True,
+        )
+
+        # At +20s: Mitali crossed Main Door -> OUT promptly (15s cap); Parul crossed Inner Door -> IN; Pari unclassified (<45s) -> still IN
+        process_attendance_observations(
+            db, cam.id, [], settings,
+            now=t0 + timedelta(seconds=20), local_now_override=lt0 + timedelta(seconds=20),
+            exit_gate_configured=True,
+            departed_via_main_door_emp_ids=[e_main.id],
+            inner_room_emp_ids=[e_inner.id],
+        )
+        assert db.query(AttendanceLog).filter(AttendanceLog.employee_id == e_main.id).first().is_currently_present is False
+        assert db.query(AttendanceLog).filter(AttendanceLog.employee_id == e_inner.id).first().is_currently_present is True
+        assert db.query(AttendanceLog).filter(AttendanceLog.employee_id == e_uncls.id).first().is_currently_present is True
+
+        # At +50s (>45s): Pari (unclassified, NOT inner door) must ALSO clock OUT instead of sticking IN forever,
+        # while Parul (explicit INNER_DOOR) stays IN!
+        process_attendance_observations(
+            db, cam.id, [], settings,
+            now=t0 + timedelta(seconds=50), local_now_override=lt0 + timedelta(seconds=50),
+            exit_gate_configured=True,
+        )
+        assert db.query(AttendanceLog).filter(AttendanceLog.employee_id == e_inner.id).first().is_currently_present is True
+        assert db.query(AttendanceLog).filter(AttendanceLog.employee_id == e_uncls.id).first().is_currently_present is False
+
+        # Mitali finishes her 5-min phone call outside & walks back IN -> Session #2 starts cleanly as IN!
+        t_ret = t0 + timedelta(minutes=5, seconds=20)
+        process_attendance_observations(
+            db, cam.id,
+            [AttendanceObservation(employee_id=e_main.id, track_id=9, confidence=0.89)],
+            settings, now=t_ret, local_now_override=lt0 + timedelta(minutes=5, seconds=20),
+            exit_gate_configured=True,
+        )
+        l_main = db.query(AttendanceLog).filter(AttendanceLog.employee_id == e_main.id).first()
+        assert l_main.is_currently_present is True
+        assert l_main.visit_count == 2
+        assert l_main.last_departure_route == ""
+        sess = (
+            db.query(AttendanceSession)
+            .filter(AttendanceSession.attendance_log_id == l_main.id)
+            .order_by(AttendanceSession.id.asc())
+            .all()
+        )
+        assert len(sess) == 2 and sess[0].status == "COMPLETED" and sess[1].status == "ACTIVE"
+    finally:
+        db.close()

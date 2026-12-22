@@ -506,7 +506,7 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
   }, [livePreview, selectedCamId]);
 
   const handleLiveStreamError = () => {
-    if (liveRetries < 3) {
+    if (liveRetries < 5) {
       const nextRetry = liveRetries + 1;
       setLiveRetries(nextRetry);
       if (retryTimerRef.current !== null) {
@@ -515,7 +515,7 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
       retryTimerRef.current = window.setTimeout(() => {
         retryTimerRef.current = null;
         setStreamKey(Date.now());
-      }, 1500);
+      }, Math.min(2000, 900 + nextRetry * 250));
       return;
     }
     setLiveError(true);
@@ -1156,9 +1156,23 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
             {livePreview && Boolean(selectedCamId) && String(selectedCamId) !== "" ? (
               <div className="relative">
                 {liveError ? (
-                  <div className="flex aspect-video w-full items-center justify-center bg-black p-6 text-center text-sm text-rose-300">
-                    Unable to stream live camera feed. Verify camera source is
-                    connected or click Freeze Frame to Draw.
+                  <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-black p-6 text-center text-sm text-rose-300">
+                    <span>
+                      Unable to stream live camera feed. Verify camera source is
+                      connected or click Freeze Frame to Draw.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLiveError(false);
+                        setLiveRetries(0);
+                        setErrorMsg(null);
+                        setStreamKey(Date.now());
+                      }}
+                      className="rounded-lg border border-sky-500/40 bg-sky-600/20 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-600/30"
+                    >
+                      Retry Live Feed
+                    </button>
                   </div>
                 ) : (
                   <img
@@ -1181,7 +1195,7 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
                 <div className="absolute left-3 top-3 flex items-center gap-2 rounded-full border border-rose-500/40 bg-slate-950/85 px-3 py-1 text-xs font-medium text-white backdrop-blur">
                   <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
                   {liveRetries > 0 && !liveError
-                    ? `Connecting live feed (retry ${liveRetries}/3)...`
+                    ? `Connecting live feed (retry ${liveRetries}/5)...`
                     : "Live Feed Active (Adjust camera angle, then click Freeze Frame to Draw)"}
                 </div>
               </div>
