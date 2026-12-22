@@ -49,7 +49,7 @@ class SystemSettings(Base):
     min_person_zone_overlap: Mapped[float] = mapped_column(Float, default=0.25, nullable=False)
     enable_hires_call_fallback: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     attendance_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    face_match_threshold: Mapped[float] = mapped_column(Float, default=0.34, nullable=False)
+    face_match_threshold: Mapped[float] = mapped_column(Float, default=0.42, nullable=False)
     attendance_exit_grace_seconds: Mapped[float] = mapped_column(Float, default=45.0, nullable=False)
     attendance_recheck_seconds: Mapped[float] = mapped_column(Float, default=3.0, nullable=False)
     face_roi_recheck_seconds: Mapped[float] = mapped_column(Float, default=0.25, nullable=False)
@@ -64,8 +64,8 @@ class SystemSettings(Base):
     enable_body_reid: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     body_reid_threshold: Mapped[float] = mapped_column(Float, default=0.62, nullable=False)
     body_reid_margin: Mapped[float] = mapped_column(Float, default=0.08, nullable=False)
-    face_match_margin: Mapped[float] = mapped_column(Float, default=0.06, nullable=False)
-    face_temporal_window: Mapped[int] = mapped_column(Integer, default=4, nullable=False)
+    face_match_margin: Mapped[float] = mapped_column(Float, default=0.07, nullable=False)
+    face_temporal_window: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     track_stitch_window_seconds: Mapped[float] = mapped_column(Float, default=20.0, nullable=False)
     stitch_reid_threshold: Mapped[float] = mapped_column(Float, default=0.58, nullable=False)
     ear_phone_clearance_ratio: Mapped[float] = mapped_column(Float, default=0.72, nullable=False)
@@ -81,7 +81,7 @@ class SystemSettings(Base):
     clutter_alert_seconds: Mapped[float] = mapped_column(Float, default=600.0, nullable=False)
     clutter_confidence: Mapped[float] = mapped_column(Float, default=0.28, nullable=False)
     clutter_scan_interval_seconds: Mapped[float] = mapped_column(Float, default=12.0, nullable=False)
-    object_detect_model: Mapped[str] = mapped_column(String(32), default="rfdetr-small", nullable=False)
+    object_detect_model: Mapped[str] = mapped_column(String(32), default="yolo11n", nullable=False)
     object_detect_imgsz: Mapped[int] = mapped_column(Integer, default=640, nullable=False)
     object_detect_interval_seconds: Mapped[float] = mapped_column(Float, default=1.25, nullable=False)
     phone_confidence: Mapped[float] = mapped_column(Float, default=0.22, nullable=False)
@@ -198,6 +198,7 @@ class Employee(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     role: Mapped[str] = mapped_column(String(32), default="employee", nullable=False)  # employee | cleaning | manager
+    gender: Mapped[str] = mapped_column(String(16), default="", nullable=False)  # "" | male | female
     department: Mapped[str] = mapped_column(String(80), default="Office", nullable=False)
     shift_start_time: Mapped[str] = mapped_column(String(8), default="10:00", nullable=False)  # HH:MM local 24h
     shift_end_time: Mapped[str] = mapped_column(String(8), default="19:00", nullable=False)
@@ -239,6 +240,7 @@ class AttendanceLog(Base):
     match_confidence: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     owner_notified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_departure_route: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    last_zone_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     current_activity: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 

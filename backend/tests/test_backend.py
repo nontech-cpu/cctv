@@ -570,7 +570,7 @@ def test_object_monitoring_settings_and_camera_monitor_summary_relay():
     """Verify object monitoring settings CRUD and live camera monitor telemetry relay."""
     with TestClient(app) as client:
         s0 = client.get("/api/settings").json()
-        assert s0["object_detect_model"] == "rfdetr-small"
+        assert s0["object_detect_model"] == "yolo11n"
         assert s0["object_detect_imgsz"] == 640
         assert abs(s0["object_detect_interval_seconds"] - 1.25) < 1e-6
         assert abs(s0["phone_confidence"] - 0.22) < 1e-6
@@ -581,7 +581,7 @@ def test_object_monitoring_settings_and_camera_monitor_summary_relay():
         upd = client.put(
             "/api/settings",
             json={
-                "object_detect_model": "yolo11n",
+                "object_detect_model": "yolo11s",
                 "object_detect_imgsz": 800,
                 "object_detect_interval_seconds": 0.5,
                 "phone_confidence": 0.20,
@@ -592,7 +592,7 @@ def test_object_monitoring_settings_and_camera_monitor_summary_relay():
         )
         assert upd.status_code == 200
         body = upd.json()
-        assert body["object_detect_model"] == "yolo11n"
+        assert body["object_detect_model"] == "yolo11s"
         assert body["object_detect_imgsz"] == 800
         assert body["show_object_boxes"] is False
         assert abs(body["phone_hold_grace_seconds"] - 2.0) < 1e-6

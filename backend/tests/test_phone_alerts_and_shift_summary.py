@@ -286,3 +286,77 @@ def test_sqlite_wal_mode_enabled():
             f = Path(str(p) + suffix)
             if f.exists():
                 f.unlink()
+
+
+def test_db_restart_preserves_user_model_and_desk_occupied_exit_grace(tmp_path: Path):
+    _, db, settings = _make_db(tmp_path)
+    from app.database import init_db
+    from app.models import Camera, Zone
+    from app.rule_engine import process_attendance_observations
+    from app.schemas import AttendanceObservation, ZoneObservation
+
+    # 1. Verify init_db() does NOT reset user-configured model choices on restart
+    settings.object_detect_model = "rfdetr-small"
+    settings.vlm_backend = "off"
+    db.commit()
+    init_db()
+    db.refresh(settings)
+    assert settings.object_detect_model == "rfdetr-small"
+    assert settings.vlm_backend == "off"
+
+    # 2. Desk-occupied capped exit grace holds IN at 90s when desk is OCCUPIED & headcount matches,
+    #    then cleanly marks OUT after 300s cap (no infinite stuck IN!).
+    settings.attendance_exit_grace_seconds = 45.0
+    cam = db.query(Camera).first()
+    desk = Zone(
+        camera_id=cam.id,
+        name="Desk 1",
+        zone_type="desk",
+        points_json="[[0.1,0.1],[0.4,0.1],[0.4,0.4],[0.1,0.4]]",
+        state="OCCUPIED",
+    )
+    emp = Employee(name="Anil", role="employee", gender="male", shift_start_time="10:00", shift_end_time="19:00")
+    db.add_all([desk, emp])
+    db.commit()
+    db.refresh(desk)
+    db.refresh(emp)
+
+    t0 = datetime(2026, 12, 22, 6, 0, 0)
+    z_occ = [ZoneObservation(zone_id=desk.id, occupied_confirmed=True, occupant_count=1, active_track_ids=[77])]
+    process_attendance_observations(
+        db,
+        cam.id,
+        [AttendanceObservation(employee_id=emp.id, track_id=77, confidence=0.88)],
+        settings,
+        now=t0,
+        zone_observations=z_occ,
+        active_person_count=1,
+    )
+    log = db.query(AttendanceLog).filter(AttendanceLog.employee_id == emp.id).first()
+    assert log is not None and log.last_zone_id == desk.id and log.is_currently_present is True
+
+    # At +90s (> 45s default, < 180s desk-occupied grace) -> stays IN!
+    process_attendance_observations(
+        db,
+        cam.id,
+        [],
+        settings,
+        now=t0 + timedelta(seconds=90),
+        zone_observations=z_occ,
+        active_person_count=1,
+    )
+    db.refresh(log)
+    assert log.is_currently_present is True
+
+    # At +220s (> 180s cap) -> cleanly exits OUT!
+    process_attendance_observations(
+        db,
+        cam.id,
+        [],
+        settings,
+        now=t0 + timedelta(seconds=220),
+        zone_observations=z_occ,
+        active_person_count=1,
+    )
+    db.refresh(log)
+    assert log.is_currently_present is False

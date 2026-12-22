@@ -105,14 +105,26 @@ def ensure_reid_model(model_cache_dir: Path) -> Optional[tuple[Path, Path]]:
     return None
 
 
+def _preferred_ort_providers() -> list[str]:
+    avail = ort.get_available_providers()
+    providers: list[str] = []
+    if "CUDAExecutionProvider" in avail:
+        providers.append("CUDAExecutionProvider")
+    if "CPUExecutionProvider" in avail:
+        providers.append("CPUExecutionProvider")
+    return providers or ["CPUExecutionProvider"]
+
+
 class _SCRFDDetector:
-    """SCRFD-10GF detector (OpenVINO CPU accelerated with ONNX Runtime fallback)."""
+    """SCRFD-10GF detector (CUDA ONNX Runtime on GPU, OpenVINO CPU accelerated otherwise)."""
 
     def __init__(self, onnx_path: Path, score_threshold: float = 0.42, nms_threshold: float = 0.40) -> None:
         self._onnx_path = Path(onnx_path)
         so = ort.SessionOptions()
         so.log_severity_level = 3
-        self.session = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+        providers = _preferred_ort_providers()
+        self.session = ort.InferenceSession(str(onnx_path), sess_options=so, providers=providers)
+        self._using_cuda = "CUDAExecutionProvider" in self.session.get_providers()
         self.input_name = self.session.get_inputs()[0].name
         self.score_threshold = float(score_threshold)
         self.nms_threshold = float(nms_threshold)
@@ -121,12 +133,13 @@ class _SCRFDDetector:
         self._anchor_cache: dict[tuple[int, int, int], np.ndarray] = {}
         self._ov_core: Any = None
         self._ov_compiled: dict[tuple[int, int], Any] = {}
-        try:
-            import openvino as ov
+        if not self._using_cuda:
+            try:
+                import openvino as ov
 
-            self._ov_core = ov.Core()
-        except Exception:
-            self._ov_core = None
+                self._ov_core = ov.Core()
+            except Exception:
+                self._ov_core = None
 
     def _run_backend(self, blob: np.ndarray, in_w: int, in_h: int) -> list[np.ndarray]:
         if self._ov_core is not None and (in_w, in_h) in ((320, 320), (480, 480), (640, 640)):
@@ -281,20 +294,32 @@ class _SCRFDDetector:
 
 
 class _ArcFaceRecognizer:
-    """ArcFace ResNet50 (512-D) extractor (OpenVINO CPU accelerated with ORT fallback)."""
+    """ArcFace ResNet50 (512-D) extractor (CUDA ORT when available, else OpenVINO CPU accelerated)."""
 
     def __init__(self, onnx_path: Path) -> None:
         self._ov_compiled: Any = None
         self.session: Any = None
         self.input_name = "input.1"
-        try:
-            import openvino as ov
+        providers = _preferred_ort_providers()
+        if "CUDAExecutionProvider" in providers:
+            try:
+                so = ort.SessionOptions()
+                so.log_severity_level = 3
+                sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=providers)
+                if "CUDAExecutionProvider" in sess.get_providers():
+                    self.session = sess
+                    self.input_name = self.session.get_inputs()[0].name
+            except Exception:
+                self.session = None
+        if self.session is None:
+            try:
+                import openvino as ov
 
-            core = ov.Core()
-            self._ov_compiled = core.compile_model(str(onnx_path), "CPU")
-        except Exception:
-            self._ov_compiled = None
-        if self._ov_compiled is None:
+                core = ov.Core()
+                self._ov_compiled = core.compile_model(str(onnx_path), "CPU")
+            except Exception:
+                self._ov_compiled = None
+        if self.session is None and self._ov_compiled is None:
             so = ort.SessionOptions()
             so.log_severity_level = 3
             self.session = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
@@ -611,6 +636,7 @@ class _EnrolledProfile:
     base_embeddings: np.ndarray  # [K, 128], L2-normalized enrolled photos
     embeddings: np.ndarray       # [K + S, 128], base + verified intra-session CCTV desk angles
     centroid: np.ndarray         # [128], L2-normalized mean
+    gender: str = ""
     session_embeddings: list[np.ndarray] = field(default_factory=list)
     torso_signatures: list[np.ndarray] = field(default_factory=list)
     body_embeddings: list[np.ndarray] = field(default_factory=list)
@@ -673,23 +699,29 @@ def _is_usable_face(
     min_face_px: float = 14.0,
     min_det: float = 0.42,
 ) -> bool:
-    """Layer 2 Quality Gate: allow 14px+ doorway and 3/4 side CCTV faces while rejecting broken landmarks."""
+    """Layer 2 Quality Gate: allow 14px+ doorway and 75-90° side CCTV faces while rejecting broken landmarks."""
     fw, fh, det_score, eye_span, yaw_ratio, pitch_ratio = _face_geometry(face)
     if fw < min_face_px or fh < min_face_px or det_score < min_det:
         return False
     if eye_span < 0.04 or yaw_ratio > 4.5:
         return False
-    if not (0.12 <= pitch_ratio <= 0.92):
+    p_lo, p_hi = (0.05, 0.96) if yaw_ratio > 1.2 else (0.12, 0.92)
+    if not (p_lo <= pitch_ratio <= p_hi):
         return False
     return True
 
 
 def _is_lockable_face(face: np.ndarray, scale: float = 1.0, min_face_px: float = 14.0) -> bool:
-    """Front or 3/4 side-profile gate before scoring ArcFace matches or counting candidate hits."""
+    """Front or 75-90° side-profile gate before scoring ArcFace matches or counting candidate hits."""
     fw, fh, det_score, eye_span, yaw_ratio, pitch_ratio = _face_geometry(face)
     min_px = float(min_face_px) * max(1.0, scale)
     min_det = 0.38 if scale >= 1.5 else 0.44
-    p_lo, p_hi = (0.14, 0.90) if scale >= 1.5 else (0.18, 0.86)
+    if yaw_ratio > 1.2:
+        p_lo, p_hi = (0.05, 0.96)
+    elif scale >= 1.5:
+        p_lo, p_hi = (0.14, 0.90)
+    else:
+        p_lo, p_hi = (0.18, 0.86)
     if fw < min_px or fh < min_px or det_score < min_det:
         return False
     if eye_span < 0.04 or yaw_ratio > 4.2:
@@ -978,6 +1010,7 @@ class FaceAttendanceMatcher:
                 base_embeddings=base_stacked,
                 embeddings=all_vecs,
                 centroid=centroid,
+                gender=str(item.get("gender") or ""),
                 session_embeddings=preserved_session,
                 torso_signatures=preserved_torsos,
                 body_embeddings=preserved_bodies,
@@ -1248,8 +1281,8 @@ class FaceAttendanceMatcher:
         enable_body_reid: bool = True,
         body_reid_threshold: float = 0.62,
         body_reid_margin: float = 0.08,
-        face_match_margin: float = 0.06,
-        face_temporal_window: int = 4,
+        face_match_margin: float = 0.07,
+        face_temporal_window: int = 2,
         track_stitch_window_seconds: float = 20.0,
         stitch_reid_threshold: float = 0.58,
         door_zones: Optional[list[dict[str, Any]]] = None,
@@ -1279,7 +1312,7 @@ class FaceAttendanceMatcher:
         for idx_a, (tid_a, box_a) in enumerate(tracked_norms):
             for idx_b in range(idx_a + 1, len(tracked_norms)):
                 tid_b, box_b = tracked_norms[idx_b]
-                if _bbox_norm_iou(box_a, box_b) >= 0.15:
+                if _bbox_norm_iou(box_a, box_b) >= 0.05:
                     overlapping_tids.add(tid_a)
                     overlapping_tids.add(tid_b)
         track_to_face_ctx: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
@@ -1649,15 +1682,18 @@ class FaceAttendanceMatcher:
                         continue
 
                 # Unlocked track: Fast-path Raw ArcFace first; run 2x TTA ONLY when raw match is missing or borderline
+                _, _, _, _, yaw_face, _ = _face_geometry(best_face)
+                eff_match_th = match_threshold
+                eff_margin = max(face_match_margin, 0.10) if yaw_face > 1.1 else face_match_margin
                 matched_raw, sim_r, cent_r, sec_r = self._match_embedding_detailed(
-                    emb, profiles, match_threshold, min_margin=face_match_margin
+                    emb, profiles, eff_match_th, min_margin=eff_margin
                 )
-                if matched_raw is not None and sim_r >= (match_threshold + 0.08):
+                if matched_raw is not None and sim_r >= (eff_match_th + 0.08):
                     best_eval_emb, matched_prof, sim, cent, second_max = emb, matched_raw, sim_r, cent_r, sec_r
                 else:
                     emb_tta = self._recognizer.feature_tta(aligned)
                     matched_tta, sim_t, cent_t, sec_t = self._match_embedding_detailed(
-                        emb_tta, profiles, match_threshold, min_margin=face_match_margin
+                        emb_tta, profiles, eff_match_th, min_margin=eff_margin
                     )
                     if matched_tta is not None and (matched_raw is None or sim_t > sim_r):
                         best_eval_emb, matched_prof, sim, cent, second_max = emb_tta, matched_tta, sim_t, cent_t, sec_t
@@ -1670,7 +1706,7 @@ class FaceAttendanceMatcher:
                 if not _is_lockable_face(best_face, scale=up_scale, min_face_px=min_face_px):
                     native_fw_u = float(best_face[2]) / max(1.0, up_scale)
                     _, _, det_u, eye_u, yaw_u, _ = _face_geometry(best_face)
-                    _, dbg_sim, _, _ = self._match_embedding_detailed(best_eval_emb, profiles, match_threshold, min_margin=face_match_margin)
+                    _, dbg_sim, _, _ = self._match_embedding_detailed(best_eval_emb, profiles, eff_match_th, min_margin=eff_margin)
                     if (
                         native_fw_u >= min_face_px
                         and det_u >= 0.62
@@ -1707,7 +1743,7 @@ class FaceAttendanceMatcher:
                 if len(st.face_emb_history) >= 2:
                     pooled_emb = _normalize_vec(np.mean(np.stack(st.face_emb_history, axis=0), axis=0))
                     pooled_prof, pooled_sim, pooled_cent, pooled_sec = self._match_embedding_detailed(
-                        pooled_emb, profiles, match_threshold, min_margin=face_match_margin
+                        pooled_emb, profiles, eff_match_th, min_margin=eff_margin
                     )
                     if matched_prof is None and pooled_prof is not None:
                         matched_prof, sim, cent, second_max = pooled_prof, pooled_sim, pooled_cent, pooled_sec
@@ -1726,38 +1762,40 @@ class FaceAttendanceMatcher:
                     native_fw = float(best_face[2]) / max(1.0, up_scale)
                     _, _, det_s, eye_sp, yaw_r, _ = _face_geometry(best_face)
                     semi_frontal_1hit = native_fw >= max(min_face_px, 14.0) and det_s >= 0.48 and eye_sp >= 0.12 and yaw_r <= 1.25
-                    one_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= max(face_match_margin, 0.07))
-                    multi_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= float(face_match_margin))
+                    one_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= max(eff_margin, 0.08))
+                    multi_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= float(eff_margin))
                     base_max_cand = float(np.max(matched_prof.base_embeddings @ best_eval_emb)) if matched_prof.centroid.shape[0] == best_eval_emb.shape[0] else 0.0
+                    # Extreme side profiles (yaw > 1.2) require >= 2 hits or high similarity to block false 1-hit locks
+                    side_1hit_min = 0.45 if yaw_r > 1.2 else max(0.42, eff_match_th)
                     one_hit_lock = (
                         one_hit_margin_ok
                         and (
                             (
                                 semi_frontal_1hit
-                                and sim >= max(0.38, match_threshold + 0.04)
-                                and cent >= max(0.28, match_threshold - 0.05)
+                                and sim >= side_1hit_min
+                                and cent >= max(0.28, eff_match_th - 0.06)
                             )
                             or (
                                 native_fw >= max(min_face_px, 14.0)
                                 and det_s >= 0.44
-                                and sim >= max(0.42, match_threshold + 0.08)
-                                and cent >= max(0.30, match_threshold - 0.02)
+                                and sim >= max(0.43, side_1hit_min)
+                                and cent >= max(0.30, eff_match_th - 0.04)
                             )
                         )
                     )
                     two_hit_lock = (
                         st.candidate_hits >= 2
-                        and sim >= match_threshold
-                        and cent >= max(0.24, match_threshold - 0.06)
-                        and base_max_cand >= max(0.28, match_threshold - 0.04)
+                        and sim >= eff_match_th
+                        and cent >= max(0.24, eff_match_th - 0.06)
+                        and base_max_cand >= max(0.28, eff_match_th - 0.04)
                         and multi_hit_margin_ok
                     )
                     pooled_hit_lock = (
                         pooled_prof is not None
                         and pooled_prof.employee_id == matched_prof.employee_id
                         and len(st.face_emb_history) >= 2
-                        and pooled_sim >= match_threshold
-                        and (len(profiles) < 2 or (pooled_sim - pooled_sec) >= float(face_match_margin))
+                        and pooled_sim >= eff_match_th
+                        and (len(profiles) < 2 or (pooled_sim - pooled_sec) >= float(eff_margin))
                     )
                     if one_hit_lock or two_hit_lock or pooled_hit_lock:
                         st.locked_emp_id = matched_prof.employee_id

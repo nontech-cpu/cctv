@@ -138,18 +138,16 @@ def main() -> int:
 
     mgr = AdaptiveModelManager(force_device=rec_force_dev, model_cache_dir=str(models_dir))
     print(
-        f"[1/5] Preparing Pose models (yolo11n-pose & yolo11s-pose @ {pose_imgsz}px on {mgr.profile.backend})..."
+        f"[1/5] Preparing Pose & Object models ({preset.pose_model_name} @ {pose_imgsz}px + {preset.object_detect_model} @ {preset.object_detect_imgsz}px on {mgr.profile.backend})..."
     )
     mgr.load_models(
         imgsz=pose_imgsz,
-        object_model_name="rfdetr-small",
+        object_model_name=preset.object_detect_model,
         object_imgsz=preset.object_detect_imgsz,
-        pose_model_name="yolo11n-pose",
+        pose_model_name=preset.pose_model_name,
     )
-    if mgr.profile.backend == "openvino":
-        mgr._ensure_openvino_export("yolo11s-pose.pt", task="pose", imgsz=pose_imgsz)
     print("[2/5] Preparing Wrist-ROI phone detector (yolo11s @ 320px)...")
-    mgr.get_phone_roi_model(model_name="rfdetr-small", imgsz=320)
+    mgr.get_phone_roi_model(model_name=preset.object_detect_model, imgsz=320)
     del mgr
     gc.collect()
 

@@ -238,3 +238,70 @@ def test_lateral_ear_call_beside_laptop_prioritizes_scan_and_confirms_with_roi()
     assert ev_final.active_phone_use is True
     assert ev_final.activity_tag == "On Phone"
     assert ev_final.phone_evidence == "box_in_hand"
+
+
+def test_side_profile_pitch_relaxation_and_micro_actions():
+    """Verify yaw>1.2 side-profile landmarks pass quality gate, 1-hand typing + tight ear call confirms On Call, Reading vs Writing jitter split, and monitor occlusion priority scan."""
+    from app.face_attendance import _is_lockable_face, _is_usable_face
+
+    # 75-90 degree side pass-by where nose collapses near ear & pitch collapses slightly (0.08)
+    side_face = np.zeros((15,), dtype=np.float32)
+    side_face[0:4] = [100.0, 100.0, 26.0, 32.0]
+    side_face[4:14] = [
+        106.0, 110.0,  # l_eye
+        112.0, 110.0,  # r_eye (inter_eye = 6px, eye_span = 0.23)
+        118.0, 111.0,  # nose shifted sideways -> yaw_ratio = 1.5 > 1.2
+        108.0, 122.0,
+        113.0, 122.0,  # mouth_y=122, nose-eye=1 -> pitch_ratio = 1/12 = 0.083
+    ]
+    side_face[14] = 0.56
+    assert _is_usable_face(side_face) is True
+    assert _is_lockable_face(side_face, scale=1.0, min_face_px=14.0) is True
+
+    # 1. Reading vs Writing without COCO book dependency
+    clf = ActionSequenceClassifier()
+    kp_down = np.zeros((17, 3), dtype=np.float32)
+    kp_down[0] = [0.50, 0.27, 0.92]  # looking clearly down (nose 0.27 vs eyes 0.21, ears 0.17)
+    kp_down[1:5] = [[0.48, 0.21, 0.85], [0.52, 0.21, 0.85], [0.46, 0.17, 0.85], [0.54, 0.17, 0.85]]
+    kp_down[5:9] = [[0.42, 0.34, 0.95], [0.58, 0.34, 0.95], [0.40, 0.48, 0.90], [0.60, 0.48, 0.90]]
+    kp_down[11:13] = [[0.44, 0.65, 0.90], [0.56, 0.65, 0.90]]
+
+    # Reading: stationary hands at desk
+    kp_read = kp_down.copy()
+    kp_read[9] = [0.46, 0.54, 0.90]
+    kp_read[10] = [0.54, 0.54, 0.90]
+    seq_read = _make_seq(kp_read, 6)
+    res_read = clf.classify_sequence(seq_read, ignore_standing_veto=True)
+    assert res_read.activity_tag == "Reading"
+
+    # Writing: fine hand oscillation (~0.006/step) on dominant wrist
+    seq_write = _make_seq(kp_read, 6)
+    for fi in range(6):
+        seq_write[fi, 9, 0] += 0.006 * (1 if fi % 2 else -1)
+    res_write = clf.classify_sequence(seq_write, ignore_standing_veto=True)
+    assert res_write.activity_tag == "Writing"
+
+    # 2. On Call while one hand stays on keyboard & tight ear hold >= 1.5s
+    kp_call = kp_down.copy()
+    kp_call[0] = [0.50, 0.22, 0.92]
+    kp_call[1:5] = [[0.48, 0.20, 0.85], [0.52, 0.20, 0.85], [0.45, 0.22, 0.85], [0.55, 0.22, 0.85]]
+    kp_call[7] = [0.39, 0.38, 0.90]
+    kp_call[9] = [0.44, 0.22, 0.92]   # <= 0.32 * sh_w to left ear
+    kp_call[10] = [0.56, 0.54, 0.90]  # typing right hand on keyboard
+    laptop_boxes = [(0.50, 0.48, 0.65, 0.62)]
+    for t_c in (10.0, 10.6, 11.2, 11.8):
+        _, ev_c = clf.evaluate_track(701, kp_call, now=t_c, laptop_boxes_norm=laptop_boxes, ignore_standing_veto=True)
+    assert ev_c.active_phone_use is True
+    assert ev_c.activity_tag == "On Phone"
+
+    # 3. Monitor occlusion proxy flags needs_phone_roi_scan=True after >= 4.0s WITHOUT false On Phone!
+    kp_occ = kp_down.copy()
+    kp_occ[7] = [0.44, 0.48, 0.90]  # elbows tucked inward
+    kp_occ[8] = [0.56, 0.48, 0.90]
+    kp_occ[9] = [0.47, 0.54, 0.90]
+    kp_occ[10] = [0.53, 0.54, 0.90]
+    mon_boxes = [(0.44, 0.42, 0.56, 0.58)]
+    for t_o in (20.0, 22.0, 24.5):
+        _, ev_o = clf.evaluate_track(702, kp_occ, now=t_o, monitor_boxes_norm=mon_boxes, ignore_standing_veto=True)
+    assert ev_o.needs_phone_roi_scan is True
+    assert ev_o.active_phone_use is False

@@ -219,6 +219,12 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
 
         db.commit()
 
+    active_cam_persons: Optional[int] = None
+    if batch.monitor_summary is not None:
+        active_cam_persons = len(batch.monitor_summary.persons)
+    elif batch.observations:
+        active_cam_persons = sum(max(0, int(o.occupant_count)) for o in batch.observations)
+
     attendance_changed, att_alerts = process_attendance_observations(
         db=db,
         camera_id=batch.camera_id,
@@ -228,6 +234,8 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
         exit_gate_configured=bool(batch.exit_gate_configured),
         departed_via_main_door_emp_ids=batch.departed_via_main_door_emp_ids,
         inner_room_emp_ids=batch.inner_room_emp_ids,
+        zone_observations=batch.observations,
+        active_person_count=active_cam_persons,
     )
     for alert in att_alerts:
         new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))
@@ -1062,6 +1070,7 @@ async def create_employee(payload: EmployeeCreate, db: Session = Depends(get_db)
     emp = Employee(
         name=payload.name.strip(),
         role=payload.role,
+        gender=str(getattr(payload, "gender", "") or "").strip(),
         department=payload.department.strip(),
         shift_start_time=payload.shift_start_time,
         shift_end_time=payload.shift_end_time,
@@ -1228,6 +1237,7 @@ def get_vision_employees(date_str: Optional[str] = Query(default=None), db: Sess
                 id=emp.id,
                 name=emp.name,
                 role=emp.role,
+                gender=str(getattr(emp, "gender", "") or ""),
                 active=emp.active,
                 face_embeddings=embs,
                 daily_face_embeddings=daily_faces,
@@ -1397,7 +1407,12 @@ class HardwarePresetApplyBody(BaseModel):
     hardware_tier: Optional[str] = Field(default=None, max_length=32)
     target_fps: Optional[float] = Field(default=None, ge=0.5, le=30.0)
     inference_imgsz: Optional[int] = Field(default=None, ge=320, le=1280)
+    object_detect_model: Optional[str] = Field(
+        default=None,
+        pattern="^(rfdetr-small|rfdetr-nano|rfdetr-medium|yolo11m|yolo11s|yolo11n)$",
+    )
     object_detect_imgsz: Optional[int] = Field(default=None, ge=320, le=1280)
+    pose_model_name: Optional[str] = Field(default=None, pattern="^(yolo11n-pose|yolo11s-pose)$")
     vlm_backend: Optional[str] = Field(default=None, pattern="^(clip_fast|openvino_local|openai_compatible|off)$")
     enable_vlm_activity: Optional[bool] = None
     vlm_interval_seconds: Optional[float] = Field(default=None, ge=1.5, le=30.0)
@@ -1428,22 +1443,25 @@ def _probe_host_hardware_preset(active_cameras: int = 1) -> dict:
         pass
 
     cams = max(1, int(active_cameras or 1))
-    if vram_gb >= 6.0 and ram_gb >= 16.0:
+    if vram_gb >= 4.0 and ram_gb >= 12.0:
         tier = "high_gpu"
-        base_fps, base_inf, base_obj = 12.0, 640, 960
+        base_fps, base_inf, base_obj = 12.0, 640, 640
         cap_w, cap_h, cap_fps = 1280, 720, 15.0
+        obj_model, pose_model = "yolo11s", "yolo11s-pose"
         vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         stream_w, jpeg_q = 1024, 82
     elif ram_gb >= 12.0 and cpu_cores >= 4:
         tier = "balanced"
-        base_fps, base_inf, base_obj = 8.0, 640, 960
+        base_fps, base_inf, base_obj = 6.0, 640, 640
         cap_w, cap_h, cap_fps = 1280, 720, 10.0
+        obj_model, pose_model = "yolo11n", "yolo11n-pose"
         vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         stream_w, jpeg_q = 960, 78
     else:
         tier = "lite"
-        base_fps, base_inf, base_obj = 4.5, 480, 640
-        cap_w, cap_h, cap_fps = 960, 540, 8.0
+        base_fps, base_inf, base_obj = 4.0, 640, 480
+        cap_w, cap_h, cap_fps = 1280, 720, 6.0
+        obj_model, pose_model = "yolo11n", "yolo11n-pose"
         vlm_backend, vlm_on, vlm_int = "clip_fast", True, 2.0
         stream_w, jpeg_q = 768, 72
 
@@ -1458,7 +1476,9 @@ def _probe_host_hardware_preset(active_cameras: int = 1) -> dict:
         "active_cameras": cams,
         "target_fps": rec_fps,
         "inference_imgsz": base_inf,
+        "object_detect_model": obj_model,
         "object_detect_imgsz": base_obj,
+        "pose_model_name": pose_model,
         "capture_width": cap_w,
         "capture_height": cap_h,
         "capture_fps": cap_fps,
@@ -1503,8 +1523,14 @@ async def apply_hardware_preset(
     row.detected_hardware_tier = (payload.hardware_tier if payload and payload.hardware_tier else rec["hardware_tier"])
     row.target_fps = float(payload.target_fps if payload and payload.target_fps is not None else rec["target_fps"])
     row.inference_imgsz = int(payload.inference_imgsz if payload and payload.inference_imgsz is not None else rec["inference_imgsz"])
+    row.object_detect_model = str(
+        payload.object_detect_model if payload and payload.object_detect_model else rec["object_detect_model"]
+    )
     row.object_detect_imgsz = int(
         payload.object_detect_imgsz if payload and payload.object_detect_imgsz is not None else rec["object_detect_imgsz"]
+    )
+    row.pose_model_name = str(
+        payload.pose_model_name if payload and payload.pose_model_name else rec["pose_model_name"]
     )
     row.vlm_backend = str(payload.vlm_backend if payload and payload.vlm_backend else rec["vlm_backend"])
     row.enable_vlm_activity = bool(

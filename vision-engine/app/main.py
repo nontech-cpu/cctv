@@ -90,15 +90,16 @@ def _sharpen_preview_frame(frame: np.ndarray) -> np.ndarray:
 def _enhance_low_light_clahe(
     frame: np.ndarray,
     only_if_dark: bool = False,
-    clip_limit: float = 2.5,
-    gamma: float = 1.15,
+    clip_limit: float = 2.0,
+    gamma: float = 1.10,
 ) -> np.ndarray:
-    """Apply LAB L-channel CLAHE (clipLimit=2.5) + gamma boost (1.15) for dark/tucked chairs."""
+    """Apply gentle LAB L-channel CLAHE + gamma boost on dark/backlit frames and ROIs."""
     if frame is None or frame.size == 0:
         return frame
     lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
     l_chan, a_chan, b_chan = cv2.split(lab)
-    if only_if_dark and float(np.percentile(l_chan, 25)) >= 78.0:
+    # Use 15th percentile so bright windows never skip contrast enhancement on backlit faces/desks
+    if only_if_dark and float(np.percentile(l_chan, 15)) >= 85.0:
         return frame
     clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(8, 8))
     cl = clahe.apply(l_chan)
@@ -207,7 +208,7 @@ class VisionEngineService:
             min_person_zone_overlap=float(s.get("min_person_zone_overlap", 0.25)),
             enable_hires_call_fallback=bool(s.get("enable_hires_call_fallback", True)),
             attendance_enabled=bool(s.get("attendance_enabled", True)),
-            face_match_threshold=float(s.get("face_match_threshold", 0.34)),
+            face_match_threshold=float(s.get("face_match_threshold", 0.42)),
             attendance_exit_grace_seconds=float(s.get("attendance_exit_grace_seconds", 45.0)),
             attendance_recheck_seconds=float(s.get("attendance_recheck_seconds", 3.0)),
             face_roi_recheck_seconds=float(s.get("face_roi_recheck_seconds", 0.25)),
@@ -223,8 +224,8 @@ class VisionEngineService:
             enable_body_reid=bool(s.get("enable_body_reid", True)),
             body_reid_threshold=float(s.get("body_reid_threshold", 0.62)),
             body_reid_margin=float(s.get("body_reid_margin", 0.08)),
-            face_match_margin=float(s.get("face_match_margin", 0.06)),
-            face_temporal_window=int(s.get("face_temporal_window", 4)),
+            face_match_margin=float(s.get("face_match_margin", 0.07)),
+            face_temporal_window=int(s.get("face_temporal_window", 2)),
             track_stitch_window_seconds=float(s.get("track_stitch_window_seconds", 20.0)),
             stitch_reid_threshold=float(s.get("stitch_reid_threshold", 0.58)),
             ear_phone_clearance_ratio=float(s.get("ear_phone_clearance_ratio", 0.72)),
@@ -236,7 +237,7 @@ class VisionEngineService:
             clutter_alert_seconds=float(s.get("clutter_alert_seconds", 600.0)),
             clutter_confidence=float(s.get("clutter_confidence", 0.28)),
             clutter_scan_interval_seconds=float(s.get("clutter_scan_interval_seconds", 12.0)),
-            object_detect_model=str(s.get("object_detect_model", "rfdetr-small") or "rfdetr-small"),
+            object_detect_model=str(s.get("object_detect_model", "yolo11n") or "yolo11n"),
             object_detect_imgsz=int(s.get("object_detect_imgsz", 640)),
             object_detect_interval_seconds=float(s.get("object_detect_interval_seconds", 1.25)),
             phone_confidence=float(s.get("phone_confidence", 0.22)),
@@ -277,7 +278,9 @@ class VisionEngineService:
             # Override thresholds locally immediately & persist to backend settings without ping-pong
             new_thresholds.target_fps = hw_preset.target_fps
             new_thresholds.inference_imgsz = hw_preset.inference_imgsz
+            new_thresholds.object_detect_model = hw_preset.object_detect_model
             new_thresholds.object_detect_imgsz = hw_preset.object_detect_imgsz
+            new_thresholds.pose_model_name = hw_preset.pose_model_name
             new_thresholds.vlm_backend = hw_preset.vlm_backend
             new_thresholds.enable_vlm_activity = hw_preset.enable_vlm_activity
             new_thresholds.vlm_interval_seconds = hw_preset.vlm_interval_seconds
@@ -291,7 +294,9 @@ class VisionEngineService:
                         "hardware_tier": hw_preset.tier,
                         "target_fps": hw_preset.target_fps,
                         "inference_imgsz": hw_preset.inference_imgsz,
+                        "object_detect_model": hw_preset.object_detect_model,
                         "object_detect_imgsz": hw_preset.object_detect_imgsz,
+                        "pose_model_name": hw_preset.pose_model_name,
                         "vlm_backend": hw_preset.vlm_backend,
                         "enable_vlm_activity": hw_preset.enable_vlm_activity,
                         "vlm_interval_seconds": hw_preset.vlm_interval_seconds,
@@ -653,9 +658,10 @@ class VisionEngineService:
                 time.sleep(0.25)
 
     def _inference_worker_loop(self) -> None:
-        """Main CV loop running in a dedicated thread with configurable frame-skipping."""
+        """Main CV loop running in a dedicated thread with synchronous CPU frame-lock."""
         last_processed: dict[int, float] = {}
         last_det_run: dict[int, float] = {}
+        det_tick_count: dict[int, int] = {}
         last_clutter_run: dict[int, float] = {}
         last_monitor_push: dict[int, float] = {}
         ema_fps = 0.0
@@ -721,6 +727,13 @@ class VisionEngineService:
 
                 with self._config_lock:
                     analyzer = self.analyzers.get(cid)
+                det_model_key = str(thresholds.object_detect_model or "yolo11n").strip().lower()
+                sync_cpu_det = bool(
+                    self.model_manager.profile.device == "cpu"
+                    and not det_model_key.startswith("rfdetr-")
+                )
+                det_tick = det_tick_count.get(cid, 0)
+                det_tick_count[cid] = det_tick + 1
                 det_interval = max(
                     0.35,
                     min(
@@ -728,10 +741,7 @@ class VisionEngineService:
                         float(thresholds.dishware_interval_seconds),
                     ),
                 )
-                if (
-                    str(thresholds.object_detect_model or "").strip().lower().startswith("rfdetr-")
-                    and self.model_manager.profile.device == "cpu"
-                ):
+                if det_model_key.startswith("rfdetr-") and self.model_manager.profile.device == "cpu":
                     det_interval = max(1.5, det_interval)
                 immediate_check = bool(
                     analyzer is not None
@@ -739,13 +749,17 @@ class VisionEngineService:
                         now, grace_seconds=thresholds.vacate_grace_seconds
                     )
                 )
-                need_det = (
-                    (cid not in last_det_run)
-                    or ((now - last_det_run[cid]) >= det_interval)
-                    or immediate_check
-                )
+                if sync_cpu_det:
+                    # Run lightweight YOLO11n synchronously on exact same frame every 2nd tick (~0.5s)
+                    need_det = (cid not in last_det_run) or ((det_tick % 2) == 0) or immediate_check
+                else:
+                    need_det = (
+                        (cid not in last_det_run)
+                        or ((now - last_det_run[cid]) >= det_interval)
+                        or immediate_check
+                    )
 
-                # Harvest completed async object detection (+ tight wrist-ROI phone crops) without stalling Pose FPS
+                # Harvest completed async object detection (+ tight wrist-ROI phone crops) when async mode is active
                 det_res = None
                 det_frame_shape: Optional[tuple[int, int]] = None
                 extra_wrist_phones: Optional[list[tuple[float, float, float, float, float]]] = None
@@ -769,7 +783,7 @@ class VisionEngineService:
                         verbose=False,
                     )
 
-                if need_det and cid not in self._object_futures:
+                if need_det and (sync_cpu_det or cid not in self._object_futures):
                     det_model_snap = self.model_manager.detect_model
                     if det_model_snap is not None:
                         det_in = _resize_for_inference(frame, int(thresholds.object_detect_imgsz))
@@ -865,6 +879,8 @@ class VisionEngineService:
                                 c_raw = cv2.resize(c_raw, (0, 0), fx=up_sc, fy=up_sc, interpolation=cv2.INTER_CUBIC)
                             else:
                                 c_raw = c_raw.copy()
+                            # Unconditional gentle CLAHE on wrist ROIs to reveal dark phones behind bright window glare
+                            c_raw = _enhance_low_light_clahe(c_raw, only_if_dark=False, clip_limit=2.0, gamma=1.10)
                             raw_crops_data.append((cx0, cy0, up_sc, c_raw, is_prio))
                         obj_model_name_snap = str(thresholds.object_detect_model or "rfdetr-small")
                         wrist_phone_conf_snap = max(0.15, float(thresholds.phone_confidence) - 0.08)
@@ -951,7 +967,11 @@ class VisionEngineService:
                                 (time.perf_counter() - tobj0) * 1000.0,
                             )
 
-                        self._object_futures[cid] = self._object_executor.submit(_run_obj_job)
+                        if sync_cpu_det:
+                            det_res, det_frame_shape, extra_wrist_phones, obj_ms = _run_obj_job()
+                            self._ema_obj_ms = obj_ms if self._ema_obj_ms == 0.0 else (0.75 * self._ema_obj_ms + 0.25 * obj_ms)
+                        else:
+                            self._object_futures[cid] = self._object_executor.submit(_run_obj_job)
                         last_det_run[cid] = now
 
                 # Harvest completed async clutter scan (zero blocking on pose/tracking FPS!)
@@ -1313,6 +1333,7 @@ class VisionEngineService:
                             cam_vlm_cache.pop(old_t, None)
 
                     due_candidates = []
+                    is_clip_fast_mode = str(thresholds.vlm_backend or "clip_fast").strip().lower() == "clip_fast"
                     for p in analyzer.last_overlay_persons:
                         p_tid = int(p["tid"])
                         last_ts = cam_checked.get(p_tid, 0.0)
@@ -1326,6 +1347,9 @@ class VisionEngineService:
                             or (p_view in {"back", "side"})
                             or (p_act in {"Sitting", "Standing"})
                         )
+                        # On CPU clip_fast mode, skip clear settled tracks to preserve CPU FPS
+                        if is_clip_fast_mode and self.model_manager.profile.device == "cpu" and not is_urgent:
+                            continue
                         prio_rank = -1 if bool(p.get("phone_scan_priority", False)) else (
                             0 if (is_urgent and (now_proc - last_ts) < (vlm_cd * 2.0)) else (
                                 0 if (now_proc - last_ts) >= (vlm_cd * 2.0) else 1

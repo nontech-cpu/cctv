@@ -48,7 +48,7 @@ class SystemSettingsBase(BaseModel):
     min_person_zone_overlap: float = Field(default=0.25, ge=0.05, le=0.85)
     enable_hires_call_fallback: bool = Field(default=True)
     attendance_enabled: bool = Field(default=True)
-    face_match_threshold: float = Field(default=0.34, ge=0.15, le=0.85)
+    face_match_threshold: float = Field(default=0.42, ge=0.15, le=0.85)
     attendance_exit_grace_seconds: float = Field(default=45.0, ge=5.0, le=3600.0)
     attendance_recheck_seconds: float = Field(default=3.0, ge=0.5, le=60.0)
     face_roi_recheck_seconds: float = Field(default=0.25, ge=0.05, le=5.0)
@@ -63,8 +63,8 @@ class SystemSettingsBase(BaseModel):
     enable_body_reid: bool = Field(default=True)
     body_reid_threshold: float = Field(default=0.62, ge=0.40, le=0.95)
     body_reid_margin: float = Field(default=0.08, ge=0.02, le=0.40)
-    face_match_margin: float = Field(default=0.06, ge=0.02, le=0.25)
-    face_temporal_window: int = Field(default=4, ge=1, le=8)
+    face_match_margin: float = Field(default=0.07, ge=0.02, le=0.25)
+    face_temporal_window: int = Field(default=2, ge=1, le=8)
     track_stitch_window_seconds: float = Field(default=20.0, ge=2.0, le=60.0)
     stitch_reid_threshold: float = Field(default=0.58, ge=0.40, le=0.90)
     ear_phone_clearance_ratio: float = Field(default=0.72, ge=0.30, le=1.20)
@@ -81,7 +81,7 @@ class SystemSettingsBase(BaseModel):
     clutter_confidence: float = Field(default=0.28, ge=0.10, le=0.85)
     clutter_scan_interval_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
     object_detect_model: str = Field(
-        default="rfdetr-small",
+        default="yolo11n",
         pattern="^(rfdetr-small|rfdetr-nano|rfdetr-medium|yolo11m|yolo11s|yolo11n)$",
     )
     object_detect_imgsz: int = Field(default=640, ge=320, le=1280)
@@ -556,6 +556,7 @@ def _validate_hhmm(value: str) -> str:
 class EmployeeCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     role: EmployeeRole = "employee"
+    gender: str = Field(default="", pattern="^(|male|female)$")
     department: str = Field(default="Office", min_length=1, max_length=80)
     shift_start_time: str = Field(default="10:00", max_length=8)
     shift_end_time: str = Field(default="19:00", max_length=8)
@@ -572,6 +573,7 @@ class EmployeeCreate(BaseModel):
 class EmployeeUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     role: Optional[EmployeeRole] = None
+    gender: Optional[str] = Field(default=None, pattern="^(|male|female)$")
     department: Optional[str] = Field(default=None, min_length=1, max_length=80)
     shift_start_time: Optional[str] = Field(default=None, max_length=8)
     shift_end_time: Optional[str] = Field(default=None, max_length=8)
@@ -589,6 +591,7 @@ class EmployeeOut(BaseModel):
     id: int
     name: str
     role: str
+    gender: str = ""
     department: str
     shift_start_time: str
     shift_end_time: str
@@ -611,6 +614,7 @@ class VisionEmployeeOut(BaseModel):
     id: int
     name: str
     role: str
+    gender: str = ""
     active: bool
     face_embeddings: list[list[float]] = Field(default_factory=list)
     daily_face_embeddings: list[list[float]] = Field(default_factory=list)

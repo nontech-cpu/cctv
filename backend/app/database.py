@@ -135,7 +135,7 @@ def _ensure_settings_columns() -> None:
         "min_person_zone_overlap": "ALTER TABLE system_settings ADD COLUMN min_person_zone_overlap FLOAT NOT NULL DEFAULT 0.25",
         "enable_hires_call_fallback": "ALTER TABLE system_settings ADD COLUMN enable_hires_call_fallback BOOLEAN NOT NULL DEFAULT 1",
         "attendance_enabled": "ALTER TABLE system_settings ADD COLUMN attendance_enabled BOOLEAN NOT NULL DEFAULT 1",
-        "face_match_threshold": "ALTER TABLE system_settings ADD COLUMN face_match_threshold FLOAT NOT NULL DEFAULT 0.34",
+        "face_match_threshold": "ALTER TABLE system_settings ADD COLUMN face_match_threshold FLOAT NOT NULL DEFAULT 0.42",
         "attendance_exit_grace_seconds": "ALTER TABLE system_settings ADD COLUMN attendance_exit_grace_seconds FLOAT NOT NULL DEFAULT 45.0",
         "attendance_recheck_seconds": "ALTER TABLE system_settings ADD COLUMN attendance_recheck_seconds FLOAT NOT NULL DEFAULT 3.0",
         "face_roi_recheck_seconds": "ALTER TABLE system_settings ADD COLUMN face_roi_recheck_seconds FLOAT NOT NULL DEFAULT 0.25",
@@ -150,8 +150,8 @@ def _ensure_settings_columns() -> None:
         "enable_body_reid": "ALTER TABLE system_settings ADD COLUMN enable_body_reid BOOLEAN NOT NULL DEFAULT 1",
         "body_reid_threshold": "ALTER TABLE system_settings ADD COLUMN body_reid_threshold FLOAT NOT NULL DEFAULT 0.62",
         "body_reid_margin": "ALTER TABLE system_settings ADD COLUMN body_reid_margin FLOAT NOT NULL DEFAULT 0.08",
-        "face_match_margin": "ALTER TABLE system_settings ADD COLUMN face_match_margin FLOAT NOT NULL DEFAULT 0.06",
-        "face_temporal_window": "ALTER TABLE system_settings ADD COLUMN face_temporal_window INTEGER NOT NULL DEFAULT 4",
+        "face_match_margin": "ALTER TABLE system_settings ADD COLUMN face_match_margin FLOAT NOT NULL DEFAULT 0.07",
+        "face_temporal_window": "ALTER TABLE system_settings ADD COLUMN face_temporal_window INTEGER NOT NULL DEFAULT 2",
         "track_stitch_window_seconds": "ALTER TABLE system_settings ADD COLUMN track_stitch_window_seconds FLOAT NOT NULL DEFAULT 20.0",
         "stitch_reid_threshold": "ALTER TABLE system_settings ADD COLUMN stitch_reid_threshold FLOAT NOT NULL DEFAULT 0.58",
         "ear_phone_clearance_ratio": "ALTER TABLE system_settings ADD COLUMN ear_phone_clearance_ratio FLOAT NOT NULL DEFAULT 0.72",
@@ -167,7 +167,7 @@ def _ensure_settings_columns() -> None:
         "clutter_alert_seconds": "ALTER TABLE system_settings ADD COLUMN clutter_alert_seconds FLOAT NOT NULL DEFAULT 600.0",
         "clutter_confidence": "ALTER TABLE system_settings ADD COLUMN clutter_confidence FLOAT NOT NULL DEFAULT 0.28",
         "clutter_scan_interval_seconds": "ALTER TABLE system_settings ADD COLUMN clutter_scan_interval_seconds FLOAT NOT NULL DEFAULT 12.0",
-        "object_detect_model": "ALTER TABLE system_settings ADD COLUMN object_detect_model VARCHAR(32) NOT NULL DEFAULT 'rfdetr-small'",
+        "object_detect_model": "ALTER TABLE system_settings ADD COLUMN object_detect_model VARCHAR(32) NOT NULL DEFAULT 'yolo11n'",
         "object_detect_imgsz": "ALTER TABLE system_settings ADD COLUMN object_detect_imgsz INTEGER NOT NULL DEFAULT 640",
         "object_detect_interval_seconds": "ALTER TABLE system_settings ADD COLUMN object_detect_interval_seconds FLOAT NOT NULL DEFAULT 1.25",
         "phone_confidence": "ALTER TABLE system_settings ADD COLUMN phone_confidence FLOAT NOT NULL DEFAULT 0.22",
@@ -203,101 +203,43 @@ def _ensure_settings_columns() -> None:
         for col_name, ddl in migrations.items():
             if col_name not in existing:
                 conn.execute(text(ddl))
-        if first_vlm_upgrade:
+        # One-time schema migrations registry — NEVER overwrite user-saved model/threshold settings on restarts
+        conn.execute(text("CREATE TABLE IF NOT EXISTS schema_migrations (key VARCHAR(64) PRIMARY KEY)"))
+        applied_migrations = {
+            str(r[0]) for r in conn.execute(text("SELECT key FROM schema_migrations")).fetchall()
+        }
+        if "v1_cpu_yolo11n_defaults" not in applied_migrations:
+            # Upgrade untouched factory defaults from legacy heavy defaults ONCE per DB
             conn.execute(
-                text("UPDATE system_settings SET object_detect_model = 'rfdetr-small' WHERE object_detect_model = 'yolo11m'")
+                text("UPDATE system_settings SET pose_confidence = 0.25 WHERE ABS(pose_confidence - 0.45) < 0.001")
             )
-
-        # Upgrade legacy factory defaults so ceiling-camera pose & hand-raise calibration takes effect cleanly
-        conn.execute(
-            text("UPDATE system_settings SET pose_confidence = 0.25 WHERE ABS(pose_confidence - 0.45) < 0.001")
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET hand_raise_head_clearance_ratio = 0.28 "
-                "WHERE ABS(hand_raise_head_clearance_ratio - 0.45) < 0.001 OR ABS(hand_raise_head_clearance_ratio - 0.30) < 0.001"
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET face_match_threshold = 0.42 "
+                    "WHERE ABS(face_match_threshold - 0.34) < 0.001 OR ABS(face_match_threshold - 0.38) < 0.001"
+                )
             )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET action_confidence_threshold = 0.62 "
-                "WHERE ABS(action_confidence_threshold - 0.75) < 0.001 OR ABS(action_confidence_threshold - 0.72) < 0.001"
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET face_temporal_window = 2 "
+                    "WHERE face_temporal_window = 4"
+                )
             )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET face_match_threshold = 0.34 "
-                "WHERE ABS(face_match_threshold - 0.43) < 0.001 OR ABS(face_match_threshold - 0.38) < 0.001"
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET object_detect_model = 'yolo11n' "
+                    "WHERE object_detect_model IN ('rfdetr-small', 'yolo11s', 'yolo11m')"
+                )
             )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET live_stream_max_dim = 1920 "
-                "WHERE live_stream_max_dim = 1280"
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET vlm_backend = 'clip_fast', "
+                    "vlm_model_id = 'CLIP-ViT-B/32-OV', "
+                    "vlm_interval_seconds = 1.5 "
+                    "WHERE vlm_backend = 'openvino_local' AND vlm_model_id = 'llmware/Qwen2.5-VL-3B-Instruct-ov-int4'"
+                )
             )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET attendance_recheck_seconds = 3.0 "
-                "WHERE ABS(attendance_recheck_seconds - 5.0) < 0.001"
-            )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET attendance_exit_grace_seconds = 45.0 "
-                "WHERE ABS(attendance_exit_grace_seconds - 600.0) < 0.001 OR ABS(attendance_exit_grace_seconds - 120.0) < 0.001"
-            )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET body_reid_threshold = 0.62 "
-                "WHERE ABS(body_reid_threshold - 0.70) < 0.001"
-            )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET live_stream_max_seconds = 0.0 "
-                "WHERE ABS(live_stream_max_seconds - 300.0) < 0.001"
-            )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET body_reid_margin = 0.08 "
-                "WHERE ABS(body_reid_margin - 0.10) < 0.001"
-            )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET inner_room_grace_seconds = 0.0 "
-                "WHERE ABS(inner_room_grace_seconds - 3600.0) < 0.001"
-            )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET object_detect_model = 'yolo11m' "
-                "WHERE object_detect_model = 'yolo11s'"
-            )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET object_detect_interval_seconds = 1.25 "
-                "WHERE ABS(object_detect_interval_seconds - 0.75) < 0.001"
-            )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET phone_confidence = 0.22 "
-                "WHERE ABS(phone_confidence - 0.18) < 0.001"
-            )
-        )
-        conn.execute(
-            text(
-                "UPDATE system_settings SET vlm_backend = 'clip_fast', "
-                "vlm_model_id = 'CLIP-ViT-B/32-OV', "
-                "vlm_interval_seconds = 1.5 "
-                "WHERE vlm_backend = 'openvino_local' AND vlm_model_id = 'llmware/Qwen2.5-VL-3B-Instruct-ov-int4'"
-            )
-        )
+            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v1_cpu_yolo11n_defaults')"))
 
         # Clean up any stale restaurant alerts in Office CCTV mode (skip during pytest fixtures testing legacy modes)
         if not os.environ.get("PYTEST_CURRENT_TEST") and "alert_events" in inspector.get_table_names():
@@ -333,10 +275,17 @@ def _ensure_settings_columns() -> None:
             if "clutter_count" not in zone_cols:
                 conn.execute(text("ALTER TABLE zones ADD COLUMN clutter_count INTEGER NOT NULL DEFAULT 0"))
 
+        if "employees" in inspector.get_table_names():
+            emp_cols = {col["name"] for col in inspector.get_columns("employees")}
+            if "gender" not in emp_cols:
+                conn.execute(text("ALTER TABLE employees ADD COLUMN gender VARCHAR(16) NOT NULL DEFAULT ''"))
+
         if "attendance_logs" in inspector.get_table_names():
             att_cols = {col["name"] for col in inspector.get_columns("attendance_logs")}
             if "last_departure_route" not in att_cols:
                 conn.execute(text("ALTER TABLE attendance_logs ADD COLUMN last_departure_route VARCHAR(32) NOT NULL DEFAULT ''"))
+            if "last_zone_id" not in att_cols:
+                conn.execute(text("ALTER TABLE attendance_logs ADD COLUMN last_zone_id INTEGER"))
             if "current_activity" not in att_cols:
                 conn.execute(text("ALTER TABLE attendance_logs ADD COLUMN current_activity VARCHAR(64) NOT NULL DEFAULT ''"))
 

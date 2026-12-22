@@ -58,6 +58,8 @@ class HardwareSpecPreset:
     enable_vlm_activity: bool
     vlm_interval_seconds: float
     available_ram_gb: float = 12.0
+    object_detect_model: str = "yolo11n"
+    pose_model_name: str = "yolo11n-pose"
 
     @property
     def capture_res_label(self) -> str:
@@ -124,8 +126,8 @@ class AdaptiveModelManager:
                 vram_gb = round(float(torch.cuda.get_device_properties(0).total_memory) / (1024 ** 3), 1)
             except Exception:
                 pass
-            tier = "lite" if low_free_ram else ("high_gpu" if (vram_gb >= 6.0 and total_ram_gb >= 16.0) else ("balanced" if total_ram_gb >= 12.0 else "lite"))
-            vlm_capable = bool((not low_free_ram) and (vram_gb >= 6.0 or total_ram_gb >= 12.0))
+            tier = "lite" if low_free_ram else ("high_gpu" if (vram_gb >= 4.0 and total_ram_gb >= 12.0) else ("balanced" if total_ram_gb >= 12.0 else "lite"))
+            vlm_capable = bool((not low_free_ram) and (vram_gb >= 4.0 or total_ram_gb >= 12.0))
             label = f"CUDA: {gpu_name}"
             logger.info("Hardware Profiler selected %s (%.1f GB VRAM, %.1f/%.1f GB RAM free/total, tier=%s)", label, vram_gb, available_ram_gb, total_ram_gb, tier)
             return HardwareProfile(
@@ -249,26 +251,30 @@ class AdaptiveModelManager:
 
         if low_free_ram:
             tier = "lite"
-            base_fps, inf_sz, obj_sz = 4.5, 480, 640
-            cap_w, cap_h, cap_fps = 960, 540, 8.0
+            base_fps, inf_sz, obj_sz = 4.0, 640, 480
+            cap_w, cap_h, cap_fps = 1280, 720, 6.0
+            obj_model, pose_model = "yolo11n", "yolo11n-pose"
             stream_w, jpeg_q = 768, 72
             vlm_backend, vlm_on, vlm_int = "clip_fast", True, 2.0
-        elif backend == "pytorch_cuda" and vram_gb >= 6.0 and total_ram_gb >= 16.0:
+        elif backend == "pytorch_cuda" and vram_gb >= 4.0 and total_ram_gb >= 12.0:
             tier = "high_gpu"
-            base_fps, inf_sz, obj_sz = 12.0, 640, 960
+            base_fps, inf_sz, obj_sz = 12.0, 640, 640
             cap_w, cap_h, cap_fps = 1280, 720, 15.0
+            obj_model, pose_model = "yolo11s", "yolo11s-pose"
             stream_w, jpeg_q = 1024, 82
             vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         elif total_ram_gb >= 12.0 and cpu_logical_cores >= 4 and backend in {"openvino", "pytorch_cuda", "pytorch_mps"}:
             tier = "balanced"
-            base_fps, inf_sz, obj_sz = 8.0, 640, 960
+            base_fps, inf_sz, obj_sz = 6.0, 640, 640
             cap_w, cap_h, cap_fps = 1280, 720, 10.0
+            obj_model, pose_model = "yolo11n", "yolo11n-pose"
             stream_w, jpeg_q = 960, 78
             vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         else:
             tier = "lite"
-            base_fps, inf_sz, obj_sz = 4.5, 480, 640
-            cap_w, cap_h, cap_fps = 960, 540, 8.0
+            base_fps, inf_sz, obj_sz = 4.0, 640, 480
+            cap_w, cap_h, cap_fps = 1280, 720, 6.0
+            obj_model, pose_model = "yolo11n", "yolo11n-pose"
             stream_w, jpeg_q = 768, 72
             vlm_backend, vlm_on, vlm_int = "clip_fast", True, 2.0
 
@@ -299,6 +305,8 @@ class AdaptiveModelManager:
             enable_vlm_activity=vlm_on,
             vlm_interval_seconds=round(vlm_int / min(1.0, scale), 1) if vlm_on else vlm_int,
             available_ram_gb=round(avail, 1),
+            object_detect_model=obj_model,
+            pose_model_name=pose_model,
         )
 
     def recommend_runtime_preset(self, num_cameras: int = 1) -> HardwareSpecPreset:

@@ -202,8 +202,8 @@ class DynamicThresholds:
     enable_body_reid: bool = True
     body_reid_threshold: float = 0.62
     body_reid_margin: float = 0.08
-    face_match_margin: float = 0.06
-    face_temporal_window: int = 4
+    face_match_margin: float = 0.07
+    face_temporal_window: int = 2
     track_stitch_window_seconds: float = 20.0
     stitch_reid_threshold: float = 0.58
     ear_phone_clearance_ratio: float = 0.72
@@ -215,7 +215,7 @@ class DynamicThresholds:
     clutter_alert_seconds: float = 600.0
     clutter_confidence: float = 0.28
     clutter_scan_interval_seconds: float = 12.0
-    object_detect_model: str = "rfdetr-small"
+    object_detect_model: str = "yolo11n"
     object_detect_imgsz: int = 640
     object_detect_interval_seconds: float = 1.25
     phone_confidence: float = 0.22
@@ -429,7 +429,17 @@ class _AppearanceEncoder:
             hsv_vecs.append(self._extract_hsv_spatial(img[y1:y2, x1:x2]))
 
         if reid is None:
-            return hsv_vecs
+            # Always emit constant 304-D L2-normalized features (256-D zero block + 48-D HSV)
+            zeros_osnet = np.zeros(256, dtype=np.float32)
+            out_vecs: list[Optional[np.ndarray]] = []
+            for hv in hsv_vecs:
+                if hv is None:
+                    out_vecs.append(None)
+                    continue
+                fused = np.concatenate([zeros_osnet, 0.52 * hv]).astype(np.float32)
+                norm = float(np.linalg.norm(fused))
+                out_vecs.append((fused / norm).astype(np.float32) if norm > 1e-6 else None)
+            return out_vecs
 
         # Mark detections that are near/overlapping another person so OSNet ALWAYS runs fresh during crossings
         is_crowded = [False] * n_det
@@ -492,10 +502,11 @@ class _AppearanceEncoder:
                 reused_ts = frame_idx
 
             if osnet_vec is None:
-                feats.append(None)
-                continue
+                # Zero-pad missing OSNet block so feature dimension stays fixed at 304-D
+                osnet_vec = np.zeros(256, dtype=np.float32)
+            else:
+                next_cache.append((bi, hv, osnet_vec, reused_ts))
 
-            next_cache.append((bi, hv, osnet_vec, reused_ts))
             fused = np.concatenate([0.85 * osnet_vec, 0.52 * hv]).astype(np.float32)
             norm = float(np.linalg.norm(fused))
             feats.append((fused / norm).astype(np.float32) if norm > 1e-6 else None)
@@ -576,8 +587,20 @@ def _build_appearance_botsort_class():
             too_far = plausible & (iou_dists > (1.0 - self.proximity_thresh))
             out = np.where(too_far, 1.0, out)
 
-            # Post-crossing / occlusion appearance rescue (strong appearance match within 2.6x body scale)
-            rescue = valid_mask & (cos_dist <= self.rescue_cos_dist) & (norm_center_dist <= 2.6)
+            # Context-aware post-crossing / pass-by appearance rescue:
+            # wider (3.2x scale) ONLY for isolated walkers (neighbors == 0), tight (2.2x) around crowded desks!
+            t_crowded = np.zeros((len(tracks), 1), dtype=bool)
+            if len(tracks) >= 2:
+                t_iou = 1.0 - matching.iou_distance(tracks, tracks)
+                np.fill_diagonal(t_iou, 0.0)
+                t_crowded[:, 0] = np.max(t_iou, axis=1) >= 0.05
+            d_crowded = np.zeros((1, len(detections)), dtype=bool)
+            if len(detections) >= 2:
+                d_iou = 1.0 - matching.iou_distance(detections, detections)
+                np.fill_diagonal(d_iou, 0.0)
+                d_crowded[0, :] = np.max(d_iou, axis=1) >= 0.05
+            max_rescue_dist = np.where(t_crowded | d_crowded, 2.2, 3.2)
+            rescue = valid_mask & (cos_dist <= self.rescue_cos_dist) & (norm_center_dist <= max_rescue_dist)
             rescue_cost = np.minimum(0.78, cos_dist + 0.16 * norm_center_dist)
             out = np.where(rescue, np.minimum(out, rescue_cost), out)
 
@@ -713,10 +736,10 @@ class _ByteTrackWrapper:
                 match_thresh=0.85,
                 fuse_score=True,
                 gmc_method="none",
-                proximity_thresh=0.20,
+                proximity_thresh=0.08,
                 appearance_thresh=0.52,
                 max_cos_dist=0.48,
-                rescue_cos_dist=0.28,
+                rescue_cos_dist=0.34,
                 with_reid=True,
                 model="osnet_external",
             )
@@ -772,6 +795,42 @@ class _ByteTrackWrapper:
             conf=(dets.confidence if dets.confidence is not None else np.ones(len(dets))).astype(np.float32),
             cls=(dets.class_id if dets.class_id is not None else np.zeros(len(dets))).astype(np.float32),
         )
+        # Retire contradicted ghost tracks when an unmistakably different-looking person occupies the exact same box
+        if (
+            self.tracker_backend == "botsort_reid"
+            and frame_bgr is not None
+            and self._encoder is not None
+            and (self._ul_tracker.tracked_stracks or self._ul_tracker.lost_stracks)
+        ):
+            try:
+                det_feats = self._encoder(frame_bgr, adapter.xyxy)
+                det_confs = adapter.conf
+                det_boxes = adapter.xyxy
+                def _is_contradicted(st: Any) -> bool:
+                    sf = getattr(st, "curr_feat", None)
+                    if sf is None:
+                        return False
+                    sf_norm = sf / max(1e-6, float(np.linalg.norm(sf)))
+                    sb = getattr(st, "xyxy", None)
+                    if sb is None:
+                        return False
+                    best_iou_hit = False
+                    cos_cut = max(0.49, float(getattr(self._ul_tracker, "max_cos_dist", 0.48)))
+                    for di in range(len(det_boxes)):
+                        df = det_feats[di] if di < len(det_feats) else None
+                        if df is None:
+                            continue
+                        iou_v = _bbox_iou(sb, det_boxes[di])
+                        cdist = 1.0 - float(np.dot(df, sf_norm))
+                        if cdist < 0.35:
+                            return False
+                        if float(det_confs[di]) >= 0.60 and iou_v >= 0.75 and cdist >= cos_cut:
+                            best_iou_hit = True
+                    return best_iou_hit
+                self._ul_tracker.tracked_stracks = [t for t in self._ul_tracker.tracked_stracks if not _is_contradicted(t)]
+                self._ul_tracker.lost_stracks = [t for t in self._ul_tracker.lost_stracks if not _is_contradicted(t)]
+            except Exception:
+                pass
         tracks_out = self._ul_tracker.update(adapter, img=frame_bgr)
         if tracks_out is None or len(tracks_out) == 0:
             empty = sv.Detections.empty()
@@ -829,6 +888,7 @@ class CameraZoneAnalyzer:
         self._track_seen_frames: dict[int, int] = {}
         self._track_confirmed: set[int] = set()
         self._talking_pair_start: dict[tuple[int, int], float] = {}
+        self._head_yaw_hist: dict[int, list[tuple[float, float]]] = {}
         self._person_on_phone_nokps_hits: dict[int, int] = {}
         self._vlm_phone_streak: dict[int, tuple[float, int]] = {}
         self._phone_roi_tracklets: dict[int, list[tuple[float, tuple[float, float, float, float], float]]] = {}
@@ -1593,17 +1653,18 @@ class CameraZoneAnalyzer:
                     pad_x = min(0.040, max(0.014, eff_sh * 0.28))
                     pad_y = min(0.046, max(0.016, eff_th * 0.24))
 
-                # Ignore dark laptop trackpad/screen false-positives unless wrists are cupped or a strong non-laptop phone is held
+                # Ignore dark laptop trackpad/screen false-positives unless wrists are cupped or a raised wrist-ROI phone is held
                 if inside_laptop and not pg["both_wrists_close"]:
-                    if float(po.get("conf", 0.0)) < 0.45 or not (pg["has_raised_forearm"] and (from_wrist_roi or not is_stationary_desk)):
+                    min_lap_conf = 0.20 if (from_wrist_roi and pg["has_raised_forearm"]) else 0.45
+                    if float(po.get("conf", 0.0)) < min_lap_conf or not (pg["has_raised_forearm"] and (from_wrist_roi or not is_stationary_desk)):
                         continue
 
                 matched_dist: Optional[float] = None
                 pts_src = pg["raw_wrists"] if (is_stationary_desk and ws_typing) else pg["hands"]
                 p_conf_val = float(po.get("conf", 0.0))
-                # Allow cupped-hand phone boxes down to 0.26 and wrist-ROI crops down to 0.18
+                # Allow cupped-hand phone boxes down to 0.26 and wrist-ROI crops down to 0.15
                 # (weak <0.30 boxes are gated downstream by 2-of-3 frame temporal tracklet voting).
-                if p_conf_val < 0.18:
+                if p_conf_val < (0.15 if from_wrist_roi else 0.18):
                     continue
                 if not from_wrist_roi and not pg["both_wrists_close"] and p_conf_val < 0.32:
                     continue
@@ -3076,17 +3137,47 @@ class CameraZoneAnalyzer:
             if person_activity_tag.get(tid) in {"Sitting", "Standing", "Laptop Work", "Monitor Work"}
             and not person_on_phone.get(tid, False)
             and not person_looking_down.get(tid, False)
+            and not person_phone_scan_priority.get(tid, False)
             and tid in person_torso_norm
         ]
         active_talk_pairs: set[tuple[int, int]] = set()
+        for tid_a, _, kps_a in tracked_persons:
+            if kps_a is not None and len(kps_a) >= 5 and float(kps_a[0, 2]) >= 0.25:
+                ex_list = [float(kps_a[i, 0]) for i in (3, 4) if float(kps_a[i, 2]) >= 0.25]
+                if ex_list:
+                    yaw_val = (float(kps_a[0, 0]) - (sum(ex_list) / len(ex_list))) / max(1, frame_w)
+                    yh = self._head_yaw_hist.setdefault(tid_a, [])
+                    yh.append((now, yaw_val))
+                    self._head_yaw_hist[tid_a] = [(ts, v) for ts, v in yh if (now - ts) <= 2.5][-12:]
+        for old_ytid in [k for k in self._head_yaw_hist if k not in {t for t, _, _ in tracked_persons}]:
+            self._head_yaw_hist.pop(old_ytid, None)
+
+        def _has_smoothed_yaw_conversation(tid_chk: int) -> bool:
+            hist_y = [v for _, v in self._head_yaw_hist.get(tid_chk, [])]
+            if len(hist_y) < 4:
+                return False
+            # Count genuine head-turn direction reversals > 0.004 normalized angular delta (ignores 1-2px pose jitter)
+            reversals = 0
+            last_dir = 0
+            anchor_v = hist_y[0]
+            for v in hist_y[1:]:
+                diff_v = v - anchor_v
+                if abs(diff_v) >= 0.004:
+                    cur_dir = 1 if diff_v > 0 else -1
+                    if last_dir != 0 and cur_dir != last_dir:
+                        reversals += 1
+                    last_dir = cur_dir
+                    anchor_v = v
+            return reversals >= 2
+
         for idx_a, tid_a in enumerate(idle_for_talk):
             ta = person_torso_norm[tid_a]
             for tid_b in idle_for_talk[idx_a + 1 :]:
                 tb = person_torso_norm[tid_b]
-                if math.hypot(ta[0] - tb[0], ta[1] - tb[1]) > 0.26:
+                if math.hypot(ta[0] - tb[0], ta[1] - tb[1]) > 0.30:
                     continue
                 # Orientation guard: reject two people facing opposite directions; for Laptop/Monitor Work
-                # require clear mutual head turn toward coworker so quiet parallel workers stay Laptop Work!
+                # require clear mutual head turn OR smoothed yaw oscillation (reversals >= 2 over 1.5-2.0s)!
                 facing_away = False
                 mutual_turn = False
                 either_at_ws = (
@@ -3109,7 +3200,8 @@ class CameraZoneAnalyzer:
                             facing_away = True
                         if (da * dx_ab > 0.00020) or (db * (-dx_ab) > 0.00020):
                             mutual_turn = True
-                if facing_away or (either_at_ws and not mutual_turn):
+                yaw_oscillating = _has_smoothed_yaw_conversation(tid_a) or _has_smoothed_yaw_conversation(tid_b)
+                if facing_away or (either_at_ws and not (mutual_turn or yaw_oscillating)):
                     continue
                 pair_key = (min(tid_a, tid_b), max(tid_a, tid_b))
                 active_talk_pairs.add(pair_key)
@@ -3620,6 +3712,14 @@ class CameraZoneAnalyzer:
             if ident_v and ident_v.get("employee_id") is not None:
                 eid_v = int(ident_v["employee_id"])
                 active_emp_ids_now.add(eid_v)
+                hsv_v: Optional[np.ndarray] = None
+                if frame_bgr is not None and frame_bgr.size > 0:
+                    vx1 = max(0, int(round(float(bbox_v[0]))))
+                    vy1 = max(0, int(round(float(bbox_v[1]))))
+                    vx2 = min(frame_bgr.shape[1], int(round(float(bbox_v[2]))))
+                    vy2 = min(frame_bgr.shape[0], int(round(float(bbox_v[3]))))
+                    if (vx2 - vx1) >= 12 and (vy2 - vy1) >= 16:
+                        hsv_v = _AppearanceEncoder._extract_hsv_spatial(frame_bgr[vy1:vy2, vx1:vx2])
                 self._recent_verified_identities[eid_v] = {
                     "employee_id": eid_v,
                     "name": ident_v.get("name"),
@@ -3631,6 +3731,7 @@ class CameraZoneAnalyzer:
                         float(bbox_v[3]) / max(1, frame_h),
                     ),
                     "torso_norm": person_torso_norm.get(tid_v),
+                    "hsv_desc": hsv_v,
                     "last_ts": now,
                 }
         for eid_old in [k for k, v in self._recent_verified_identities.items() if (now - float(v.get("last_ts", 0.0))) > 3.5]:
@@ -3662,17 +3763,31 @@ class CameraZoneAnalyzer:
                 other_t != tid and self._norm_box_iou(b_norm_t, other_b) >= 0.20
                 for other_t, other_b in tracked_boxes_norm_all
             )
-            if ident is None and (not overlaps_other_track) and self._recent_verified_identities:
+            if ident is None and self._recent_verified_identities:
                 t_pt = person_torso_norm.get(tid)
+                cand_hsv: Optional[np.ndarray] = None
+                if frame_bgr is not None and frame_bgr.size > 0:
+                    cx1_h = max(0, int(round(float(bbox[0]))))
+                    cy1_h = max(0, int(round(float(bbox[1]))))
+                    cx2_h = min(frame_bgr.shape[1], int(round(float(bbox[2]))))
+                    cy2_h = min(frame_bgr.shape[0], int(round(float(bbox[3]))))
+                    if (cx2_h - cx1_h) >= 12 and (cy2_h - cy1_h) >= 16:
+                        cand_hsv = _AppearanceEncoder._extract_hsv_spatial(frame_bgr[cy1_h:cy2_h, cx1_h:cx2_h])
                 best_carry = None
                 best_carry_score = -1.0
                 for eid_c, info_c in self._recent_verified_identities.items():
                     if eid_c in claimed_carryover_emps:
                         continue
+                    prev_hsv = info_c.get("hsv_desc")
+                    if cand_hsv is not None and prev_hsv is not None:
+                        if float(np.dot(cand_hsv, prev_hsv)) < 0.72:
+                            continue
                     iou_c = self._norm_box_iou(b_norm_t, info_c["bbox_norm"])
                     t_c = info_c.get("torso_norm")
                     tdist_c = math.hypot(t_pt[0] - t_c[0], t_pt[1] - t_c[1]) if (t_pt and t_c) else 999.0
-                    if iou_c >= 0.45 or tdist_c <= 0.06:
+                    # When overlapping another seated coworker, require tight continuity (IoU >= 0.70 & torso <= 0.04)
+                    box_ok = (iou_c >= 0.70 and tdist_c <= 0.04) if overlaps_other_track else (iou_c >= 0.45 or tdist_c <= 0.06)
+                    if box_ok:
                         sc_c = iou_c + max(0.0, 0.12 - tdist_c)
                         if sc_c > best_carry_score:
                             best_carry_score = sc_c

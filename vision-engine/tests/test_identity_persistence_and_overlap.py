@@ -392,3 +392,76 @@ def test_layer4_mutual_exclusivity_populates_recently_cleared_and_blocks_dual_cl
     parul_rows = [p for p in analyzer.last_overlay_persons if p.get("employee_id") == 5]
     assert len(parul_rows) == 1
     assert parul_rows[0]["tid"] == 2
+
+
+def test_hsv_carryover_blocks_mismatched_person_and_fixed_304d_reid():
+    """Carryover MUST reject Anil -> Piyush swap when torso colors differ (<0.72 HSV sim), and _AppearanceEncoder always emits 304-D even if reid is None."""
+    import torch
+    from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds, _AppearanceEncoder
+
+    enc = _AppearanceEncoder(model_cache_dir=None)
+    enc._reid_checked = True
+    enc._reid_model = None  # Force OSNet unavailable fallback
+    img = np.full((320, 320, 3), 150, dtype=np.uint8)
+    vecs = enc(img, np.array([[160.0, 160.0, 80.0, 140.0, 0.0]], dtype=np.float32))
+    assert len(vecs) == 1 and vecs[0] is not None
+    assert vecs[0].shape[0] == 304
+
+    analyzer = CameraZoneAnalyzer(camera_id=91)
+    th = DynamicThresholds(enable_vlm_activity=False, enable_waiter_call_alerts=False)
+
+    class _Boxes:
+        def __init__(self, tid_val):
+            self.xyxy = torch.tensor([[100.0, 60.0, 260.0, 340.0]], dtype=torch.float32)
+            self.conf = torch.tensor([0.92], dtype=torch.float32)
+            self.cls = torch.tensor([0.0], dtype=torch.float32)
+            self.id = torch.tensor([tid_val], dtype=torch.int64)
+
+        def __len__(self):
+            return 1
+
+    class _Kps:
+        def __init__(self):
+            arr = np.zeros((1, 17, 3), dtype=np.float32)
+            arr[0, 5] = [140.0, 140.0, 0.9]
+            arr[0, 6] = [220.0, 140.0, 0.9]
+            self.data = torch.tensor(arr, dtype=torch.float32)
+
+    class _Pose:
+        def __init__(self, tid_val):
+            self.boxes = _Boxes(tid_val)
+            self.keypoints = _Kps()
+            self.names = {0: "person"}
+            self.masks = None
+            self.orig_shape = (400, 400)
+
+    # Frame 1: Anil wearing solid BLUE shirt at box [100..260, 60..340]
+    blue_frame = np.full((400, 400, 3), 200, dtype=np.uint8)
+    blue_frame[60:340, 100:260] = (210, 40, 20)  # BGR blue
+    analyzer.process_frame(
+        (400, 400),
+        _Pose(1),
+        None,
+        th,
+        now=100.0,
+        frame_bgr=blue_frame,
+        track_identities={1: {"employee_id": 8, "name": "Anil", "role": "employee", "confidence": 0.85}},
+    )
+    assert analyzer.last_overlay_persons[0]["employee_name"] == "Anil"
+
+    # Frame 2: New track wearing bright ORANGE/RED shirt steps into same box -> carryover MUST block Anil!
+    # Run 2 frames so BoT-SORT activates the newly split appearance track cleanly after rejecting track #1.
+    red_frame = np.full((400, 400, 3), 200, dtype=np.uint8)
+    red_frame[60:340, 100:260] = (15, 25, 230)  # BGR bright red
+    for t_r in (100.5, 100.8):
+        analyzer.process_frame(
+            (400, 400),
+            _Pose(2),
+            None,
+            th,
+            now=t_r,
+            frame_bgr=red_frame,
+            track_identities={},
+        )
+    assert len(analyzer.last_overlay_persons) == 1
+    assert analyzer.last_overlay_persons[0]["employee_name"] is None

@@ -26,10 +26,13 @@ def test_recommend_preset_for_pc_specs_and_camera_scaling():
         num_cameras=1,
     )
     assert lite.tier == "lite"
-    assert lite.inference_imgsz == 480
-    assert lite.object_detect_imgsz == 640
-    assert lite.capture_width == 960
-    assert lite.capture_height == 540
+    assert lite.inference_imgsz == 640
+    assert lite.object_detect_imgsz == 480
+    assert lite.capture_width == 1280
+    assert lite.capture_height == 720
+    assert lite.target_fps == 4.0
+    assert lite.object_detect_model == "yolo11n"
+    assert lite.pose_model_name == "yolo11n-pose"
     assert lite.vlm_backend == "clip_fast"
     assert lite.enable_vlm_activity is True
     assert lite.stream_max_width == 768
@@ -47,7 +50,8 @@ def test_recommend_preset_for_pc_specs_and_camera_scaling():
     assert constrained_16g.tier == "lite"
     assert constrained_16g.vlm_backend == "clip_fast"
     assert constrained_16g.enable_vlm_activity is True
-    assert constrained_16g.inference_imgsz == 480
+    assert constrained_16g.inference_imgsz == 640
+    assert constrained_16g.capture_width == 1280
 
     bal_1 = AdaptiveModelManager.recommend_preset_for_specs(
         backend="openvino",
@@ -66,6 +70,8 @@ def test_recommend_preset_for_pc_specs_and_camera_scaling():
         available_ram_gb=10.5,
     )
     assert bal_1.tier == "balanced"
+    assert bal_1.object_detect_model == "yolo11n"
+    assert bal_1.pose_model_name == "yolo11n-pose"
     assert bal_1.vlm_backend == "clip_fast"
     assert bal_1.enable_vlm_activity is True
     assert bal_4.target_fps < bal_1.target_fps
@@ -82,6 +88,8 @@ def test_recommend_preset_for_pc_specs_and_camera_scaling():
     )
     assert gpu.tier == "high_gpu"
     assert gpu.target_fps == 12.0
+    assert gpu.object_detect_model == "yolo11s"
+    assert gpu.pose_model_name == "yolo11s-pose"
     assert gpu.capture_fps == 15.0
     assert gpu.stream_max_width == 1024
 

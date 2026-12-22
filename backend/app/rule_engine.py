@@ -482,6 +482,7 @@ def employee_to_out(emp: Employee) -> EmployeeOut:
         id=emp.id,
         name=emp.name,
         role=emp.role,
+        gender=str(getattr(emp, "gender", "") or ""),
         department=emp.department,
         shift_start_time=emp.shift_start_time,
         shift_end_time=emp.shift_end_time,
@@ -612,6 +613,8 @@ def process_attendance_observations(
     exit_gate_configured: bool = False,
     departed_via_main_door_emp_ids: Optional[list[int]] = None,
     inner_room_emp_ids: Optional[list[int]] = None,
+    zone_observations: Optional[list[ZoneObservation]] = None,
+    active_person_count: Optional[int] = None,
 ) -> tuple[bool, list[AlertEvent]]:
     """Update daily employee/cleaning arrival, continuous presence, and automatic exit logs."""
     if not settings.attendance_enabled:
@@ -624,6 +627,22 @@ def process_attendance_observations(
     created_alerts: list[AlertEvent] = []
     changed = False
     seen_emp_ids: set[int] = set()
+
+    # Map track_id -> occupied desk Zone.id for safe capped exit-grace protection
+    track_to_desk_zone: dict[int, int] = {}
+    if zone_observations:
+        z_ids_obs = [zo.zone_id for zo in zone_observations if zo.occupied_confirmed and zo.active_track_ids]
+        if z_ids_obs:
+            desk_zone_ids = {
+                zid
+                for (zid,) in db.query(Zone.id)
+                .filter(Zone.id.in_(z_ids_obs), Zone.zone_type == "desk")
+                .all()
+            }
+            for zo in zone_observations:
+                if zo.zone_id in desk_zone_ids and zo.occupied_confirmed:
+                    for tid_z in zo.active_track_ids:
+                        track_to_desk_zone[int(tid_z)] = zo.zone_id
 
     if observations:
         obs_by_emp = {o.employee_id: o for o in observations}
@@ -680,6 +699,7 @@ def process_attendance_observations(
                     late_minutes=late_mins,
                     match_confidence=float(obs.confidence),
                     owner_notified=bool(emp.notify_owner_on_arrival),
+                    last_zone_id=track_to_desk_zone.get(int(obs.track_id)),
                     current_activity=str(getattr(obs, "current_activity", "") or "")[:64],
                 )
                 db.add(log)
@@ -774,6 +794,9 @@ def process_attendance_observations(
                 log.last_seen_at = now
                 log.camera_id = camera_id
                 log.last_departure_route = ""
+                obs_zone_id = track_to_desk_zone.get(int(obs.track_id))
+                if obs_zone_id is not None:
+                    log.last_zone_id = obs_zone_id
                 if getattr(obs, "current_activity", ""):
                     log.current_activity = str(obs.current_activity)[:64]
                 if float(obs.confidence) > log.match_confidence:
@@ -800,6 +823,13 @@ def process_attendance_observations(
         )
         .all()
     )
+    occupied_desk_ids = {
+        zid
+        for (zid,) in db.query(Zone.id)
+        .filter(Zone.camera_id == camera_id, Zone.zone_type == "desk", Zone.state == "OCCUPIED")
+        .all()
+    }
+    cam_present_count = sum(1 for pr in present_rows if pr.camera_id == camera_id)
     for row in present_rows:
         if row.employee_id in seen_emp_ids:
             continue
@@ -819,6 +849,14 @@ def process_attendance_observations(
             effective_grace = exit_grace
         if effective_grace is None:
             continue
+        if (
+            row.camera_id == camera_id
+            and not row.last_departure_route
+            and row.last_zone_id is not None
+            and row.last_zone_id in occupied_desk_ids
+            and (active_person_count is not None and active_person_count >= cam_present_count)
+        ):
+            effective_grace = min(300.0, max(effective_grace, 180.0))
         absent_sec = (now - row.last_seen_at).total_seconds()
         if absent_sec >= effective_grace:
             row.accumulated_seconds += max(0.0, (row.last_seen_at - row.active_session_start).total_seconds())

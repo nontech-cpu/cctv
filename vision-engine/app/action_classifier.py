@@ -57,6 +57,8 @@ class ActionEvaluation:
     pose_view: str = "front"
     hands_cupped_in_front: bool = False
     needs_phone_roi_scan: bool = False
+    tight_ear_call_raw: bool = False
+    monitor_occlusion_proxy: bool = False
     activity_reason: str = ""
     rejection_reason: Optional[str] = None
     pose_sequence: Optional[list[list[list[float]]]] = None
@@ -107,6 +109,8 @@ class ActionSequenceClassifier:
         self._phone_onset_hits: dict[int, int] = {}
         self._workstation_last: dict[int, tuple[float, str]] = {}
         self._last_confirmed_activity: dict[int, str] = {}
+        self._tight_ear_start: dict[int, float] = {}
+        self._monitor_occlusion_start: dict[int, float] = {}
 
         if auto_bootstrap:
             self._ensure_model_loaded()
@@ -313,6 +317,20 @@ class ActionSequenceClassifier:
         else:
             wrist_jitter = 0.0
 
+        # Trailing step jitter & std on desk wrists (for Reading vs Writing and hidden-phone behind monitor proxy)
+        desk_wrist_jitter = 0.0
+        desk_wrist_std = 0.0
+        desk_pts_list: list[np.ndarray] = []
+        chk_dw = w_idx if curr[w_idx, 2] >= conf_th else (9 if curr[9, 2] >= conf_th else 10)
+        for idx_dw in range(max(0, len(arr) - 8), len(arr)):
+            fk_dw = arr[idx_dw]
+            if fk_dw[chk_dw, 2] >= conf_th:
+                desk_pts_list.append(fk_dw[chk_dw, :2])
+        if len(desk_pts_list) >= 2:
+            dw_arr = np.stack(desk_pts_list, axis=0)
+            desk_wrist_jitter = float(np.mean(np.linalg.norm(dw_arr[1:] - dw_arr[:-1], axis=1)))
+            desk_wrist_std = float(np.linalg.norm(np.std(dw_arr, axis=0)))
+
         # --- Layer 1D: Outward Extension Vector, Elbow Lift & Skull/Hair-Crown Guard ---
         head_pts = [curr[i, :2] for i in (0, 3, 4) if curr[i, 2] >= 0.25]
         inside_hair_crown = False
@@ -369,6 +387,7 @@ class ActionSequenceClassifier:
             curr[w_idx, 2] >= conf_th and curr[w_idx, 1] < min_head_y - 0.30 * eff_torso_h
         )
         strict_ear_call_raw = False
+        tight_ear_call_raw = False
         if (
             not high_above_head
             and not inside_hair_crown
@@ -389,6 +408,8 @@ class ActionSequenceClassifier:
                     and abs(float(curr[w_idx, 1]) - float(nearest_ear[1])) <= 0.34 * head_h
                 ):
                     strict_ear_call_raw = True
+                    if ear_dist_ratio <= 0.32:
+                        tight_ear_call_raw = True
 
         in_ear_phone_zone = bool(
             not high_above_head
@@ -796,6 +817,25 @@ class ActionSequenceClassifier:
             top_conf = calling_prob
             seq_snapshot = np.round(resample_pose_sequence(arr), 5).tolist()
 
+        # Monitor / laptop occlusion + looking-down + tucked elbows + quiet wrist proxy -> triggers priority scan (no blind On Phone!)
+        screen_boxes = list(monitor_boxes_norm or []) + list(laptop_boxes_norm or [])
+        screen_overlaps_chest_waist = any(
+            abs(((sx1 + sx2) * 0.5) - sh_cx) <= (0.80 * eff_sh_w)
+            and sy2 >= (sh_mid_y + 0.15 * eff_torso_h)
+            and sy1 <= (sh_mid_y + 0.85 * eff_torso_h)
+            for sx1, sy1, sx2, sy2 in screen_boxes
+        )
+        elbows_tucked_inward = bool(
+            (curr[7, 2] < conf_th or abs(float(curr[7, 0]) - float(curr[5, 0])) < 0.35 * eff_sh_w)
+            and (curr[8, 2] < conf_th or abs(float(curr[8, 0]) - float(curr[6, 0])) < 0.35 * eff_sh_w)
+        )
+        monitor_occlusion_proxy = bool(
+            screen_overlaps_chest_waist
+            and looking_down
+            and elbows_tucked_inward
+            and (not desk_pts_list or desk_wrist_std < 0.0015)
+        )
+
         needs_phone_roi_scan = bool(
             not is_waiter_call
             and not active_phone_use
@@ -839,6 +879,16 @@ class ActionSequenceClassifier:
         elif predicted_class == "stretching":
             activity_tag = "Stretching"
             activity_reason = "both arms raised"
+        elif looking_down and not active_phone_use and not at_any_workstation and not near_dishware and not elevated_two_hand_phone_hold and wrists_at_desk:
+            if 0.003 <= desk_wrist_jitter <= 0.018:
+                activity_tag = "Writing"
+                activity_reason = "fine hand motion at desk"
+            elif desk_wrist_jitter < 0.003:
+                activity_tag = "Reading"
+                activity_reason = "stationary gaze down at desk"
+            else:
+                activity_tag = "Sitting"
+                activity_reason = "seated neutral"
         else:
             activity_tag = "Sitting"
             activity_reason = "cupped hands + gaze down" if hands_cupped_in_front else "seated neutral"
@@ -863,6 +913,8 @@ class ActionSequenceClassifier:
             pose_view=pose_view,
             hands_cupped_in_front=hands_cupped_in_front,
             needs_phone_roi_scan=needs_phone_roi_scan,
+            tight_ear_call_raw=tight_ear_call_raw,
+            monitor_occlusion_proxy=monitor_occlusion_proxy,
             activity_reason=activity_reason,
             rejection_reason=rejection_reason,
             pose_sequence=seq_snapshot,
@@ -1035,8 +1087,25 @@ class ActionSequenceClassifier:
             self._workstation_last[track_id] = (now, raw_tag)
             recent_ws_tag = raw_tag
 
+        # Track sustained >= 4.0s monitor-occlusion proxy for priority VLM/ROI phone verification
+        if eval_res.monitor_occlusion_proxy:
+            occ_t0 = self._monitor_occlusion_start.setdefault(track_id, now)
+            if (now - occ_t0) >= 4.0:
+                eval_res.needs_phone_roi_scan = True
+        else:
+            self._monitor_occlusion_start.pop(track_id, None)
+
+        # Track sustained >= 1.5s tight ear-hold even when the other hand is on keyboard/laptop
+        tight_ear_confirmed = False
+        if eval_res.tight_ear_call_raw and not eval_res.is_waiter_call:
+            te_t0 = self._tight_ear_start.setdefault(track_id, now)
+            if (now - te_t0) >= 1.50:
+                tight_ear_confirmed = True
+        else:
+            self._tight_ear_start.pop(track_id, None)
+
         # 1. Symmetric Onset Confirmation & Release Hysteresis for On Phone
-        raw_phone = bool(eval_res.active_phone_use or raw_tag == "On Phone")
+        raw_phone = bool(eval_res.active_phone_use or raw_tag == "On Phone" or tight_ear_confirmed)
         phone_confirmed = False
         if raw_phone:
             onset_t = self._phone_onset_start.get(track_id)
@@ -1070,10 +1139,12 @@ class ActionSequenceClassifier:
                     phone_confirmed = True
                 else:
                     phone_confirmed = held_s >= 0.40 or hits >= 2
-            elif evidence == "pose_ear_call" and not eval_res.at_workstation and prev_confirmed not in {"Laptop Work", "Monitor Work"}:
-                # Without a visible phone object, require a sustained >= 2.0s tight ear-call hold
-                # so brief hair/cheek/glasses touches NEVER flash "On Phone".
-                phone_confirmed = held_s >= 2.00
+            elif (evidence == "pose_ear_call" and not eval_res.at_workstation and prev_confirmed not in {"Laptop Work", "Monitor Work"}) or tight_ear_confirmed:
+                # Without a visible phone object, require a sustained >= 2.0s (or >= 1.5s tight ear <= 0.32) hold
+                phone_confirmed = tight_ear_confirmed or held_s >= 2.00
+                if tight_ear_confirmed:
+                    eval_res.phone_evidence = "pose_ear_call"
+                    eval_res.activity_reason = "ear call pose hold"
             else:
                 phone_confirmed = held_s >= 2.50
         else:
@@ -1157,3 +1228,5 @@ class ActionSequenceClassifier:
             self._phone_onset_hits.pop(tid, None)
             self._workstation_last.pop(tid, None)
             self._last_confirmed_activity.pop(tid, None)
+            self._tight_ear_start.pop(tid, None)
+            self._monitor_occlusion_start.pop(tid, None)
