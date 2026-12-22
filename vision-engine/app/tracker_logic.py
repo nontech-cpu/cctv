@@ -1643,10 +1643,12 @@ class CameraZoneAnalyzer:
                     and not pg["both_wrists_close"]
                     and not pg["has_raised_forearm"]
                 )
-                # Distinguish motionless desk phones beside keyboards vs moving/raised phones held in palms above laptops
-                if is_stationary_desk and ws_typing:
-                    pad_x = min(0.018, max(0.008, eff_sh * 0.14))
-                    pad_y = min(0.022, max(0.010, eff_th * 0.14))
+                # Physics gate: a motionless phone lying flat on the table (stationary_on_desk) when not holding
+                # a raised forearm (or while typing) must ONLY count as in-hand if a raw wrist directly sits on it.
+                is_flat_desk_phone = bool(is_stationary_desk and (ws_typing or not pg["has_raised_forearm"]))
+                if is_flat_desk_phone:
+                    pad_x = min(0.008, max(0.004, eff_sh * 0.08))
+                    pad_y = min(0.010, max(0.005, eff_th * 0.08))
                 elif ws_typing and not from_wrist_roi and not pg["has_raised_forearm"]:
                     pad_x = min(0.022, max(0.010, eff_sh * 0.18))
                     pad_y = min(0.026, max(0.012, eff_th * 0.16))
@@ -1657,15 +1659,17 @@ class CameraZoneAnalyzer:
                 # Ignore dark laptop trackpad/screen false-positives unless wrists are cupped or a raised wrist-ROI phone is held
                 if inside_laptop and not pg["both_wrists_close"]:
                     min_lap_conf = 0.20 if (from_wrist_roi and pg["has_raised_forearm"]) else 0.45
-                    if float(po.get("conf", 0.0)) < min_lap_conf or not (pg["has_raised_forearm"] and (from_wrist_roi or not is_stationary_desk)):
+                    if float(po.get("conf", 0.0)) < min_lap_conf or not (pg["has_raised_forearm"] and (from_wrist_roi or not is_flat_desk_phone)):
                         continue
 
                 matched_dist: Optional[float] = None
-                pts_src = pg["raw_wrists"] if (is_stationary_desk and ws_typing) else pg["hands"]
+                pts_src = pg["raw_wrists"] if is_flat_desk_phone else pg["hands"]
                 p_conf_val = float(po.get("conf", 0.0))
                 # Allow cupped-hand phone boxes down to 0.26 and wrist-ROI crops down to 0.15
                 # (weak <0.30 boxes are gated downstream by 2-of-3 frame temporal tracklet voting).
                 if p_conf_val < (0.15 if from_wrist_roi else 0.18):
+                    continue
+                if is_flat_desk_phone and not pg["both_wrists_close"] and p_conf_val < 0.30:
                     continue
                 if not from_wrist_roi and not pg["both_wrists_close"] and p_conf_val < 0.32:
                     continue
@@ -1674,9 +1678,9 @@ class CameraZoneAnalyzer:
                 for hx, hy in pts_src:
                     if p_conf_val < 0.35 and not pg["both_wrists_close"] and pcy > (hy + 0.035):
                         continue
-                    if is_stationary_desk and ws_typing:
-                        # A phone lying motionless on the desk beside a keyboard only counts if a wrist directly covers it
-                        if (px1 - 0.006) <= hx <= (px2 + 0.006) and (py1 - 0.006) <= hy <= (py2 + 0.006):
+                    if is_stationary_desk:
+                        # A phone lying motionless on a desk only counts if a wrist directly covers it
+                        if (px1 - pad_x) <= hx <= (px2 + pad_x) and (py1 - pad_y) <= hy <= (py2 + pad_y):
                             d = math.hypot(hx - pcx, hy - pcy)
                             if matched_dist is None or d < matched_dist:
                                 matched_dist = d
@@ -1944,7 +1948,7 @@ class CameraZoneAnalyzer:
                     if d <= best_d:
                         best_d = d
                         best_prev = (prev_x, prev_y, prev_ts, prev_streak)
-                if best_prev is not None and (now - best_prev[2]) >= 0.55:
+                if best_prev is not None and (now - best_prev[2]) >= 0.45:
                     streak = best_prev[3] + 1
                     po["stationary_on_desk"] = bool(streak >= 2)
                     next_phone_prev.append((pcx, pcy, now, streak))
@@ -3294,6 +3298,11 @@ class CameraZoneAnalyzer:
                         person_phone_evidence[tid] = "none"
                         person_activity_reason[tid] = f"VLM: {v_act_canon} ({conf_v:.2f})"
                         person_on_phone[tid] = False
+                        # Clear phone-hold hysteresis when high-conf VLM confirms Laptop/Monitor Work & no strong phone
+                        if conf_v >= 0.60 and not person_phones_in_hand.get(tid):
+                            self.action_classifier._last_phone_active_at.pop(tid, None)
+                            self.action_classifier._phone_onset_start.pop(tid, None)
+                            self.action_classifier._phone_onset_hits.pop(tid, None)
                 if bool(verdict.get("desk_clutter_clothes", False)):
                     bx1 = max(0.0, float(bbox[0]) / max(1, frame_w))
                     by1 = max(0.0, float(bbox[1]) / max(1, frame_h))

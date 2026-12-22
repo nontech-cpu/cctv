@@ -523,3 +523,75 @@ def test_botsort_xywh_encoder_consistency_and_no_self_contradiction():
         assert f_direct is not None and st0.curr_feat is not None
         cos_agree = float(np.dot(f_direct, st0.curr_feat / np.linalg.norm(st0.curr_feat)))
         assert cos_agree >= 0.99, f"BoT-SORT xywh feature drifted from encoder: {cos_agree:.4f}"
+
+
+def test_back_turned_grazing_neighbor_reid_recovers_without_hijack(tmp_path):
+    """Standing back-turned known employee grazing a chair (<0.22 IoU) MUST re-acquire name via OSNet 360 Re-ID."""
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    rng = np.random.default_rng(12)
+
+    def _unit(seed_vec):
+        v = seed_vec.astype(np.float32)
+        return v / np.linalg.norm(v)
+
+    v_emp = _unit(rng.standard_normal(512))
+    v_other = _unit(rng.standard_normal(512))
+    matcher.reload_employees(
+        [
+            {"id": 11, "name": "Devender", "role": "employee", "active": True, "face_embeddings": [v_emp.tolist()]},
+            {"id": 12, "name": "Anil", "role": "employee", "active": True, "face_embeddings": [v_other.tolist()]},
+        ]
+    )
+    # Mark Devender as face-verified today with 256-D OSNet body + torso signature
+    from app.face_attendance import BODY_REID_DIM
+
+    b_dev = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_anil = _unit(rng.standard_normal(BODY_REID_DIM))
+    matcher._face_verified_today.add(11)
+    matcher._profiles[11].body_embeddings = [b_dev]
+    matcher._profiles[12].body_embeddings = [b_anil]
+    # Back-turned query matches Devender at 0.69 (typical front-to-back OSNet cosine drop, below old 0.74 floor!)
+    ortho = _unit(rng.standard_normal(BODY_REID_DIM) - float(np.dot(b_dev, rng.standard_normal(BODY_REID_DIM))) * b_dev)
+    b_back_query = _unit(0.69 * b_dev + 0.723 * ortho)
+
+    class _MockReID:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_back_query]
+
+    class _NoDet:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReID()
+    matcher._detector = _NoDet()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    # Track 28 standing with back turned (nose_vis=0.05 < 0.14), box grazing coworker Track 1 (IoU ~ 0.08 < 0.22)
+    kp_back = np.zeros((17, 3), dtype=np.float32)
+    kp_back[0] = [0.55, 0.22, 0.05]
+    kp_back[5] = [0.50, 0.34, 0.90]
+    kp_back[6] = [0.60, 0.34, 0.90]
+    kp_back[11] = [0.52, 0.56, 0.85]
+    kp_back[12] = [0.58, 0.56, 0.85]
+    kp_front = kp_back.copy()
+    kp_front[0] = [0.38, 0.25, 0.90]
+
+    boxes = [(0.30, 0.20, 0.52, 0.80), (0.49, 0.18, 0.64, 0.85)]  # IoU ~ 0.085
+    kps_map = {1: kp_front, 28: kp_back}
+    matcher._track_states[1] = _TrackIdentityState(
+        locked_emp_id=12, locked_name="Anil", locked_role="employee", locked_conf=0.80,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    for t_s in (100.0, 100.5):
+        out, _ = matcher.identify_tracks(
+            raw_frame_bgr=frame,
+            tracked_norms=list(zip([1, 28], boxes)),
+            kps_norms=kps_map,
+            now=t_s,
+            enable_body_reid=True,
+            body_reid_threshold=0.62,
+        )
+    assert out.get(28, {}).get("name") == "Devender", f"Back-turned track #28 stayed unnamed: {out}"
+    assert out.get(1, {}).get("name") == "Anil"

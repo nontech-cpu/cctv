@@ -1309,12 +1309,21 @@ class FaceAttendanceMatcher:
         bbox_map = {tid: bbox_norm for tid, bbox_norm in tracked_norms}
         back_turned_tids = {tid for tid, kp in kps_map.items() if _is_back_turned_pose(kp)}
         overlapping_tids: set[int] = set()
+        reid_blocked_tids: set[int] = set()
         for idx_a, (tid_a, box_a) in enumerate(tracked_norms):
             for idx_b in range(idx_a + 1, len(tracked_norms)):
                 tid_b, box_b = tracked_norms[idx_b]
-                if _bbox_norm_iou(box_a, box_b) >= 0.05:
+                ov_iou = _bbox_norm_iou(box_a, box_b)
+                if ov_iou >= 0.05:
                     overlapping_tids.add(tid_a)
                     overlapping_tids.add(tid_b)
+                # Allow Re-ID / Stitcher matching when a back-turned walker's corner grazes a chair/neighbor (<0.22 IoU),
+                # while keeping gallery sample recording strictly blocked above 0.05 IoU.
+                if ov_iou >= 0.14:
+                    if ov_iou >= 0.22 or tid_a not in back_turned_tids:
+                        reid_blocked_tids.add(tid_a)
+                    if ov_iou >= 0.22 or tid_b not in back_turned_tids:
+                        reid_blocked_tids.add(tid_b)
         track_to_face_ctx: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
 
         for tid, bbox_norm in tracked_norms:
@@ -2065,7 +2074,7 @@ class FaceAttendanceMatcher:
                     st = self._track_states.get(tid)
                     if (
                         st is None
-                        or tid in overlapping_tids
+                        or tid in reid_blocked_tids
                         or st.locked_emp_id is not None
                         or st.candidate_emp_id is not None
                         or st.had_face_mismatch
@@ -2156,7 +2165,7 @@ class FaceAttendanceMatcher:
                     st = self._track_states.get(tid)
                     if (
                         st is None
-                        or tid in overlapping_tids
+                        or tid in reid_blocked_tids
                         or st.locked_emp_id is not None
                         or st.candidate_emp_id is not None
                         or st.had_face_mismatch
@@ -2185,15 +2194,18 @@ class FaceAttendanceMatcher:
                         if self._negative_body_embs
                         else 0.0
                     )
-                    effective_reid_th = max(0.74, float(body_reid_threshold))
-                    effective_reid_margin = max(0.10, float(body_reid_margin))
+                    is_back_tid = tid in back_turned_tids
+                    effective_reid_th = max(0.65 if is_back_tid else 0.74, float(body_reid_threshold))
+                    effective_reid_margin = max(0.08 if is_back_tid else 0.10, float(body_reid_margin))
                     margin_ok = len(b_scores) < 2 or (best_b - second_b) >= effective_reid_margin
                     neg_ok = (not self._negative_body_embs) or ((best_b - neg_b) >= effective_reid_margin)
                     torso_ok = True
                     track_tsig_reid = extract_pose_torso_signature(raw_frame_bgr, kps_map.get(tid)) if kps_map else None
                     if track_tsig_reid is not None and best_b_prof.torso_signatures:
                         t_sim_r = float(np.max(np.stack(best_b_prof.torso_signatures, axis=0) @ track_tsig_reid))
-                        torso_ok = t_sim_r >= 0.45
+                        torso_ok = t_sim_r >= (0.50 if is_back_tid else 0.45)
+                    elif is_back_tid and best_b_prof.torso_signatures:
+                        torso_ok = best_b >= 0.70
                     if best_b >= effective_reid_th and margin_ok and neg_ok and torso_ok:
                         reid_proposals.append((best_b, tid, best_b_prof, neg_b))
                     else:
@@ -2217,8 +2229,8 @@ class FaceAttendanceMatcher:
                     # Instant 1-hit re-lock for already face-verified-today employees with clear margin (eliminates Person #N flash!)
                     req_reid_hits = (
                         1
-                        if (tid in back_turned_tids and best_b >= max(0.80, float(body_reid_threshold) + 0.08))
-                        else 3
+                        if (is_back_tid and best_b >= max(0.78, float(body_reid_threshold) + 0.08))
+                        else (2 if is_back_tid else 3)
                     )
                     if st.body_reid_hits >= req_reid_hits:
                         st.locked_emp_id = best_b_prof.employee_id

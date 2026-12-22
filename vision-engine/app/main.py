@@ -1346,11 +1346,12 @@ class VisionEngineService:
                             continue
                         p_view = str(p.get("pose_view") or "front")
                         p_act = str(p.get("activity_tag") or "Sitting")
-                        # Prioritize cupped-hands/phone-suspect, back-facing, side-facing, and ambiguous idle tracks
+                        # Prioritize cupped-hands/phone-suspect, active On Phone, back-facing, side-facing, and ambiguous idle tracks
                         is_urgent = (
                             bool(p.get("phone_scan_priority", False))
+                            or bool(p.get("on_phone", False))
                             or (p_view in {"back", "side"})
-                            or (p_act in {"Sitting", "Standing"})
+                            or (p_act in {"Sitting", "Standing", "On Phone"})
                         )
                         # On CPU clip_fast mode, skip clear settled tracks to preserve CPU FPS
                         if is_clip_fast_mode and self.model_manager.profile.device == "cpu" and not is_urgent:

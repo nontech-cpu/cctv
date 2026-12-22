@@ -408,7 +408,12 @@ class ActionSequenceClassifier:
                     and abs(float(curr[w_idx, 1]) - float(nearest_ear[1])) <= 0.34 * head_h
                 ):
                     strict_ear_call_raw = True
-                    if ear_dist_ratio <= 0.32:
+                    # Only treat as tight ear call when wrist sits AT/beside ear (not chin/cheek below ear)
+                    if (
+                        ear_dist_ratio <= 0.28
+                        and float(curr[w_idx, 1]) <= float(nearest_ear[1]) + 0.14 * head_h
+                        and (not elbow_visible or (float(curr[e_idx, 1]) - float(curr[w_idx, 1])) / eff_torso_h >= 0.12)
+                    ):
                         tight_ear_call_raw = True
 
         in_ear_phone_zone = bool(

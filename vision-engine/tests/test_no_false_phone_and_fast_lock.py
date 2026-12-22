@@ -305,3 +305,50 @@ def test_side_profile_pitch_relaxation_and_micro_actions():
         _, ev_o = clf.evaluate_track(702, kp_occ, now=t_o, monitor_boxes_norm=mon_boxes, ignore_standing_veto=True)
     assert ev_o.needs_phone_roi_scan is True
     assert ev_o.active_phone_use is False
+
+
+def test_workstation_chin_rest_and_stationary_desk_phone_never_trigger_on_phone():
+    """Resting chin/cheek on hand while typing + stationary flat desk phone must NEVER fire On Phone."""
+    import torch
+    from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds
+
+    # 1. Chin/cheek rest (wrist below ear by > 0.14 * head_h) stays Laptop Work even after 2.0s
+    clf = ActionSequenceClassifier()
+    kp_chin = np.zeros((17, 3), dtype=np.float32)
+    kp_chin[0] = [0.50, 0.22, 0.92]
+    kp_chin[1:5] = [[0.48, 0.20, 0.85], [0.52, 0.20, 0.85], [0.45, 0.20, 0.85], [0.55, 0.20, 0.85]]
+    kp_chin[5:9] = [[0.42, 0.34, 0.95], [0.58, 0.34, 0.95], [0.40, 0.44, 0.90], [0.60, 0.48, 0.90]]
+    kp_chin[9] = [0.45, 0.25, 0.92]   # dropped below ear (0.25 vs 0.20) on cheek/chin
+    kp_chin[10] = [0.56, 0.54, 0.90]
+    kp_chin[11:13] = [[0.44, 0.65, 0.90], [0.56, 0.65, 0.90]]
+    laptop_boxes = [(0.50, 0.48, 0.65, 0.62)]
+    for t_c in (10.0, 10.7, 11.4, 12.1):
+        _, ev_c = clf.evaluate_track(801, kp_chin, now=t_c, laptop_boxes_norm=laptop_boxes, ignore_standing_veto=True)
+    assert ev_c.active_phone_use is False
+    assert ev_c.activity_tag == "Laptop Work"
+
+    # 2. Stationary flat desk phone near resting elbow/chin-hand must stay on_desk (never in_hand)
+    an = CameraZoneAnalyzer(camera_id=955)
+    th = DynamicThresholds()
+    fw, fh = 640, 360
+    tracked = [
+        (1, np.array([80.0, 120.0, 240.0, 340.0], dtype=np.float32), np.array([
+            [160, 145, 0.9], [154, 140, 0.9], [166, 140, 0.9], [148, 142, 0.9], [172, 142, 0.9],
+            [130, 185, 0.95], [190, 185, 0.95], [135, 232, 0.90], [205, 245, 0.90],
+            [148, 198, 0.90], [215, 255, 0.90], [140, 290, 0.90], [185, 290, 0.90],
+        ], dtype=np.float32) * np.array([1.0, 1.0, 1.0], dtype=np.float32)),
+    ]
+    # Note kps normalized in _resolve_phones_in_hand_vs_desk from pixel coords above
+    # Stationary desk phone just below/beside left elbow at (0.20..0.24, 0.61..0.67)
+    stationary_po = [{
+        "category": "phone",
+        "label": "phone",
+        "conf": 0.56,
+        "bbox_norm": (0.20, 0.61, 0.24, 0.67),
+        "stationary_on_desk": True,
+        "from_wrist_roi": True,
+    }]
+    resolved, by_tid = an._resolve_phones_in_hand_vs_desk(
+        stationary_po, tracked, [(0.30, 0.55, 0.45, 0.72)], frame_w=fw, frame_h=fh
+    )
+    assert 1 not in by_tid, f"Stationary flat desk phone falsely matched resting person: {resolved}"
