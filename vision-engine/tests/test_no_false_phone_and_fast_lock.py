@@ -403,3 +403,61 @@ def test_side_or_lap_phone_beside_open_laptop_triggers_on_phone():
         steady_lap_po, tracked, laptop_boxes_norm=laptop_boxes, frame_w=fw, frame_h=fh
     )
     assert 2 in by_tid2, "Steady hand-held sideways/lap phone from wrist ROI should attach to owner"
+
+
+def test_persistent_desk_phone_shield_and_strict_talking_gate():
+    """Stationary desk phone memory survives empty scans & flat desk phones never trigger; solo/non-turning sitters never trigger Talking."""
+    import torch
+    from ultralytics.engine.results import Results
+    from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds
+
+    an = CameraZoneAnalyzer(camera_id=957)
+    th = DynamicThresholds()
+    fw, fh = 640, 360
+    blank_img = np.zeros((fh, fw, 3), dtype=np.uint8)
+
+    def _pose_det(boxes_xyxy, kps_arr):
+        b_arr = np.array([[*b, 0.92, 0.0] for b in boxes_xyxy], dtype=np.float32)
+        return Results(
+            orig_img=blank_img,
+            path="ram://frame",
+            names={0: "person"},
+            boxes=torch.from_numpy(b_arr),
+            keypoints=torch.from_numpy(np.asarray(kps_arr, dtype=np.float32)),
+        )
+
+    def _obj_det(boxes_xyxy, confs, clss):
+        if len(boxes_xyxy) == 0:
+            b_arr = np.zeros((0, 6), dtype=np.float32)
+        else:
+            b_arr = np.array([[*b, c, float(cl)] for b, c, cl in zip(boxes_xyxy, confs, clss)], dtype=np.float32)
+        return Results(
+            orig_img=blank_img,
+            path="ram://frame",
+            names={0: "person", 63: "laptop", 67: "cell phone"},
+            boxes=torch.from_numpy(b_arr),
+        )
+
+    # Person 1 seated typing with a flat desk phone slightly ahead of wrist (~22px away)
+    kp1 = np.array([
+        [160, 120, 0.90], [156, 114, 0.85], [164, 114, 0.85], [150, 116, 0.85], [170, 116, 0.85],
+        [135, 165, 0.95], [185, 165, 0.95], [140, 210, 0.90], [190, 210, 0.90],
+        [148, 225, 0.90], [182, 225, 0.90], [142, 275, 0.90], [178, 275, 0.90],
+        [142, 320, 0.85], [178, 320, 0.85], [142, 350, 0.70], [178, 350, 0.70],
+    ], dtype=np.float32)
+    # Person 2 seated nearby facing forward/down (eating, NOT turned toward #1)
+    kp2 = kp1.copy()
+    kp2[:, 0] += 130.0
+    p_res = _pose_det([[110, 95, 210, 345], [240, 95, 340, 345]], [kp1, kp2])
+
+    # Frame t=100.0 & t=101.6: phone flat on table at [150..174, 248..264] (below resting wrists y=225)
+    o_phone = _obj_det([[150, 248, 174, 264]], [0.40], [67])
+    an.process_frame((fh, fw), p_res, o_phone, th, now=100.0)
+    an.process_frame((fh, fw), p_res, o_phone, th, now=101.6)
+    # Frame t=102.0: empty YOLO scan (missed phone & missed laptop) -> must NOT wipe stationary desk phone memory!
+    an.process_frame((fh, fw), p_res, _obj_det(np.empty((0, 4)), [], []), th, now=102.0)
+    # Frame t=102.5: phone reappears with laptop missed (`laptop=[]`) -> stationary_on_desk=True must STILL hold!
+    an.process_frame((fh, fw), p_res, o_phone, th, now=102.5)
+    for op in an.last_overlay_persons:
+        assert op["on_phone"] is False, f"Flat desk phone falsely triggered after empty scan: {op}"
+        assert op["activity_tag"] != "Talking", f"Non-turning coworkers falsely labeled Talking: {op}"

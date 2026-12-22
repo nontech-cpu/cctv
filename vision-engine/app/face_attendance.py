@@ -727,9 +727,11 @@ def _is_lockable_face(face: np.ndarray, scale: float = 1.0, min_face_px: float =
     """Front or 75-90° side-profile gate before scoring ArcFace matches or counting candidate hits."""
     fw, fh, det_score, eye_span, yaw_ratio, pitch_ratio = _face_geometry(face)
     min_px = float(min_face_px) * max(1.0, scale)
-    min_det = 0.38 if scale >= 1.5 else 0.44
+    min_det = 0.32 if scale >= 2.0 else (0.38 if scale >= 1.5 else 0.44)
     if yaw_ratio > 1.2:
         p_lo, p_hi = (0.05, 0.96)
+    elif scale >= 2.0:
+        p_lo, p_hi = (0.10, 0.95)
     elif scale >= 1.5:
         p_lo, p_hi = (0.14, 0.90)
     else:
@@ -1346,15 +1348,19 @@ class FaceAttendanceMatcher:
                     torso_ov = _bbox_norm_iou(box_a, tb)
                 else:
                     torso_ov = ov_iou
+                # Depth-aware occlusion check: a person standing clearly in the FOREGROUND (lower y2 in image)
+                # has an unoccluded torso even when their bbox covers a coworker behind them!
+                a_fg_back = (tid_a in back_turned_tids) and (box_a[3] > box_b[3] + 0.035)
+                b_fg_back = (tid_b in back_turned_tids) and (box_b[3] > box_a[3] + 0.035)
                 if torso_ov >= 0.12 or (ov_iou >= 0.25):
-                    torso_overlapping_tids.add(tid_a)
-                    torso_overlapping_tids.add(tid_b)
-                # Allow Re-ID / Stitcher matching when a back-turned person stands near/behind a shared table
-                # (<0.34 outer IoU and <0.18 inner torso IoU), while keeping strict outer blocking otherwise.
+                    if not a_fg_back:
+                        torso_overlapping_tids.add(tid_a)
+                    if not b_fg_back:
+                        torso_overlapping_tids.add(tid_b)
                 if ov_iou >= 0.14:
-                    if tid_a not in back_turned_tids or ov_iou >= 0.34 or torso_ov >= 0.18:
+                    if not a_fg_back and (tid_a not in back_turned_tids or ov_iou >= 0.34 or torso_ov >= 0.18):
                         reid_blocked_tids.add(tid_a)
-                    if tid_b not in back_turned_tids or ov_iou >= 0.34 or torso_ov >= 0.18:
+                    if not b_fg_back and (tid_b not in back_turned_tids or ov_iou >= 0.34 or torso_ov >= 0.18):
                         reid_blocked_tids.add(tid_b)
         track_to_face_ctx: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
 
@@ -1568,15 +1574,15 @@ class FaceAttendanceMatcher:
                 up_scale = 1.0
                 if min(cw, ch) < 280 or stationary_retry:
                     target_up = max(2.0, 320.0 / float(max(1, min(cw, ch)))) if stationary_retry else (320.0 / float(min(cw, ch)))
-                    up_scale = min(3.2, target_up)
+                    up_scale = min(4.0 if (stationary_retry and bh_n < 0.30) else 3.2, target_up)
                     crop = cv2.resize(
                         crop,
                         (max(32, int(round(cw * up_scale))), max(32, int(round(ch * up_scale)))),
                         interpolation=cv2.INTER_CUBIC,
                     )
                 roi_work = _enhance_head_roi(crop)
-                det_score_req = 0.28 if stationary_retry else 0.32
-                usable_det_floor = 0.34 if stationary_retry else 0.42
+                det_score_req = 0.26 if (stationary_retry and bh_n < 0.30) else (0.28 if stationary_retry else 0.32)
+                usable_det_floor = 0.30 if (stationary_retry and bh_n < 0.30) else (0.34 if stationary_retry else 0.42)
                 roi_faces = self._detector.detect(roi_work, input_size=(320, 320), score_threshold=det_score_req, max_num=8)
                 if len(roi_faces) == 0:
                     continue
@@ -1783,8 +1789,10 @@ class FaceAttendanceMatcher:
                 pooled_sec = 0.0
                 if len(st.face_emb_history) >= 2:
                     pooled_emb = _normalize_vec(np.mean(np.stack(st.face_emb_history, axis=0), axis=0))
+                    pool_th = max(0.30, eff_match_th - 0.05) if (up_scale >= 2.0 and len(st.face_emb_history) >= 3) else eff_match_th
+                    pool_margin = max(eff_margin, 0.09) if pool_th < eff_match_th else eff_margin
                     pooled_prof, pooled_sim, pooled_cent, pooled_sec = self._match_embedding_detailed(
-                        pooled_emb, profiles, eff_match_th, min_margin=eff_margin
+                        pooled_emb, profiles, pool_th, min_margin=pool_margin
                     )
                     if matched_prof is None and pooled_prof is not None:
                         matched_prof, sim, cent, second_max = pooled_prof, pooled_sim, pooled_cent, pooled_sec

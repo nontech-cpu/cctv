@@ -58,7 +58,7 @@ class HardwareSpecPreset:
     enable_vlm_activity: bool
     vlm_interval_seconds: float
     available_ram_gb: float = 12.0
-    object_detect_model: str = "yolo11n"
+    object_detect_model: str = "rfdetr-small"
     pose_model_name: str = "yolo11n-pose"
 
     @property
@@ -251,30 +251,30 @@ class AdaptiveModelManager:
 
         if low_free_ram:
             tier = "lite"
-            base_fps, inf_sz, obj_sz = 4.0, 640, 480
+            base_fps, inf_sz, obj_sz = 4.0, 640, (512 if cams == 1 else 480)
             cap_w, cap_h, cap_fps = 1280, 720, 6.0
-            obj_model, pose_model = "yolo11n", "yolo11n-pose"
+            obj_model, pose_model = ("rfdetr-small" if cams == 1 else "yolo11n"), "yolo11n-pose"
             stream_w, jpeg_q = 768, 72
             vlm_backend, vlm_on, vlm_int = "clip_fast", True, 2.0
         elif backend == "pytorch_cuda" and vram_gb >= 4.0 and total_ram_gb >= 12.0:
             tier = "high_gpu"
-            base_fps, inf_sz, obj_sz = 12.0, 640, 640
+            base_fps, inf_sz, obj_sz = 12.0, 640, 512
             cap_w, cap_h, cap_fps = 1280, 720, 15.0
-            obj_model, pose_model = "yolo11s", "yolo11s-pose"
+            obj_model, pose_model = "rfdetr-small", "yolo11s-pose"
             stream_w, jpeg_q = 1024, 82
             vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         elif total_ram_gb >= 12.0 and cpu_logical_cores >= 4 and backend in {"openvino", "pytorch_cuda", "pytorch_mps"}:
             tier = "balanced"
-            base_fps, inf_sz, obj_sz = 6.0, 640, 640
+            base_fps, inf_sz, obj_sz = 6.0, 640, (512 if cams == 1 else 640)
             cap_w, cap_h, cap_fps = 1280, 720, 10.0
-            obj_model, pose_model = "yolo11n", "yolo11n-pose"
+            obj_model, pose_model = ("rfdetr-small" if cams == 1 else "yolo11n"), "yolo11n-pose"
             stream_w, jpeg_q = 960, 78
             vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         else:
             tier = "lite"
-            base_fps, inf_sz, obj_sz = 4.0, 640, 480
+            base_fps, inf_sz, obj_sz = 4.0, 640, (512 if cams == 1 else 480)
             cap_w, cap_h, cap_fps = 1280, 720, 6.0
-            obj_model, pose_model = "yolo11n", "yolo11n-pose"
+            obj_model, pose_model = ("rfdetr-small" if cams == 1 else "yolo11n"), "yolo11n-pose"
             stream_w, jpeg_q = 768, 72
             vlm_backend, vlm_on, vlm_int = "clip_fast", True, 2.0
 

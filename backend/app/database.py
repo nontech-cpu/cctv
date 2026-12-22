@@ -251,6 +251,18 @@ def _ensure_settings_columns() -> None:
             )
             conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v2_restore_face_match_thresh_035')"))
 
+        if "v3_upgrade_cpu_rfdetr_small" not in applied_migrations:
+            # Upgrade blind yolo11n CPU default -> async rfdetr-small @ 512 (20 office objects vs 2, zero Pose FPS stall)
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET object_detect_model = 'rfdetr-small', "
+                    "object_detect_imgsz = 512, "
+                    "vlm_min_confidence = CASE WHEN ABS(vlm_min_confidence - 0.55) < 0.01 THEN 0.60 ELSE vlm_min_confidence END "
+                    "WHERE object_detect_model = 'yolo11n'"
+                )
+            )
+            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v3_upgrade_cpu_rfdetr_small')"))
+
         # Clean up any stale restaurant alerts in Office CCTV mode (skip during pytest fixtures testing legacy modes)
         if not os.environ.get("PYTEST_CURRENT_TEST") and "alert_events" in inspector.get_table_names():
             conn.execute(

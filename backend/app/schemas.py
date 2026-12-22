@@ -81,10 +81,10 @@ class SystemSettingsBase(BaseModel):
     clutter_confidence: float = Field(default=0.28, ge=0.10, le=0.85)
     clutter_scan_interval_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
     object_detect_model: str = Field(
-        default="yolo11n",
+        default="rfdetr-small",
         pattern="^(rfdetr-small|rfdetr-nano|rfdetr-medium|yolo11m|yolo11s|yolo11n)$",
     )
-    object_detect_imgsz: int = Field(default=640, ge=320, le=1280)
+    object_detect_imgsz: int = Field(default=512, ge=320, le=1280)
     object_detect_interval_seconds: float = Field(default=1.25, ge=0.2, le=5.0)
     phone_confidence: float = Field(default=0.22, ge=0.10, le=0.65)
     enable_hand_phone_roi: bool = False
@@ -98,7 +98,7 @@ class SystemSettingsBase(BaseModel):
     vlm_api_key: str = Field(default="", max_length=256)
     vlm_interval_seconds: float = Field(default=1.5, ge=1.5, le=30.0)
     vlm_ttl_seconds: float = Field(default=12.0, ge=4.0, le=60.0)
-    vlm_min_confidence: float = Field(default=0.55, ge=0.30, le=0.95)
+    vlm_min_confidence: float = Field(default=0.60, ge=0.30, le=0.95)
     phone_alert_enabled: bool = True
     phone_alert_minutes: float = Field(default=5.0, ge=0.2, le=120.0)
     phone_session_merge_seconds: float = Field(default=60.0, ge=5.0, le=300.0)

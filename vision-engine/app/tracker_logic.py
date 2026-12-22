@@ -215,8 +215,8 @@ class DynamicThresholds:
     clutter_alert_seconds: float = 600.0
     clutter_confidence: float = 0.28
     clutter_scan_interval_seconds: float = 12.0
-    object_detect_model: str = "yolo11n"
-    object_detect_imgsz: int = 640
+    object_detect_model: str = "rfdetr-small"
+    object_detect_imgsz: int = 512
     object_detect_interval_seconds: float = 1.25
     phone_confidence: float = 0.22
     enable_hand_phone_roi: bool = False
@@ -230,7 +230,7 @@ class DynamicThresholds:
     vlm_api_key: str = ""
     vlm_interval_seconds: float = 1.5
     vlm_ttl_seconds: float = 12.0
-    vlm_min_confidence: float = 0.55
+    vlm_min_confidence: float = 0.60
     pose_model_name: str = "yolo11n-pose"
     enable_waiter_call_alerts: bool = True
     auto_hardware_tune: bool = True
@@ -896,6 +896,7 @@ class CameraZoneAnalyzer:
         self._cached_objects_at: float = -999.0
         self._cached_objects_has_scan: bool = False
         self._phone_stationary_prev: list[tuple[float, float, float, int]] = []
+        self._stationary_desk_phones: list[tuple[float, float, float, float, int]] = []
         self._track_seen_frames: dict[int, int] = {}
         self._track_confirmed: set[int] = set()
         self._talking_pair_start: dict[tuple[int, int], float] = {}
@@ -1657,12 +1658,8 @@ class CameraZoneAnalyzer:
                 # a raised forearm (or while typing) must ONLY count as in-hand if a raw wrist directly sits on it.
                 is_flat_desk_phone = bool(is_stationary_desk and (ws_typing or not pg["has_raised_forearm"]))
                 if is_flat_desk_phone:
-                    if from_wrist_roi and not pg["at_workstation"]:
-                        pad_x = min(0.024, max(0.008, eff_sh * 0.20))
-                        pad_y = min(0.028, max(0.010, eff_th * 0.18))
-                    else:
-                        pad_x = min(0.008, max(0.004, eff_sh * 0.08))
-                        pad_y = min(0.010, max(0.005, eff_th * 0.08))
+                    pad_x = min(0.010, max(0.004, eff_sh * 0.08))
+                    pad_y = min(0.012, max(0.005, eff_th * 0.08))
                 elif ws_typing and not from_wrist_roi and not pg["has_raised_forearm"]:
                     pad_x = min(0.022, max(0.010, eff_sh * 0.18))
                     pad_y = min(0.026, max(0.012, eff_th * 0.16))
@@ -1677,13 +1674,13 @@ class CameraZoneAnalyzer:
                         continue
 
                 matched_dist: Optional[float] = None
-                pts_src = pg["raw_wrists"] if (is_flat_desk_phone and (pg["at_workstation"] or not from_wrist_roi)) else pg["hands"]
+                pts_src = pg["raw_wrists"] if is_flat_desk_phone else pg["hands"]
                 p_conf_val = float(po.get("conf", 0.0))
                 # Allow cupped-hand phone boxes down to 0.26 and wrist-ROI crops down to 0.15
                 # (weak <0.30 boxes are gated downstream by 2-of-3 frame temporal tracklet voting).
                 if p_conf_val < (0.15 if from_wrist_roi else 0.18):
                     continue
-                if is_flat_desk_phone and not pg["both_wrists_close"] and p_conf_val < (0.24 if (from_wrist_roi and not pg["at_workstation"]) else 0.30):
+                if is_flat_desk_phone and not pg["both_wrists_close"] and p_conf_val < 0.30:
                     continue
                 if not from_wrist_roi and not pg["both_wrists_close"] and p_conf_val < 0.32:
                     continue
@@ -1948,30 +1945,35 @@ class CameraZoneAnalyzer:
                     continue
                 phone_objs.append(po)
 
-            # Track stationary desk phones across consecutive yolo11m scans (physics: motionless phone on desk != held)
+            # Persistent 15s stationary desk-phone memory (survives empty YOLO flickers so flat desk phones stay masked)
+            desk_mem = [
+                (px, py, f_ts, l_ts, st_cnt)
+                for px, py, f_ts, l_ts, st_cnt in self._stationary_desk_phones
+                if (now - l_ts) <= 15.0
+            ]
             next_phone_prev: list[tuple[float, float, float, int]] = []
             for po in phone_objs:
                 px1, py1, px2, py2 = po["bbox_norm"]
                 pcx, pcy = (px1 + px2) * 0.5, (py1 + py2) * 0.5
-                best_prev = None
-                best_d = 0.015
-                for prev_x, prev_y, prev_ts, prev_streak in self._phone_stationary_prev:
-                    if (now - prev_ts) > max(6.0, obj_cache_ttl * 2.0):
-                        continue
-                    d = math.hypot(pcx - prev_x, pcy - prev_y)
-                    if d <= best_d:
-                        best_d = d
-                        best_prev = (prev_x, prev_y, prev_ts, prev_streak)
-                if best_prev is not None and (now - best_prev[2]) >= 0.45:
-                    streak = best_prev[3] + 1
-                    po["stationary_on_desk"] = bool(streak >= 2)
-                    next_phone_prev.append((pcx, pcy, now, streak))
-                elif best_prev is not None:
-                    po["stationary_on_desk"] = bool(best_prev[3] >= 2)
-                    next_phone_prev.append((pcx, pcy, best_prev[2], best_prev[3]))
+                best_mem_idx: Optional[int] = None
+                best_mem_d = 0.016
+                for mi, (mx, my, _, _, _) in enumerate(desk_mem):
+                    d_m = math.hypot(pcx - mx, pcy - my)
+                    if d_m <= best_mem_d:
+                        best_mem_d = d_m
+                        best_mem_idx = mi
+                if best_mem_idx is not None:
+                    mx, my, mf_ts, ml_ts, m_cnt = desk_mem[best_mem_idx]
+                    new_cnt = m_cnt + (1 if (now - ml_ts) >= 0.45 else 0)
+                    is_stat = bool((now - mf_ts) >= 1.2 and new_cnt >= 2)
+                    po["stationary_on_desk"] = is_stat
+                    desk_mem[best_mem_idx] = (0.7 * mx + 0.3 * pcx, 0.7 * my + 0.3 * pcy, mf_ts, now, new_cnt)
+                    next_phone_prev.append((pcx, pcy, now if (now - ml_ts) >= 0.45 else ml_ts, new_cnt))
                 else:
                     po["stationary_on_desk"] = False
+                    desk_mem.append((pcx, pcy, now, now, 1))
                     next_phone_prev.append((pcx, pcy, now, 1))
+            self._stationary_desk_phones = desk_mem[-32:]
             self._phone_stationary_prev = next_phone_prev
 
             bottle_objs = self._dedup_object_list(
@@ -2070,7 +2072,7 @@ class CameraZoneAnalyzer:
             if person_keep_idx:
                 obj_person_sv = sv_det[np.array(person_keep_idx, dtype=int)]
         elif detect_result is not None:
-            # Explicit empty detection frame: clear cache cleanly
+            # Explicit empty detection frame clears live cache cleanly while KEEPING _stationary_desk_phones memory
             for k_c in self._cached_objects:
                 self._cached_objects[k_c] = []
             self._cached_objects_at = now
@@ -3150,14 +3152,21 @@ class CameraZoneAnalyzer:
         # Smart multi-person Discussion / Talking enrichment (works across Seated/Standing AND Desk Workers!):
         # nearby coworkers NOT holding phones, NOT looking down into phones/notes, turned toward each other >= 1.5s -> Talking
         kps_by_tid = {tid: kps for tid, _, kps in tracked_persons}
+
+        def _has_talk_visible_head(kp_arr: Optional[np.ndarray]) -> bool:
+            if kp_arr is None or len(kp_arr) < 5:
+                return False
+            return float(kp_arr[0, 2]) >= 0.22 or max(float(kp_arr[3, 2]), float(kp_arr[4, 2])) >= 0.25
+
         idle_for_talk = [
             tid
-            for tid, _, _ in tracked_persons
+            for tid, _, kps_it in tracked_persons
             if person_activity_tag.get(tid) in {"Sitting", "Standing", "Laptop Work", "Monitor Work"}
             and not person_on_phone.get(tid, False)
             and not person_looking_down.get(tid, False)
             and not person_phone_scan_priority.get(tid, False)
             and tid in person_torso_norm
+            and _has_talk_visible_head(kps_it)
         ]
         active_talk_pairs: set[tuple[int, int]] = set()
         for tid_a, _, kps_a in tracked_persons:
@@ -3193,10 +3202,11 @@ class CameraZoneAnalyzer:
             ta = person_torso_norm[tid_a]
             for tid_b in idle_for_talk[idx_a + 1 :]:
                 tb = person_torso_norm[tid_b]
-                if math.hypot(ta[0] - tb[0], ta[1] - tb[1]) > 0.30:
+                pair_dist = math.hypot(ta[0] - tb[0], ta[1] - tb[1])
+                if pair_dist > 0.25 or abs(ta[1] - tb[1]) > 0.23:
                     continue
-                # Orientation guard: reject two people facing opposite directions; for Laptop/Monitor Work
-                # require clear mutual head turn OR smoothed yaw oscillation (reversals >= 2 over 1.5-2.0s)!
+                # Require explicit conversation evidence (mutual head turn / yaw oscillation) for across-desk
+                # or workstation pairs; shoulder-to-shoulder non-workstation pairs (<= 0.15) require not facing away.
                 facing_away = False
                 mutual_turn = False
                 either_at_ws = (
@@ -3220,7 +3230,8 @@ class CameraZoneAnalyzer:
                         if (da * dx_ab > 0.00020) or (db * (-dx_ab) > 0.00020):
                             mutual_turn = True
                 yaw_oscillating = _has_smoothed_yaw_conversation(tid_a) or _has_smoothed_yaw_conversation(tid_b)
-                if facing_away or (either_at_ws and not (mutual_turn or yaw_oscillating)):
+                need_explicit_turn = either_at_ws or pair_dist > 0.15
+                if facing_away or (need_explicit_turn and not (mutual_turn or yaw_oscillating)):
                     continue
                 pair_key = (min(tid_a, tid_b), max(tid_a, tid_b))
                 active_talk_pairs.add(pair_key)

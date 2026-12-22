@@ -692,3 +692,74 @@ def test_shared_desk_torso_gallery_and_back_turned_standing_behind_coworker(tmp_
             body_reid_threshold=0.62,
         )
     assert out.get(143, {}).get("name") == "Sunil", f"Back-turned standing track #143 stayed unnamed: {out}"
+
+
+def test_foreground_back_turned_person_reid_exempt_from_rear_overlap(tmp_path):
+    """Foreground back-turned person (#49, y2=0.96) covering rear seated coworker (y2=0.82, IoU=0.38) recovers identity."""
+    from app.face_attendance import BODY_REID_DIM
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    rng = np.random.default_rng(99)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_sunil = _unit(rng.standard_normal(512))
+    v_mitali = _unit(rng.standard_normal(512))
+    matcher.reload_employees(
+        [
+            {"id": 31, "name": "Sunil", "role": "employee", "active": True, "face_embeddings": [v_sunil.tolist()]},
+            {"id": 32, "name": "Mitali", "role": "employee", "active": True, "face_embeddings": [v_mitali.tolist()]},
+        ]
+    )
+    b_sunil = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_mitali = _unit(rng.standard_normal(BODY_REID_DIM))
+    matcher._face_verified_today.add(31)
+    matcher._profiles[31].body_embeddings = [b_sunil]
+    matcher._profiles[32].body_embeddings = [b_mitali]
+
+    ortho = _unit(rng.standard_normal(BODY_REID_DIM) - float(np.dot(b_sunil, rng.standard_normal(BODY_REID_DIM))) * b_sunil)
+    b_fg_back = _unit(0.70 * b_sunil + 0.714 * ortho)
+
+    class _MockReID3:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_fg_back]
+
+    class _NoDet3:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReID3()
+    matcher._detector = _NoDet3()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+
+    kp_mitali = np.zeros((17, 3), dtype=np.float32)
+    kp_mitali[0] = [0.58, 0.42, 0.90]
+    kp_mitali[5:7] = [[0.54, 0.50, 0.90], [0.62, 0.50, 0.90]]
+    kp_mitali[11:13] = [[0.55, 0.70, 0.85], [0.61, 0.70, 0.85]]
+
+    kp_sunil_fg = np.zeros((17, 3), dtype=np.float32)
+    kp_sunil_fg[0] = [0.50, 0.48, 0.04]
+    kp_sunil_fg[5:7] = [[0.42, 0.58, 0.92], [0.56, 0.58, 0.92]]
+    kp_sunil_fg[11:13] = [[0.43, 0.80, 0.88], [0.55, 0.80, 0.88]]
+
+    # Mitali (#5, rear, y2=0.82) locked; Sunil (#49, foreground, y2=0.96, heavy ~0.38 outer IoU!)
+    matcher._track_states[5] = _TrackIdentityState(
+        locked_emp_id=32, locked_name="Mitali", locked_role="employee", locked_conf=0.85,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    out = {}
+    for t_s in (100.0, 100.5):
+        out, _ = matcher.identify_tracks(
+            raw_frame_bgr=frame,
+            tracked_norms=[(5, (0.48, 0.38, 0.65, 0.82)), (49, (0.40, 0.42, 0.60, 0.96))],
+            kps_norms={5: kp_mitali, 49: kp_sunil_fg},
+            now=t_s,
+            enable_body_reid=True,
+            body_reid_threshold=0.62,
+        )
+    assert out.get(49, {}).get("name") == "Sunil", f"Foreground back-turned #49 stayed unnamed: {out}"
