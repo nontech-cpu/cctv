@@ -135,7 +135,7 @@ def _ensure_settings_columns() -> None:
         "min_person_zone_overlap": "ALTER TABLE system_settings ADD COLUMN min_person_zone_overlap FLOAT NOT NULL DEFAULT 0.25",
         "enable_hires_call_fallback": "ALTER TABLE system_settings ADD COLUMN enable_hires_call_fallback BOOLEAN NOT NULL DEFAULT 1",
         "attendance_enabled": "ALTER TABLE system_settings ADD COLUMN attendance_enabled BOOLEAN NOT NULL DEFAULT 1",
-        "face_match_threshold": "ALTER TABLE system_settings ADD COLUMN face_match_threshold FLOAT NOT NULL DEFAULT 0.42",
+        "face_match_threshold": "ALTER TABLE system_settings ADD COLUMN face_match_threshold FLOAT NOT NULL DEFAULT 0.35",
         "attendance_exit_grace_seconds": "ALTER TABLE system_settings ADD COLUMN attendance_exit_grace_seconds FLOAT NOT NULL DEFAULT 45.0",
         "attendance_recheck_seconds": "ALTER TABLE system_settings ADD COLUMN attendance_recheck_seconds FLOAT NOT NULL DEFAULT 3.0",
         "face_roi_recheck_seconds": "ALTER TABLE system_settings ADD COLUMN face_roi_recheck_seconds FLOAT NOT NULL DEFAULT 0.25",
@@ -215,7 +215,7 @@ def _ensure_settings_columns() -> None:
             )
             conn.execute(
                 text(
-                    "UPDATE system_settings SET face_match_threshold = 0.42 "
+                    "UPDATE system_settings SET face_match_threshold = 0.35 "
                     "WHERE ABS(face_match_threshold - 0.34) < 0.001 OR ABS(face_match_threshold - 0.38) < 0.001"
                 )
             )
@@ -240,6 +240,16 @@ def _ensure_settings_columns() -> None:
                 )
             )
             conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v1_cpu_yolo11n_defaults')"))
+
+        if "v2_restore_face_match_thresh_035" not in applied_migrations:
+            # Restore overhead CCTV face match threshold from 0.42 back to 0.35 unless admin set another custom value
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET face_match_threshold = 0.35 "
+                    "WHERE ABS(face_match_threshold - 0.42) < 0.005"
+                )
+            )
+            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v2_restore_face_match_thresh_035')"))
 
         # Clean up any stale restaurant alerts in Office CCTV mode (skip during pytest fixtures testing legacy modes)
         if not os.environ.get("PYTEST_CURRENT_TEST") and "alert_events" in inspector.get_table_names():

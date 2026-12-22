@@ -48,7 +48,7 @@ class SystemSettingsBase(BaseModel):
     min_person_zone_overlap: float = Field(default=0.25, ge=0.05, le=0.85)
     enable_hires_call_fallback: bool = Field(default=True)
     attendance_enabled: bool = Field(default=True)
-    face_match_threshold: float = Field(default=0.42, ge=0.15, le=0.85)
+    face_match_threshold: float = Field(default=0.35, ge=0.15, le=0.85)
     attendance_exit_grace_seconds: float = Field(default=45.0, ge=5.0, le=3600.0)
     attendance_recheck_seconds: float = Field(default=3.0, ge=0.5, le=60.0)
     face_roi_recheck_seconds: float = Field(default=0.25, ge=0.05, le=5.0)

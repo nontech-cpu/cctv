@@ -465,3 +465,61 @@ def test_hsv_carryover_blocks_mismatched_person_and_fixed_304d_reid():
         )
     assert len(analyzer.last_overlay_persons) == 1
     assert analyzer.last_overlay_persons[0]["employee_name"] is None
+
+
+def test_botsort_xywh_encoder_consistency_and_no_self_contradiction():
+    """Verify BoT-SORT (cx,cy,w,h,idx) features match direct _AppearanceEncoder xywh calls and never wipe steady tracks."""
+    import torch
+    from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds
+
+    models_dir = VISION_DIR / "models"
+    analyzer = CameraZoneAnalyzer(camera_id=913, model_cache_dir=models_dir if models_dir.exists() else None)
+    th = DynamicThresholds()
+    assert abs(float(th.face_match_threshold) - 0.35) < 0.001
+
+    class _Boxes:
+        def __init__(self, tid_val):
+            self.xyxy = torch.tensor([[100.0, 60.0, 260.0, 340.0]], dtype=torch.float32)
+            self.conf = torch.tensor([0.88], dtype=torch.float32)
+            self.id = torch.tensor([tid_val], dtype=torch.float32)
+            self.cls = torch.tensor([0.0], dtype=torch.float32)
+
+        def __len__(self):
+            return 1
+
+    class _Kps:
+        def __init__(self):
+            arr = np.zeros((1, 17, 3), dtype=np.float32)
+            arr[0, 5] = [140.0, 140.0, 0.9]
+            arr[0, 6] = [220.0, 140.0, 0.9]
+            self.data = torch.tensor(arr, dtype=torch.float32)
+
+    class _Pose:
+        def __init__(self, tid_val):
+            self.boxes = _Boxes(tid_val)
+            self.keypoints = _Kps()
+            self.names = {0: "person"}
+            self.masks = None
+            self.orig_shape = (400, 400)
+
+    # Heterogeneous person crop (non-uniform colors + shirt bands) so OSNet & HSV depend tightly on crop alignment
+    rng = np.random.default_rng(7)
+    frame = rng.integers(140, 210, (400, 400, 3), dtype=np.uint8)
+    frame[70:140, 140:220] = (90, 130, 175)
+    frame[140:240, 110:250] = (180, 65, 35)
+    frame[240:335, 115:245] = (40, 50, 75)
+
+    seen_tids = []
+    for k in range(5):
+        analyzer.process_frame((400, 400), _Pose(1), None, th, now=200.0 + k * 0.25, frame_bgr=frame)
+        assert len(analyzer.last_overlay_persons) == 1, f"Track dropped at tick {k}!"
+        seen_tids.append(int(analyzer.last_overlay_persons[0]["tid"]))
+
+    assert len(set(seen_tids)) == 1, f"Steady track ID drifted/wiped across ticks: {seen_tids}"
+    if analyzer.byte_tracker.tracker_backend == "botsort_reid":
+        st0 = analyzer.byte_tracker._ul_tracker.tracked_stracks[0]
+        direct_xywh = np.array([[180.0, 200.0, 160.0, 280.0]], dtype=np.float32)
+        f_direct = analyzer.byte_tracker._encoder(frame, direct_xywh)[0]
+        assert f_direct is not None and st0.curr_feat is not None
+        cos_agree = float(np.dot(f_direct, st0.curr_feat / np.linalg.norm(st0.curr_feat)))
+        assert cos_agree >= 0.99, f"BoT-SORT xywh feature drifted from encoder: {cos_agree:.4f}"

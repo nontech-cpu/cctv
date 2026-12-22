@@ -208,7 +208,7 @@ class VisionEngineService:
             min_person_zone_overlap=float(s.get("min_person_zone_overlap", 0.25)),
             enable_hires_call_fallback=bool(s.get("enable_hires_call_fallback", True)),
             attendance_enabled=bool(s.get("attendance_enabled", True)),
-            face_match_threshold=float(s.get("face_match_threshold", 0.42)),
+            face_match_threshold=float(s.get("face_match_threshold", 0.35)),
             attendance_exit_grace_seconds=float(s.get("attendance_exit_grace_seconds", 45.0)),
             attendance_recheck_seconds=float(s.get("attendance_recheck_seconds", 3.0)),
             face_roi_recheck_seconds=float(s.get("face_roi_recheck_seconds", 0.25)),

@@ -186,7 +186,7 @@ class DynamicThresholds:
     min_person_zone_overlap: float = 0.25
     enable_hires_call_fallback: bool = True
     attendance_enabled: bool = True
-    face_match_threshold: float = 0.34
+    face_match_threshold: float = 0.35
     attendance_exit_grace_seconds: float = 45.0
     attendance_recheck_seconds: float = 3.0
     face_roi_recheck_seconds: float = 0.25
@@ -803,7 +803,8 @@ class _ByteTrackWrapper:
             and (self._ul_tracker.tracked_stracks or self._ul_tracker.lost_stracks)
         ):
             try:
-                det_feats = self._encoder(frame_bgr, adapter.xyxy)
+                # _AppearanceEncoder.__call__ expects [cx, cy, w, h] center boxes matching ultralytics parse_bboxes
+                det_feats = self._encoder(frame_bgr, adapter.xywh)
                 det_confs = adapter.conf
                 det_boxes = adapter.xyxy
                 def _is_contradicted(st: Any) -> bool:
@@ -824,7 +825,7 @@ class _ByteTrackWrapper:
                         cdist = 1.0 - float(np.dot(df, sf_norm))
                         if cdist < 0.35:
                             return False
-                        if float(det_confs[di]) >= 0.60 and iou_v >= 0.75 and cdist >= cos_cut:
+                        if float(det_confs[di]) >= 0.60 and iou_v >= 0.80 and cdist >= cos_cut:
                             best_iou_hit = True
                     return best_iou_hit
                 self._ul_tracker.tracked_stracks = [t for t in self._ul_tracker.tracked_stracks if not _is_contradicted(t)]

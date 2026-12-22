@@ -360,3 +360,13 @@ def test_db_restart_preserves_user_model_and_desk_occupied_exit_grace(tmp_path: 
     )
     db.refresh(log)
     assert log.is_currently_present is False
+
+    # 3. Verify default face_match_threshold=0.35 and custom edits stay preserved across init_db()
+    assert abs(float(SystemSettings.face_match_threshold.default.arg) - 0.35) < 0.005
+    db.refresh(settings)
+    assert abs(float(settings.face_match_threshold) - 0.35) < 0.005
+    settings.face_match_threshold = 0.39
+    db.commit()
+    init_db()
+    db.refresh(settings)
+    assert abs(float(settings.face_match_threshold) - 0.39) < 0.001
