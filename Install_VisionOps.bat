@@ -83,7 +83,7 @@ if errorlevel 1 (
     echo [Warn] Some models had a download hiccup; they will retry automatically at runtime.
 )
 
-echo [5/6] Configuring Windows Firewall (port 8000), Anti-Sleep Power Policy & Desktop Shortcut...
+echo [5/6] Configuring Windows Firewall (port 8000), Anti-Sleep Power Policy ^& Desktop Shortcuts...
 powercfg /change standby-timeout-ac 0 >nul 2>&1
 powercfg /change hibernate-timeout-ac 0 >nul 2>&1
 powercfg /setacvalueindex SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1 12bbebe6-58d6-4636-95bb-3217ef867c1a 0 >nul 2>&1
@@ -101,7 +101,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$lnk.WorkingDirectory = '%~dp0'; " ^
   "$lnk.WindowStyle = 1; " ^
   "$lnk.Description = 'Launch VisionOps AI CCTV Monitoring & Attendance'; " ^
-  "$lnk.Save()" >nul 2>&1
+  "$lnk.Save(); " ^
+  "if (Test-Path '%~dp0update_office_pc.bat') { " ^
+  "  $ulnk = $ws.CreateShortcut((Join-Path $desktop 'Update VisionOps.lnk')); " ^
+  "  $ulnk.TargetPath = '%~dp0update_office_pc.bat'; " ^
+  "  $ulnk.WorkingDirectory = '%~dp0'; " ^
+  "  $ulnk.WindowStyle = 1; " ^
+  "  $ulnk.Description = 'One-Click Update VisionOps CCTV AI from GitHub & Restart'; " ^
+  "  $ulnk.Save(); " ^
+  "}" >nul 2>&1
 
 echo.
 echo ============================================================

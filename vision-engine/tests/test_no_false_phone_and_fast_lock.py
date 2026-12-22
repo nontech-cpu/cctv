@@ -352,3 +352,54 @@ def test_workstation_chin_rest_and_stationary_desk_phone_never_trigger_on_phone(
         stationary_po, tracked, [(0.30, 0.55, 0.45, 0.72)], frame_w=fw, frame_h=fh
     )
     assert 1 not in by_tid, f"Stationary flat desk phone falsely matched resting person: {resolved}"
+
+
+def test_side_or_lap_phone_beside_open_laptop_triggers_on_phone():
+    """Looking down/sideways at a phone held in lap/beside open laptop MUST prioritize ROI & classify On Phone."""
+    from app.tracker_logic import CameraZoneAnalyzer
+
+    clf = ActionSequenceClassifier()
+    # Pari-like sitting beside open laptop: nose pitched down/away toward hands on right/lap side
+    kp_lap = np.zeros((17, 3), dtype=np.float32)
+    kp_lap[0] = [0.53, 0.27, 0.92]  # looking down & turned slightly right away from laptop at left
+    kp_lap[1:5] = [[0.51, 0.21, 0.85], [0.55, 0.21, 0.85], [0.46, 0.17, 0.85], [0.52, 0.17, 0.85]]
+    kp_lap[5:9] = [[0.42, 0.34, 0.95], [0.58, 0.34, 0.95], [0.41, 0.49, 0.90], [0.59, 0.51, 0.90]]
+    kp_lap[9] = [0.46, 0.54, 0.90]   # left hand near keyboard edge
+    kp_lap[10] = [0.59, 0.59, 0.90]  # right wrist holding phone lower beside/below laptop chest plane (> 0.55*torso)
+    kp_lap[11:13] = [[0.44, 0.65, 0.90], [0.56, 0.65, 0.90]]
+    laptop_boxes = [(0.38, 0.44, 0.51, 0.58)]
+
+    # 1. Even with one hand near keyboard, gaze_off_laptop flags needs_phone_roi_scan=True (never blind On Phone!)
+    seq_no_box = np.stack([kp_lap, kp_lap], axis=0)
+    ev_scan = clf.classify_sequence(seq_no_box, laptop_boxes_norm=laptop_boxes, ignore_standing_veto=True)
+    assert ev_scan.needs_phone_roi_scan is True
+    assert ev_scan.active_phone_use is False
+
+    # 2. When wrist-ROI detects a steady sideways phone beside right hand/lap, workstation filter must NOT drop it
+    lap_phone = [(0.57, 0.57, 0.63, 0.63)]
+    ev_hit = clf.classify_sequence(
+        seq_no_box,
+        laptop_boxes_norm=laptop_boxes,
+        phone_boxes_norm=lap_phone,
+        phone_in_hand_conf=0.38,
+        ignore_standing_veto=True,
+    )
+    assert ev_hit.active_phone_use is True
+    assert ev_hit.activity_tag == "On Phone"
+
+    # 3. Verify stationary thumb-scrolling hand-held phone (from_wrist_roi=True) outside workstation matches palm
+    an = CameraZoneAnalyzer(camera_id=956)
+    fw, fh = 640, 360
+    tracked = [(2, np.array([280.0, 90.0, 410.0, 330.0], dtype=np.float32), kp_lap * np.array([fw, fh, 1.0], dtype=np.float32))]
+    steady_lap_po = [{
+        "category": "phone",
+        "label": "phone",
+        "conf": 0.34,
+        "bbox_norm": (0.575, 0.575, 0.625, 0.635),
+        "stationary_on_desk": True,
+        "from_wrist_roi": True,
+    }]
+    _, by_tid2 = an._resolve_phones_in_hand_vs_desk(
+        steady_lap_po, tracked, laptop_boxes_norm=laptop_boxes, frame_w=fw, frame_h=fh
+    )
+    assert 2 in by_tid2, "Steady hand-held sideways/lap phone from wrist ROI should attach to owner"

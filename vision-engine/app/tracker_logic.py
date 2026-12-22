@@ -578,8 +578,18 @@ def _build_appearance_botsort_class():
             )
             norm_center_dist = np.hypot(t_cx - d_cx, t_cy - d_cy) / scale
 
+            # Stand-up transition continuity: sitting -> standing doubles bbox height & adds leg pixels;
+            # relax appearance gate slightly ONLY for X-aligned vertical expansions (never side crossings).
+            h_t = np.maximum(1.0, t_boxes[:, 3:4])
+            h_d = np.maximum(1.0, d_boxes[None, :, 3])
+            stand_trans = (
+                (np.abs(t_cx - d_cx) <= 0.35 * scale)
+                & ((h_d >= 1.35 * h_t) | (h_t >= 1.35 * h_d))
+            )
+            eff_max_cos = np.where(stand_trans, min(0.58, self.max_cos_dist + 0.10), self.max_cos_dist)
+
             # Plausible pairs: combine motion IoU + appearance cosine distance
-            plausible = valid_mask & (cos_dist <= self.max_cos_dist)
+            plausible = valid_mask & (cos_dist <= eff_max_cos)
             fused = 0.45 * base_dists + 0.55 * cos_dist
             out = np.where(plausible, fused, out)
 
@@ -605,7 +615,7 @@ def _build_appearance_botsort_class():
             out = np.where(rescue, np.minimum(out, rescue_cost), out)
 
             # Hard Anti-Swap Gate: strongly mismatched appearance NEVER steals a track even at 100% IoU
-            mismatch = valid_mask & (cos_dist > self.max_cos_dist)
+            mismatch = valid_mask & (cos_dist > eff_max_cos)
             out = np.where(mismatch, 1.0, out)
             return out
 
@@ -1647,8 +1657,12 @@ class CameraZoneAnalyzer:
                 # a raised forearm (or while typing) must ONLY count as in-hand if a raw wrist directly sits on it.
                 is_flat_desk_phone = bool(is_stationary_desk and (ws_typing or not pg["has_raised_forearm"]))
                 if is_flat_desk_phone:
-                    pad_x = min(0.008, max(0.004, eff_sh * 0.08))
-                    pad_y = min(0.010, max(0.005, eff_th * 0.08))
+                    if from_wrist_roi and not pg["at_workstation"]:
+                        pad_x = min(0.024, max(0.008, eff_sh * 0.20))
+                        pad_y = min(0.028, max(0.010, eff_th * 0.18))
+                    else:
+                        pad_x = min(0.008, max(0.004, eff_sh * 0.08))
+                        pad_y = min(0.010, max(0.005, eff_th * 0.08))
                 elif ws_typing and not from_wrist_roi and not pg["has_raised_forearm"]:
                     pad_x = min(0.022, max(0.010, eff_sh * 0.18))
                     pad_y = min(0.026, max(0.012, eff_th * 0.16))
@@ -1663,13 +1677,13 @@ class CameraZoneAnalyzer:
                         continue
 
                 matched_dist: Optional[float] = None
-                pts_src = pg["raw_wrists"] if is_flat_desk_phone else pg["hands"]
+                pts_src = pg["raw_wrists"] if (is_flat_desk_phone and (pg["at_workstation"] or not from_wrist_roi)) else pg["hands"]
                 p_conf_val = float(po.get("conf", 0.0))
                 # Allow cupped-hand phone boxes down to 0.26 and wrist-ROI crops down to 0.15
                 # (weak <0.30 boxes are gated downstream by 2-of-3 frame temporal tracklet voting).
                 if p_conf_val < (0.15 if from_wrist_roi else 0.18):
                     continue
-                if is_flat_desk_phone and not pg["both_wrists_close"] and p_conf_val < 0.30:
+                if is_flat_desk_phone and not pg["both_wrists_close"] and p_conf_val < (0.24 if (from_wrist_roi and not pg["at_workstation"]) else 0.30):
                     continue
                 if not from_wrist_roi and not pg["both_wrists_close"] and p_conf_val < 0.32:
                     continue

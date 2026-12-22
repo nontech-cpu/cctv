@@ -476,7 +476,7 @@ class AdaptiveModelManager:
         per-person wrist crops never stall CPU inference or lock real-time tracking.
         """
         obj_name = self._normalize_object_model_name(model_name)
-        roi_name = "yolo11s" if obj_name.startswith("rfdetr-") else obj_name
+        roi_name = "yolo11s" if (obj_name.startswith("rfdetr-") or obj_name == "yolo11n") else obj_name
         key = (roi_name, int(imgsz))
         cached = self._phone_roi_models.get(key)
         if cached is not None:

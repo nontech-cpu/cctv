@@ -8,6 +8,8 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import shutil
+import subprocess
 import sys
 import time
 from base64 import b64decode
@@ -444,6 +446,109 @@ except ImportError:
 @app.get("/health")
 def health_check():
     return {"status": "ok", "timestamp": utcnow().isoformat()}
+
+
+def _find_git_executable() -> Optional[str]:
+    found = shutil.which("git")
+    if found:
+        return found
+    for cand in (
+        r"C:\Program Files\Git\cmd\git.exe",
+        os.path.expandvars(r"%LocalAppData%\Programs\Git\cmd\git.exe"),
+    ):
+        if cand and os.path.exists(cand):
+            return cand
+    return None
+
+
+@app.get("/api/system/update-status")
+def get_system_update_status(fetch: bool = True):
+    """Check whether newer commits are available on origin/main for 1-click Office PC updates."""
+    repo_root = Path(__file__).resolve().parents[2]
+    updater_exists = (repo_root / "update_office_pc.bat").exists()
+    git_dir_exists = (repo_root / ".git").exists()
+    git_exe = _find_git_executable()
+    if not git_exe or not git_dir_exists:
+        return {
+            "supported": updater_exists and git_dir_exists and bool(git_exe),
+            "git_found": bool(git_exe),
+            "current_commit": "",
+            "remote_commit": "",
+            "behind_count": 0,
+            "update_available": False,
+            "dirty": False,
+            "error": "Git repository or git executable not configured on this PC.",
+        }
+
+    def _run_git(*args: str, timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [git_exe, *args],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+
+    cur_res = _run_git("rev-parse", "--short", "HEAD")
+    cur_sha = cur_res.stdout.strip() if cur_res.returncode == 0 else ""
+    st_res = _run_git("status", "--porcelain", "--untracked-files=no")
+    dirty = bool(st_res.returncode == 0 and st_res.stdout.strip())
+    err_msg = ""
+    if fetch:
+        try:
+            f_res = _run_git("fetch", "origin", "main", "--quiet", timeout=6.0)
+            if f_res.returncode != 0:
+                err_msg = (f_res.stderr or f_res.stdout or "git fetch failed").strip()[:160]
+        except subprocess.TimeoutExpired:
+            err_msg = "GitHub check timed out (check internet)"
+    rem_res = _run_git("rev-parse", "--short", "origin/main")
+    rem_sha = rem_res.stdout.strip() if rem_res.returncode == 0 else ""
+    cnt_res = _run_git("rev-list", "--count", "HEAD..origin/main")
+    behind_count = int(cnt_res.stdout.strip()) if (cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit()) else 0
+    return {
+        "supported": updater_exists,
+        "git_found": True,
+        "current_commit": cur_sha,
+        "remote_commit": rem_sha,
+        "behind_count": behind_count,
+        "update_available": behind_count > 0 or (bool(cur_sha and rem_sha) and cur_sha != rem_sha),
+        "dirty": dirty,
+        "error": err_msg,
+    }
+
+
+@app.post("/api/system/update-now")
+def trigger_system_update():
+    """Launch update_office_pc.bat --silent detached so Office PC updates & restarts in 1 click."""
+    repo_root = Path(__file__).resolve().parents[2]
+    updater = repo_root / "update_office_pc.bat"
+    if not updater.exists():
+        raise HTTPException(status_code=404, detail="update_office_pc.bat not found on server")
+    logs_dir = repo_root / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = logs_dir / "update.log"
+    creation_flags = 0
+    if os.name == "nt":
+        creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        )
+    cmd = ["cmd.exe", "/c", str(updater), "--silent"] if os.name == "nt" else ["sh", "-c", "echo unsupported"]
+    with open(log_path, "ab") as log_f:
+        subprocess.Popen(
+            cmd,
+            cwd=str(repo_root),
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            close_fds=True,
+            creationflags=creation_flags,
+            start_new_session=(os.name != "nt"),
+        )
+    return {
+        "status": "updating",
+        "message": "Downloading latest VisionOps update from GitHub and restarting server...",
+    }
 
 
 @app.get("/api/license/status")

@@ -9,9 +9,11 @@ if /I "%~1"=="--worker-vision" goto :WORKER_VISION
 set "_MODE_DEV=0"
 set "_NO_BROWSER=0"
 set "_AUTOSTART=0"
+set "_NO_UPDATE=0"
 for %%A in (%*) do (
     if /I "%%~A"=="--dev" set "_MODE_DEV=1"
     if /I "%%~A"=="--no-browser" set "_NO_BROWSER=1"
+    if /I "%%~A"=="--no-update" set "_NO_UPDATE=1"
     if /I "%%~A"=="--autostart" (
         set "_AUTOSTART=1"
         set "_NO_BROWSER=1"
@@ -39,8 +41,57 @@ if not exist ".env" (
 powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }" >nul 2>&1
 if %errorlevel%==0 (
     echo [Info] VisionOps Backend is already running on port 8000!
-    echo [Info] Close existing VisionOps windows first if you want to restart.
+    echo [Info] To update from GitHub ^& restart, click 'Update VisionOps' ^(update_office_pc.bat^).
+    if "%_NO_BROWSER%"=="0" (
+        if exist "frontend\dist\index.html" if "%_MODE_DEV%"=="0" (
+            start "" "http://localhost:8000"
+        ) else (
+            start "" "http://localhost:5173"
+        )
+    )
     goto :SHOW_URLS
+)
+
+:: Automatic 1-click GitHub sync on clean Office PCs (6s offline-safe timeout, skips if local edits exist)
+if "%_NO_UPDATE%"=="0" if exist ".git" (
+    set "_AUTO_GIT="
+    where git.exe >nul 2>&1 && for /f "delims=" %%G in ('where git.exe 2^>nul') do if not defined _AUTO_GIT set "_AUTO_GIT=%%~G"
+    if not defined _AUTO_GIT if exist "%ProgramFiles%\Git\cmd\git.exe" set "_AUTO_GIT=%ProgramFiles%\Git\cmd\git.exe"
+    if not defined _AUTO_GIT if exist "%LocalAppData%\Programs\Git\cmd\git.exe" set "_AUTO_GIT=%LocalAppData%\Programs\Git\cmd\git.exe"
+    if defined _AUTO_GIT (
+        "!_AUTO_GIT!" diff --quiet >nul 2>&1
+        if !errorlevel!==0 (
+            "!_AUTO_GIT!" diff --cached --quiet >nul 2>&1
+            if !errorlevel!==0 (
+                echo [Update] Checking GitHub for latest VisionOps updates...
+                powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+                  "$p = Start-Process -FilePath '!_AUTO_GIT!' -ArgumentList 'fetch','origin','main','--quiet' -NoNewWindow -PassThru; " ^
+                  "if (-not $p.WaitForExit(6000)) { try { $p.Kill() } catch {}; exit 2 }; exit $p.ExitCode" >nul 2>&1
+                if !errorlevel!==0 (
+                    set "_CUR_SHA="
+                    set "_REM_SHA="
+                    for /f "delims=" %%H in ('"!_AUTO_GIT!" rev-parse HEAD 2^>nul') do set "_CUR_SHA=%%H"
+                    for /f "delims=" %%R in ('"!_AUTO_GIT!" rev-parse origin/main 2^>nul') do set "_REM_SHA=%%R"
+                    if defined _CUR_SHA if defined _REM_SHA if /I not "!_CUR_SHA!"=="!_REM_SHA!" (
+                        echo [Update] New code found ^(!_REM_SHA:~0,7!^) - pulling automatically...
+                        "!_AUTO_GIT!" pull --ff-only origin main >nul 2>&1
+                        if !errorlevel!==0 (
+                            if exist ".venv\Scripts\python.exe" (
+                                for /f "delims=" %%F in ('"!_AUTO_GIT!" diff --name-only "!_CUR_SHA!" HEAD 2^>nul') do (
+                                    echo %%F | findstr /I "requirements.txt" >nul && (
+                                        echo [Update] Syncing updated Python dependencies...
+                                        ".venv\Scripts\python.exe" -m pip install -r backend\requirements.txt -r vision-engine\requirements.txt --quiet
+                                    )
+                                )
+                            )
+                            echo [Update] Reloading updated launcher...
+                            endlocal & "%~f0" --no-update %*
+                        )
+                    )
+                )
+            )
+        )
+    )
 )
 
 call "%~dp0ensure_runtime.bat"

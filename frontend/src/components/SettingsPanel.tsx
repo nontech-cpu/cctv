@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Plus, Save, Send, Trash2, Video } from "lucide-react";
-import { api } from "../api";
+import { Plus, RefreshCw, Save, Send, Trash2, Video } from "lucide-react";
+import { api, API_BASE_URL } from "../api";
 import type { Camera, HardwareTelemetry, SystemSettings } from "../types";
 
 interface Props {
@@ -24,10 +24,70 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
   const [detectingTelegram, setDetectingTelegram] = useState(false);
   const [previewingShift, setPreviewingShift] = useState(false);
   const [telegramTestStatus, setTelegramTestStatus] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<{
+    supported: boolean;
+    current_commit: string;
+    remote_commit: string;
+    behind_count: number;
+    update_available: boolean;
+    dirty: boolean;
+    error: string;
+  } | null>(null);
+  const [updateBanner, setUpdateBanner] = useState<string | null>(null);
 
   useEffect(() => {
     void api.getSettings().then(setForm).catch(() => {});
+    void api.getUpdateStatus(false).then(setUpdateInfo).catch(() => {});
   }, []);
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateBanner(null);
+    try {
+      const info = await api.getUpdateStatus(true);
+      setUpdateInfo(info);
+      if (info.error) {
+        setUpdateBanner(info.error);
+      } else if (info.update_available) {
+        setUpdateBanner(`Update ready (${info.current_commit || "?"} -> ${info.remote_commit || "latest"}, ${info.behind_count} commit(s)).`);
+      } else {
+        setUpdateBanner(`Already up to date (${info.current_commit || "latest"}).`);
+      }
+    } catch (err) {
+      setUpdateBanner(err instanceof Error ? err.message : "Could not check for updates");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    setApplyingUpdate(true);
+    setUpdateBanner("Downloading latest VisionOps update & restarting server (15-30s)...");
+    try {
+      await api.triggerSystemUpdate();
+      for (let i = 0; i < 45; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        if (i >= 2) {
+          try {
+            const res = await fetch(`${API_BASE_URL}/health`, { cache: "no-store" });
+            if (res.ok) {
+              window.location.reload();
+              return;
+            }
+          } catch {
+            // server is restarting
+          }
+        }
+      }
+      setUpdateBanner("Update triggered. Refresh this page once the Office Server window finishes restarting.");
+    } catch (err) {
+      setUpdateBanner(err instanceof Error ? err.message : "Update trigger failed");
+    } finally {
+      setApplyingUpdate(false);
+    }
+  };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1306,8 +1366,51 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
           )}
         </form>
 
-        {/* Camera Source Management */}
+        {/* Camera Source & 1-Click Update */}
         <div className="space-y-5">
+          <div className="space-y-3 rounded-xl border border-indigo-500/30 bg-slate-900 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+                  <RefreshCw className={`h-4 w-4 text-indigo-400 ${applyingUpdate ? "animate-spin" : ""}`} />
+                  One-Click Software Update (GitHub)
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Pull latest AI accuracy fixes without opening Command Prompt (keeps DB &amp; photos)
+                </p>
+              </div>
+              {updateInfo?.current_commit && (
+                <span className="rounded bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                  Build {updateInfo.current_commit}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={checkingUpdate || applyingUpdate}
+                onClick={() => void handleCheckUpdate()}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+              >
+                {checkingUpdate ? "Checking..." : "Check for Updates"}
+              </button>
+              <button
+                type="button"
+                disabled={applyingUpdate || checkingUpdate || (updateInfo !== null && !updateInfo.supported)}
+                onClick={() => void handleApplyUpdate()}
+                className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${applyingUpdate ? "animate-spin" : ""}`} />
+                {applyingUpdate ? "Updating & Restarting..." : "Update & Restart VisionOps"}
+              </button>
+            </div>
+            {updateBanner && (
+              <div className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-200">
+                {updateBanner}
+              </div>
+            )}
+          </div>
+
           <form
             onSubmit={(e) => void handleAddCamera(e)}
             className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-5"

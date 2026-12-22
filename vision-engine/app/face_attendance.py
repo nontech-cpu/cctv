@@ -418,33 +418,7 @@ class _DeepBodyReID:
         nx1, ny1, nx2, ny2 = bbox_norm
         bw = max(0.02, nx2 - nx1)
         bh = max(0.02, ny2 - ny1)
-        upper_box = (nx1, ny1, nx2, min(ny2, ny1 + 0.62 * bh))
-        # When pose shoulders are visible, crop tightly around the human torso to avoid chair-backrest contamination
-        if kps_norm is not None and len(kps_norm) >= 13:
-            sh_pts = [
-                (float(kps_norm[i][0]), float(kps_norm[i][1]))
-                for i in (5, 6)
-                if float(kps_norm[i][2]) >= 0.25
-            ]
-            if len(sh_pts) == 2:
-                hip_pts = [
-                    (float(kps_norm[i][0]), float(kps_norm[i][1]))
-                    for i in (11, 12)
-                    if float(kps_norm[i][2]) >= 0.25
-                ]
-                sx_min = min(p[0] for p in sh_pts)
-                sx_max = max(p[0] for p in sh_pts)
-                sy_min = min(p[1] for p in sh_pts)
-                sh_span = max(0.025, sx_max - sx_min, bw * 0.35)
-                tx1 = max(nx1, sx_min - 0.22 * sh_span)
-                tx2 = min(nx2, sx_max + 0.22 * sh_span)
-                ty1 = max(ny1, sy_min - 0.18 * sh_span)
-                if hip_pts:
-                    ty2 = min(ny2, max(p[1] for p in hip_pts) + 0.10 * bh)
-                else:
-                    ty2 = min(ny2, sy_min + 0.52 * bh)
-                if (tx2 - tx1) >= 0.02 and (ty2 - ty1) >= 0.03:
-                    upper_box = (tx1, ty1, tx2, ty2)
+        upper_box = _torso_box_from_kps(bbox_norm, kps_norm) or (nx1, ny1, nx2, min(ny2, ny1 + 0.62 * bh))
         v_upper = self._extract_crop(raw_frame_bgr, upper_box, rw, rh)
         if v_upper is not None:
             vecs.append(v_upper)
@@ -490,8 +464,46 @@ def _get_shared_reid_extractor(model_cache_dir: Path) -> Optional[_DeepBodyReID]
             return None
 
 
+def _torso_box_from_kps(
+    bbox_norm: tuple[float, float, float, float],
+    kps_norm: Any,
+) -> Optional[tuple[float, float, float, float]]:
+    """Return a pose-tight normalized (x1, y1, x2, y2) upper-torso box strictly around shoulders..hips."""
+    if kps_norm is None or len(kps_norm) < 13:
+        return None
+    sh_pts = [
+        (float(kps_norm[i][0]), float(kps_norm[i][1]))
+        for i in (5, 6)
+        if float(kps_norm[i][2]) >= 0.25
+    ]
+    if len(sh_pts) != 2:
+        return None
+    nx1, ny1, nx2, ny2 = bbox_norm
+    bw = max(0.02, nx2 - nx1)
+    bh = max(0.02, ny2 - ny1)
+    hip_pts = [
+        (float(kps_norm[i][0]), float(kps_norm[i][1]))
+        for i in (11, 12)
+        if float(kps_norm[i][2]) >= 0.25
+    ]
+    sx_min = min(p[0] for p in sh_pts)
+    sx_max = max(p[0] for p in sh_pts)
+    sy_min = min(p[1] for p in sh_pts)
+    sh_span = max(0.025, sx_max - sx_min, bw * 0.35)
+    tx1 = max(nx1, sx_min - 0.22 * sh_span)
+    tx2 = min(nx2, sx_max + 0.22 * sh_span)
+    ty1 = max(ny1, sy_min - 0.18 * sh_span)
+    if hip_pts:
+        ty2 = min(ny2, max(p[1] for p in hip_pts) + 0.10 * bh)
+    else:
+        ty2 = min(ny2, sy_min + 0.52 * bh)
+    if (tx2 - tx1) >= 0.02 and (ty2 - ty1) >= 0.03:
+        return (tx1, ty1, tx2, ty2)
+    return None
+
+
 def _is_back_turned_pose(kps_norm: Any) -> bool:
-    """Return True ONLY when person faces 180° away (never block sharp side profiles with a visible ear)."""
+    """Return True when person faces away (~150-180°) without visible face landmarks."""
     if kps_norm is None or len(kps_norm) < 7:
         return False
     shoulders_ok = float(kps_norm[5][2]) >= 0.25 or float(kps_norm[6][2]) >= 0.25
@@ -500,7 +512,7 @@ def _is_back_turned_pose(kps_norm: Any) -> bool:
     nose_vis = float(kps_norm[0][2])
     eyes_vis = max(float(kps_norm[1][2]), float(kps_norm[2][2]))
     ears_vis = max(float(kps_norm[3][2]), float(kps_norm[4][2]))
-    return nose_vis < 0.12 and eyes_vis < 0.12 and ears_vis <= 0.20
+    return nose_vis < 0.16 and eyes_vis < 0.16 and ears_vis <= 0.25
 
 
 def _has_valid_human_pose(kps_norm: Any) -> bool:
@@ -1308,7 +1320,14 @@ class FaceAttendanceMatcher:
         head_map = head_norms or {}
         bbox_map = {tid: bbox_norm for tid, bbox_norm in tracked_norms}
         back_turned_tids = {tid for tid, kp in kps_map.items() if _is_back_turned_pose(kp)}
+        torso_boxes = {
+            tid: tb
+            for tid, bbox_norm in tracked_norms
+            for tb in (_torso_box_from_kps(bbox_norm, kps_map.get(tid)),)
+            if tb is not None
+        }
         overlapping_tids: set[int] = set()
+        torso_overlapping_tids: set[int] = set()
         reid_blocked_tids: set[int] = set()
         for idx_a, (tid_a, box_a) in enumerate(tracked_norms):
             for idx_b in range(idx_a + 1, len(tracked_norms)):
@@ -1317,12 +1336,25 @@ class FaceAttendanceMatcher:
                 if ov_iou >= 0.05:
                     overlapping_tids.add(tid_a)
                     overlapping_tids.add(tid_b)
-                # Allow Re-ID / Stitcher matching when a back-turned walker's corner grazes a chair/neighbor (<0.22 IoU),
-                # while keeping gallery sample recording strictly blocked above 0.05 IoU.
+                ta = torso_boxes.get(tid_a)
+                tb = torso_boxes.get(tid_b)
+                if ta is not None and tb is not None:
+                    torso_ov = _bbox_norm_iou(ta, tb)
+                elif ta is not None:
+                    torso_ov = _bbox_norm_iou(ta, box_b)
+                elif tb is not None:
+                    torso_ov = _bbox_norm_iou(box_a, tb)
+                else:
+                    torso_ov = ov_iou
+                if torso_ov >= 0.12 or (ov_iou >= 0.25):
+                    torso_overlapping_tids.add(tid_a)
+                    torso_overlapping_tids.add(tid_b)
+                # Allow Re-ID / Stitcher matching when a back-turned person stands near/behind a shared table
+                # (<0.34 outer IoU and <0.18 inner torso IoU), while keeping strict outer blocking otherwise.
                 if ov_iou >= 0.14:
-                    if ov_iou >= 0.22 or tid_a not in back_turned_tids:
+                    if tid_a not in back_turned_tids or ov_iou >= 0.34 or torso_ov >= 0.18:
                         reid_blocked_tids.add(tid_a)
-                    if ov_iou >= 0.22 or tid_b not in back_turned_tids:
+                    if tid_b not in back_turned_tids or ov_iou >= 0.34 or torso_ov >= 0.18:
                         reid_blocked_tids.add(tid_b)
         track_to_face_ctx: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
 
@@ -2049,9 +2081,6 @@ class FaceAttendanceMatcher:
                 if (now - st.last_body_sample_at) < sample_cd:
                     continue
                 st.last_body_sample_at = now
-                bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
-                if bvecs:
-                    st.last_body_vecs = bvecs
                 if (
                     tid not in overlapping_tids
                     and st.strong_face_verified
@@ -2059,13 +2088,40 @@ class FaceAttendanceMatcher:
                     and not st.locked_by_anchor
                     and not st.locked_by_body_reid
                 ):
+                    bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
+                    if bvecs:
+                        st.last_body_vecs = bvecs
                     for bv in bvecs:
                         self._record_body_embedding(st.locked_emp_id, bv)
-                elif st.locked_by_body_reid and st.locked_emp_id in profiles and tid not in overlapping_tids:
+                elif (
+                    tid in overlapping_tids
+                    and tid not in torso_overlapping_tids
+                    and tid in torso_boxes
+                    and st.strong_face_verified
+                    and not st.locked_by_torso
+                    and not st.locked_by_anchor
+                    and not st.locked_by_body_reid
+                ):
+                    # Shared-table fix: outer bbox grazes a coworker, but pose-tight inner torso is unoccluded
+                    t_bvecs = self._body_reid.extract_dual(raw_frame_bgr, torso_boxes[tid], kps_norm=None)
+                    if t_bvecs:
+                        st.last_body_vecs = t_bvecs
+                    for bv in t_bvecs:
+                        self._record_body_embedding(st.locked_emp_id, bv)
+                elif st.locked_by_body_reid and st.locked_emp_id in profiles and tid not in reid_blocked_tids:
+                    q_box = torso_boxes[tid] if (tid in overlapping_tids and tid in torso_boxes) else bbox_norm
+                    q_kps = None if (tid in overlapping_tids and tid in torso_boxes) else kps_map.get(tid)
+                    bvecs = self._body_reid.extract_dual(raw_frame_bgr, q_box, kps_norm=q_kps)
+                    if bvecs:
+                        st.last_body_vecs = bvecs
                     prof_r = profiles[st.locked_emp_id]
                     if prof_r.body_embeddings and bvecs:
-                        if self._score_body_gallery_multi(bvecs, prof_r.body_embeddings) >= max(0.68, body_reid_threshold):
+                        if self._score_body_gallery_multi(bvecs, prof_r.body_embeddings) >= max(0.65, body_reid_threshold):
                             st.last_verified_at = now
+                else:
+                    bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
+                    if bvecs:
+                        st.last_body_vecs = bvecs
 
             # Zero-Flicker 1-Frame Track-Break Stitcher: bridges brief ByteTrack drops while facing down/back (#4 -> #334)
             if self._lost_verified_tracks:
@@ -2174,7 +2230,12 @@ class FaceAttendanceMatcher:
                     # Pose-Human Gate: never let 360 OSNet Re-ID lock an empty chair / non-human box without keypoints
                     if kps_norms is not None and not _has_valid_human_pose(kps_map.get(tid)):
                         continue
-                    bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
+                    is_back_tid = tid in back_turned_tids
+                    # If a back-turned standing person slightly grazes a seated coworker's bbox, query isolated inner torso
+                    if is_back_tid and tid in overlapping_tids and tid in torso_boxes and tid not in torso_overlapping_tids:
+                        bvecs = self._body_reid.extract_dual(raw_frame_bgr, torso_boxes[tid], kps_norm=None)
+                    else:
+                        bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
                     if not bvecs:
                         continue
                     b_scores: list[tuple[float, _EnrolledProfile]] = [
@@ -2194,8 +2255,7 @@ class FaceAttendanceMatcher:
                         if self._negative_body_embs
                         else 0.0
                     )
-                    is_back_tid = tid in back_turned_tids
-                    effective_reid_th = max(0.65 if is_back_tid else 0.74, float(body_reid_threshold))
+                    effective_reid_th = max(0.62 if is_back_tid else 0.72, float(body_reid_threshold))
                     effective_reid_margin = max(0.08 if is_back_tid else 0.10, float(body_reid_margin))
                     margin_ok = len(b_scores) < 2 or (best_b - second_b) >= effective_reid_margin
                     neg_ok = (not self._negative_body_embs) or ((best_b - neg_b) >= effective_reid_margin)
@@ -2203,9 +2263,9 @@ class FaceAttendanceMatcher:
                     track_tsig_reid = extract_pose_torso_signature(raw_frame_bgr, kps_map.get(tid)) if kps_map else None
                     if track_tsig_reid is not None and best_b_prof.torso_signatures:
                         t_sim_r = float(np.max(np.stack(best_b_prof.torso_signatures, axis=0) @ track_tsig_reid))
-                        torso_ok = t_sim_r >= (0.50 if is_back_tid else 0.45)
+                        torso_ok = (t_sim_r >= (0.40 if is_back_tid else 0.45)) or (is_back_tid and best_b >= 0.72)
                     elif is_back_tid and best_b_prof.torso_signatures:
-                        torso_ok = best_b >= 0.70
+                        torso_ok = best_b >= 0.68
                     if best_b >= effective_reid_th and margin_ok and neg_ok and torso_ok:
                         reid_proposals.append((best_b, tid, best_b_prof, neg_b))
                     else:
@@ -2226,11 +2286,12 @@ class FaceAttendanceMatcher:
                         st.body_reid_emp_id = best_b_prof.employee_id
                         st.body_reid_hits = 1
                     assigned_reid_tids.add(tid)
+                    is_back_tid_p = tid in back_turned_tids
                     # Instant 1-hit re-lock for already face-verified-today employees with clear margin (eliminates Person #N flash!)
                     req_reid_hits = (
                         1
-                        if (is_back_tid and best_b >= max(0.78, float(body_reid_threshold) + 0.08))
-                        else (2 if is_back_tid else 3)
+                        if (is_back_tid_p and best_b >= max(0.76, float(body_reid_threshold) + 0.08))
+                        else (2 if is_back_tid_p else 3)
                     )
                     if st.body_reid_hits >= req_reid_hits:
                         st.locked_emp_id = best_b_prof.employee_id

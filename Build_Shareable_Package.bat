@@ -49,6 +49,7 @@ for %%F in (
     Stop_VisionOps.bat
     Uninstall_VisionOps.bat
     start_office_server.bat
+    update_office_pc.bat
     ensure_runtime.bat
     setup_office_pc.bat
     setup_local_vlm.bat
@@ -71,7 +72,8 @@ echo    - Creates a Desktop shortcut "VisionOps CCTV AI"
 echo    - Opens the dashboard automatically at http://localhost:8000
 echo.
 echo Controls:
-echo    start_office_server.bat            ^(Start Dashboard ^& AI Engine^)
+echo    start_office_server.bat            ^(Start Dashboard ^& AI Engine — auto-checks updates^)
+echo    update_office_pc.bat               ^(1-Click GitHub Update ^& Restart, keeps DB^)
 echo    Stop_VisionOps.bat                 ^(Stop all VisionOps background tasks^)
 echo    Uninstall_VisionOps.bat            ^(Cleanly remove .venv, models, shortcuts ^& rules^)
 echo    Install_VisionOps.bat --skip-vlm   ^(Skip 338 MB CLIP activity cache, Pose + RF-DETR only^)

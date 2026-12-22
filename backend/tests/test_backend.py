@@ -662,3 +662,15 @@ def test_object_monitoring_settings_and_camera_monitor_summary_relay():
         assert mon["persons"][0]["name"] == "Parul"
 
 
+def test_system_update_status_endpoint():
+    """Verify /api/system/update-status reports repo commit & 1-click updater availability cleanly."""
+    with TestClient(app) as client:
+        res = client.get("/api/system/update-status?fetch=false")
+        assert res.status_code == 200
+        body = res.json()
+        assert "supported" in body
+        assert "update_available" in body
+        assert "current_commit" in body
+        assert isinstance(body["behind_count"], int)
+
+

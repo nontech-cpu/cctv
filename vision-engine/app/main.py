@@ -845,7 +845,6 @@ class VisionEngineService:
                                 bw_px = max(40.0, bx1_p - bx0_p)
                                 bh_px = max(40.0, by1_p - by0_p)
                                 w_pts_px: list[tuple[float, float]] = []
-                                # Focus tight ROI crop on raised ear/head wrist when wrists are far apart vertically (laptop + ear call)
                                 ear_pts_px: list[tuple[float, float]] = []
                                 if kpn and len(kpn) >= 11:
                                     sh_ys_c = [float(kpn[si][1]) * raw_h_f for si in (5, 6) if float(kpn[si][2]) >= 0.22]
@@ -860,23 +859,46 @@ class VisionEngineService:
                                                 ex_p = float(kpn[ei][0]) * raw_w_f
                                                 ey_p = float(kpn[ei][1]) * raw_h_f
                                                 target_list.append((wx_p + 0.35 * (wx_p - ex_p), wy_p + 0.35 * (wy_p - ey_p)))
-                                crop_anchor_pts = ear_pts_px if ear_pts_px else w_pts_px
-                                if crop_anchor_pts:
-                                    pad_px = max(46.0, min(96.0 if ear_pts_px else 115.0, 0.36 * max(bw_px, bh_px)))
-                                    cx0 = max(0, int(min(p[0] for p in crop_anchor_pts) - pad_px))
-                                    cy0 = max(0, int(min(p[1] for p in crop_anchor_pts) - pad_px))
-                                    cx1 = min(raw_w_f, int(max(p[0] for p in crop_anchor_pts) + pad_px))
-                                    cy1 = min(raw_h_f, int(max(p[1] for p in crop_anchor_pts) + pad_px))
+
+                                def _add_anchor_crop(anchor_pts: list[tuple[float, float]], max_pad_px: float, crop_prio: bool) -> None:
+                                    pad_px = max(46.0, min(max_pad_px, 0.36 * max(bw_px, bh_px)))
+                                    cx0 = max(0, int(min(p[0] for p in anchor_pts) - pad_px))
+                                    cy0 = max(0, int(min(p[1] for p in anchor_pts) - pad_px))
+                                    cx1 = min(raw_w_f, int(max(p[0] for p in anchor_pts) + pad_px))
+                                    cy1 = min(raw_h_f, int(max(p[1] for p in anchor_pts) + pad_px))
+                                    cw_c, ch_c = cx1 - cx0, cy1 - cy0
+                                    if cw_c >= 40 and ch_c >= 40:
+                                        up_sc = 2.0 if min(cw_c, ch_c) < 220 else 1.0
+                                        wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, crop_prio))
+
+                                # Never drop lower/lap wrist crops when the other hand rests near cheek/face!
+                                if ear_pts_px and w_pts_px:
+                                    _add_anchor_crop(ear_pts_px, 96.0, prio_m)
+                                    _add_anchor_crop(w_pts_px, 118.0, prio_m)
+                                elif ear_pts_px:
+                                    _add_anchor_crop(ear_pts_px, 96.0, prio_m)
+                                elif w_pts_px:
+                                    _add_anchor_crop(w_pts_px, 118.0, prio_m)
+                                elif prio_m:
+                                    # Priority suspect with occluded wrists (hidden behind laptop/lap): crop chest-to-lap rim
+                                    cx0 = max(0, int(bx0_p - 0.08 * bw_px))
+                                    cy0 = max(0, int(by0_p + 0.22 * bh_px))
+                                    cx1 = min(raw_w_f, int(bx1_p + 0.08 * bw_px))
+                                    cy1 = min(raw_h_f, int(by1_p + 0.08 * bh_px))
+                                    cw_c, ch_c = cx1 - cx0, cy1 - cy0
+                                    if cw_c >= 40 and ch_c >= 40:
+                                        up_sc = 2.0 if min(cw_c, ch_c) < 220 else 1.0
+                                        wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, True))
                                 else:
                                     pad_b = max(24.0, 0.16 * max(bw_px, bh_px))
                                     cx0 = max(0, int(bx0_p - pad_b))
                                     cy0 = max(0, int(by0_p - pad_b))
                                     cx1 = min(raw_w_f, int(bx1_p + pad_b))
                                     cy1 = min(raw_h_f, int(by1_p + pad_b * 0.6))
-                                cw_c, ch_c = cx1 - cx0, cy1 - cy0
-                                if cw_c >= 40 and ch_c >= 40:
-                                    up_sc = 2.0 if min(cw_c, ch_c) < 220 else 1.0
-                                    wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, prio_m))
+                                    cw_c, ch_c = cx1 - cx0, cy1 - cy0
+                                    if cw_c >= 40 and ch_c >= 40:
+                                        up_sc = 2.0 if min(cw_c, ch_c) < 220 else 1.0
+                                        wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, False))
                         raw_crops_data = []
                         for (cx0, cy0, cx1, cy1, up_sc, is_prio) in wrist_crops_spec:
                             c_raw = frame[cy0:cy1, cx0:cx1]
@@ -922,6 +944,7 @@ class VisionEngineService:
                                     )
                                     use_rfdetr_prio = str(mname).lower().startswith("rfdetr-")
                                     rf_prio_used = 0
+                                    tilted_rescue_used = False
                                     for cx0, cy0, up_sc, cimg, is_prio in wcrops:
                                         use_dm = bool(use_rfdetr_prio and is_prio and rf_prio_used < 2)
                                         if use_dm:
@@ -946,14 +969,16 @@ class VisionEngineService:
                                                     half=hf,
                                                     verbose=False,
                                                 )
+                                        inv_sc = 1.0 / max(1.0, float(up_sc))
+                                        found_in_crop = False
                                         if wr and wr[0].boxes is not None and len(wr[0].boxes) > 0:
                                             bxy = wr[0].boxes.xyxy.cpu().numpy()
                                             bcf = wr[0].boxes.conf.cpu().numpy()
                                             bcl = wr[0].boxes.cls.cpu().numpy().astype(int)
-                                            inv_sc = 1.0 / max(1.0, float(up_sc))
                                             for bp, cfv, clv in zip(bxy, bcf, bcl):
                                                 if clv != 67:
                                                     continue
+                                                found_in_crop = True
                                                 wrist_phones.append(
                                                     (
                                                         (cx0 + float(bp[0]) * inv_sc) / max(1, rw_full),
@@ -963,6 +988,60 @@ class VisionEngineService:
                                                         float(cfv),
                                                     )
                                                 )
+                                        # Tilted ±25° sideways/lap phone rescue (1 suspect crop/cycle on CPU)
+                                        if (not found_in_crop) and is_prio and (not tilted_rescue_used):
+                                            tilted_rescue_used = True
+                                            ch_r, cw_r = cimg.shape[:2]
+                                            angle_deg = 25.0 if (int(time.monotonic() * 2.0) % 2 == 0) else -25.0
+                                            rot_m = cv2.getRotationMatrix2D((cw_r * 0.5, ch_r * 0.5), angle_deg, 1.0)
+                                            rot_img = cv2.warpAffine(
+                                                cimg,
+                                                rot_m,
+                                                (cw_r, ch_r),
+                                                flags=cv2.INTER_LINEAR,
+                                                borderMode=cv2.BORDER_REPLICATE,
+                                            )
+                                            with self._obj_infer_lock:
+                                                wr_rot = roi_m.predict(
+                                                    rot_img,
+                                                    imgsz=320,
+                                                    conf=max(0.14, float(wconf)),
+                                                    classes=[67],
+                                                    device=dv,
+                                                    half=hf,
+                                                    verbose=False,
+                                                )
+                                            if wr_rot and wr_rot[0].boxes is not None and len(wr_rot[0].boxes) > 0:
+                                                inv_rot = cv2.invertAffineTransform(rot_m)
+                                                r_bxy = wr_rot[0].boxes.xyxy.cpu().numpy()
+                                                r_bcf = wr_rot[0].boxes.conf.cpu().numpy()
+                                                r_bcl = wr_rot[0].boxes.cls.cpu().numpy().astype(int)
+                                                for bp, cfv, clv in zip(r_bxy, r_bcf, r_bcl):
+                                                    if clv != 67:
+                                                        continue
+                                                    corners = np.array(
+                                                        [
+                                                            [float(bp[0]), float(bp[1]), 1.0],
+                                                            [float(bp[2]), float(bp[1]), 1.0],
+                                                            [float(bp[2]), float(bp[3]), 1.0],
+                                                            [float(bp[0]), float(bp[3]), 1.0],
+                                                        ],
+                                                        dtype=np.float32,
+                                                    )
+                                                    orig_pts = corners @ inv_rot.T
+                                                    ox1 = float(np.min(orig_pts[:, 0]))
+                                                    oy1 = float(np.min(orig_pts[:, 1]))
+                                                    ox2 = float(np.max(orig_pts[:, 0]))
+                                                    oy2 = float(np.max(orig_pts[:, 1]))
+                                                    wrist_phones.append(
+                                                        (
+                                                            max(0.0, (cx0 + ox1 * inv_sc) / max(1, rw_full)),
+                                                            max(0.0, (cy0 + oy1 * inv_sc) / max(1, rh_full)),
+                                                            min(1.0, (cx0 + ox2 * inv_sc) / max(1, rw_full)),
+                                                            min(1.0, (cy0 + oy2 * inv_sc) / max(1, rh_full)),
+                                                            float(cfv),
+                                                        )
+                                                    )
                                 except Exception as exc_w:
                                     logger.debug("Async wrist-ROI phone crop skipped: %s", exc_w)
                             return (
@@ -1366,19 +1445,44 @@ class VisionEngineService:
                         due_candidates.sort(key=lambda item: (item[0], item[1]))
                         _, _, target_tid, target_bbox, target_p = due_candidates[0]
                         is_clip_fast = str(thresholds.vlm_backend or "clip_fast").strip().lower() == "clip_fast"
-                        crop_rgb = (
-                            extract_person_context_crop(
+                        if is_clip_fast and bool(target_p.get("phone_scan_priority", False)) and (
+                            bool(target_p.get("laptop_attached", False))
+                            or bool(target_p.get("monitor_attached", False))
+                        ):
+                            # Hand/lap-focused CLIP crop: zooms into hands/lower-torso/lap so an open laptop cannot
+                            # dominate the 224x224 visual embedding during phone checks.
+                            tx0, ty0, tx1, ty1 = target_bbox
+                            th_b = max(0.06, ty1 - ty0)
+                            tw_b = max(0.04, tx1 - tx0)
+                            lap_crop_box = (
+                                max(0.0, tx0 - 0.05 * tw_b),
+                                min(0.92, ty0 + 0.24 * th_b),
+                                min(1.0, tx1 + 0.05 * tw_b),
+                                min(1.0, ty1 + 0.10 * th_b),
+                            )
+                            crop_rgb = extract_person_context_crop(
                                 frame,
-                                target_bbox,
+                                lap_crop_box,
                                 max_dim=384,
                                 spotlight=False,
-                                pad_x_ratio=0.06,
-                                pad_y_top=0.06,
-                                pad_y_bottom=0.08,
+                                pad_x_ratio=0.02,
+                                pad_y_top=0.02,
+                                pad_y_bottom=0.02,
                             )
-                            if is_clip_fast
-                            else extract_person_context_crop(frame, target_bbox, max_dim=512)
-                        )
+                        else:
+                            crop_rgb = (
+                                extract_person_context_crop(
+                                    frame,
+                                    target_bbox,
+                                    max_dim=384,
+                                    spotlight=False,
+                                    pad_x_ratio=0.06,
+                                    pad_y_top=0.06,
+                                    pad_y_bottom=0.08,
+                                )
+                                if is_clip_fast
+                                else extract_person_context_crop(frame, target_bbox, max_dim=512)
+                            )
                         if crop_rgb is not None:
                             cam_checked[target_tid] = now_proc
                             # Only pass neutral viewing angle — NEVER inject biased laptop_at_desk/phone_box hints!

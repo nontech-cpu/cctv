@@ -694,8 +694,6 @@ class ActionSequenceClassifier:
                 )
                 if inside_laptop and at_laptop_desk and not both_wrists_tight_cup:
                     continue
-                if at_any_workstation and not both_wrists_close and pcy > (sh_mid_y + 0.55 * eff_torso_h) and curr[w_idx, 1] > (sh_mid_y + 0.15 * eff_torso_h):
-                    continue
                 for chk_w in (w_idx, 9, 10):
                     if curr[chk_w, 2] >= conf_th:
                         wx, wy = float(curr[chk_w, 0]), float(curr[chk_w, 1])
@@ -841,13 +839,43 @@ class ActionSequenceClassifier:
             and (not desk_pts_list or desk_wrist_std < 0.0015)
         )
 
+        # Exam-proctoring / classroom gaze deviation: looking down or turning away from assigned laptop/monitor
+        # toward an off-screen wrist/lap area triggers priority phone ROI + focused hand-CLIP scan.
+        gaze_off_laptop = False
+        if screen_boxes and (looking_down or abs(head_dir_x) >= 0.008 or hands_cupped_in_front):
+            nearest_screen = min(
+                screen_boxes,
+                key=lambda sb: abs(((sb[0] + sb[2]) * 0.5) - sh_cx),
+            )
+            sc_cx = (nearest_screen[0] + nearest_screen[2]) * 0.5
+            turned_away_from_screen = (
+                abs(head_dir_x) >= 0.008
+                and abs(sc_cx - sh_cx) >= 0.03
+                and (head_dir_x * (sc_cx - sh_cx)) < 0.0
+            )
+            wrist_outside_screen = any(
+                curr[wi_g, 2] >= conf_th
+                and float(curr[wi_g, 1]) >= (sh_mid_y + 0.05 * eff_torso_h)
+                and not (
+                    (nearest_screen[0] - 0.025) <= float(curr[wi_g, 0]) <= (nearest_screen[2] + 0.025)
+                    and (nearest_screen[1] - 0.025) <= float(curr[wi_g, 1]) <= (nearest_screen[3] + 0.025)
+                )
+                for wi_g in (9, 10)
+            )
+            if (looking_down and (wrist_outside_screen or hands_cupped_in_front or not at_kb_mouse)) or (
+                turned_away_from_screen and wrist_outside_screen
+            ):
+                gaze_off_laptop = True
+
         needs_phone_roi_scan = bool(
             not is_waiter_call
             and not active_phone_use
             and (
                 hands_cupped_in_front
                 or strict_ear_call_raw
-                or (looking_down and not at_kb_mouse)
+                or monitor_occlusion_proxy
+                or gaze_off_laptop
+                or looking_down
             )
         )
         if is_waiter_call:

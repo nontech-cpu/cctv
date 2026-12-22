@@ -595,3 +595,100 @@ def test_back_turned_grazing_neighbor_reid_recovers_without_hijack(tmp_path):
         )
     assert out.get(28, {}).get("name") == "Devender", f"Back-turned track #28 stayed unnamed: {out}"
     assert out.get(1, {}).get("name") == "Anil"
+
+
+def test_shared_desk_torso_gallery_and_back_turned_standing_behind_coworker(tmp_path):
+    """Sitting at shared desk with outer IoU >= 0.08 still learns inner torso Re-ID & recovers when standing behind neighbor."""
+    from app.face_attendance import BODY_REID_DIM
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    rng = np.random.default_rng(77)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_sunil = _unit(rng.standard_normal(512))
+    v_coworker = _unit(rng.standard_normal(512))
+    matcher.reload_employees(
+        [
+            {"id": 21, "name": "Sunil", "role": "employee", "active": True, "face_embeddings": [v_sunil.tolist()]},
+            {"id": 22, "name": "Parul", "role": "employee", "active": True, "face_embeddings": [v_coworker.tolist()]},
+        ]
+    )
+    b_sunil_torso = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_parul = _unit(rng.standard_normal(BODY_REID_DIM))
+    matcher._profiles[22].body_embeddings = [b_parul]
+
+    # Build a query with cos=0.69 to Sunil's seated torso while standing with back turned behind Parul
+    ortho = _unit(rng.standard_normal(BODY_REID_DIM) - float(np.dot(b_sunil_torso, rng.standard_normal(BODY_REID_DIM))) * b_sunil_torso)
+    b_stand_back = _unit(0.69 * b_sunil_torso + 0.723 * ortho)
+
+    class _MockReID2:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            # When Sunil (#3) is seated (`bbox_norm[3] < 0.75`), return torso emb; when standing #143, return back emb
+            if bbox_norm[0] > 0.45 and bbox_norm[3] < 0.72:
+                return [b_sunil_torso]
+            if bbox_norm[0] > 0.45:
+                return [b_stand_back]
+            return [b_parul]
+
+    class _NoDet2:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReID2()
+    matcher._detector = _NoDet2()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+
+    # Frame 1: Parul (#1, left) & Sunil (#3, right) seated with outer bbox overlap (~0.10 IoU) but separated inner torsos
+    kp_parul = np.zeros((17, 3), dtype=np.float32)
+    kp_parul[0] = [0.30, 0.30, 0.90]
+    kp_parul[5:7] = [[0.24, 0.40, 0.90], [0.34, 0.40, 0.90]]
+    kp_parul[11:13] = [[0.25, 0.62, 0.90], [0.33, 0.62, 0.90]]
+
+    kp_sunil_seat = np.zeros((17, 3), dtype=np.float32)
+    kp_sunil_seat[0] = [0.60, 0.28, 0.90]
+    kp_sunil_seat[5:7] = [[0.55, 0.38, 0.90], [0.66, 0.38, 0.90]]
+    kp_sunil_seat[11:13] = [[0.56, 0.60, 0.90], [0.65, 0.60, 0.90]]
+
+    matcher._face_verified_today.add(21)
+    matcher._track_states[1] = _TrackIdentityState(
+        locked_emp_id=22, locked_name="Parul", locked_role="employee", locked_conf=0.82,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    matcher._track_states[3] = _TrackIdentityState(
+        locked_emp_id=21, locked_name="Sunil", locked_role="employee", locked_conf=0.84,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    # Outer boxes overlap ~0.11 (> 0.05 old cutoff!), inner torso boxes have 0.0 IoU
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(1, (0.20, 0.25, 0.52, 0.72)), (3, (0.46, 0.24, 0.72, 0.70))],
+        kps_norms={1: kp_parul, 3: kp_sunil_seat},
+        now=100.0,
+        enable_body_reid=True,
+    )
+    assert len(matcher._profiles[21].body_embeddings) >= 1, "Shared-desk overlap starved Sunil's inner-torso Re-ID gallery!"
+
+    # Frame 2-3: Sunil stands up as #143 with back turned behind Parul (outer IoU ~ 0.24 > old 0.22 cutoff, torso IoU = 0.0)
+    matcher._track_states.pop(3, None)
+    matcher._lost_verified_tracks.clear()
+    kp_sunil_stand_back = np.zeros((17, 3), dtype=np.float32)
+    kp_sunil_stand_back[0] = [0.62, 0.16, 0.04]
+    kp_sunil_stand_back[5:7] = [[0.56, 0.28, 0.92], [0.68, 0.28, 0.92]]
+    kp_sunil_stand_back[11:13] = [[0.57, 0.52, 0.88], [0.67, 0.52, 0.88]]
+    out = {}
+    for t_s in (103.0, 103.5):
+        out, _ = matcher.identify_tracks(
+            raw_frame_bgr=frame,
+            tracked_norms=[(1, (0.20, 0.25, 0.54, 0.82)), (143, (0.46, 0.14, 0.74, 0.86))],
+            kps_norms={1: kp_parul, 143: kp_sunil_stand_back},
+            now=t_s,
+            enable_body_reid=True,
+            body_reid_threshold=0.62,
+        )
+    assert out.get(143, {}).get("name") == "Sunil", f"Back-turned standing track #143 stayed unnamed: {out}"

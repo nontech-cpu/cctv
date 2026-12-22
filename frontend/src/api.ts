@@ -481,4 +481,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify(data),
     }),
+  getUpdateStatus: (fetchRemote = true) =>
+    request<{
+      supported: boolean;
+      git_found: boolean;
+      current_commit: string;
+      remote_commit: string;
+      behind_count: number;
+      update_available: boolean;
+      dirty: boolean;
+      error: string;
+    }>(`/api/system/update-status?fetch=${fetchRemote ? "true" : "false"}`),
+  triggerSystemUpdate: () =>
+    request<{ status: string; message: string }>("/api/system/update-now", {
+      method: "POST",
+    }),
 };
