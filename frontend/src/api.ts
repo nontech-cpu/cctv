@@ -5,6 +5,7 @@ import type {
   AutoDetectResponse,
   Camera,
   CameraMonitorSummary,
+  DetectedLiveFacesResponse,
   Employee,
   EmployeePhotoUploadOut,
   EmployeeRole,
@@ -301,6 +302,8 @@ export const api = {
     }),
   clearEmployeePhotos: (id: number) =>
     request<Employee>(`/api/employees/${id}/photos`, { method: "DELETE" }),
+  detectCameraFaces: (cameraId: number) =>
+    request<DetectedLiveFacesResponse>(`/api/cameras/${cameraId}/detected-faces`),
 
   listAttendance: (dateStr?: string, role?: string) => {
     const params = new URLSearchParams();

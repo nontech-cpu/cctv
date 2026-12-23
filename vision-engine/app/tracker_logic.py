@@ -578,13 +578,14 @@ def _build_appearance_botsort_class():
             )
             norm_center_dist = np.hypot(t_cx - d_cx, t_cy - d_cy) / scale
 
-            # Stand-up transition continuity: sitting -> standing doubles bbox height & adds leg pixels;
-            # relax appearance gate slightly ONLY for X-aligned vertical expansions (never side crossings).
+            # Stand-up & doorway transition continuity: sitting -> standing doubles bbox height & adds leg pixels;
+            # relax appearance gate slightly ONLY for X-aligned vertical expansions or top-cropped doorway exits.
             h_t = np.maximum(1.0, t_boxes[:, 3:4])
             h_d = np.maximum(1.0, d_boxes[None, :, 3])
+            door_edge_trans = (t_boxes[:, 1:2] <= 24.0) | (d_boxes[None, :, 1] <= 24.0)
             stand_trans = (
-                (np.abs(t_cx - d_cx) <= 0.35 * scale)
-                & ((h_d >= 1.35 * h_t) | (h_t >= 1.35 * h_d))
+                (np.abs(t_cx - d_cx) <= 0.38 * scale)
+                & ((h_d >= 1.30 * h_t) | (h_t >= 1.30 * h_d) | door_edge_trans)
             )
             eff_max_cos = np.where(stand_trans, min(0.58, self.max_cos_dist + 0.10), self.max_cos_dist)
 
@@ -1667,10 +1668,10 @@ class CameraZoneAnalyzer:
                     pad_x = min(0.040, max(0.014, eff_sh * 0.28))
                     pad_y = min(0.046, max(0.016, eff_th * 0.24))
 
-                # Ignore dark laptop trackpad/screen false-positives unless wrists are cupped or a raised wrist-ROI phone is held
+                # Allow real 1-hand OR 2-hand held phones in front of an open laptop (block ONLY weak static trackpad hits!)
                 if inside_laptop and not pg["both_wrists_close"]:
-                    min_lap_conf = 0.20 if (from_wrist_roi and pg["has_raised_forearm"]) else 0.45
-                    if float(po.get("conf", 0.0)) < min_lap_conf or not (pg["has_raised_forearm"] and (from_wrist_roi or not is_flat_desk_phone)):
+                    min_lap_conf = 0.18 if from_wrist_roi else 0.28
+                    if float(po.get("conf", 0.0)) < min_lap_conf or (is_flat_desk_phone and not from_wrist_roi):
                         continue
 
                 matched_dist: Optional[float] = None
@@ -3279,6 +3280,8 @@ class CameraZoneAnalyzer:
             vlm_ttl = max(3.0, float(thresholds.vlm_ttl_seconds), adaptive_ttl)
             vlm_min_c = float(thresholds.vlm_min_confidence)
             vlm_clutter_add: list[dict[str, Any]] = []
+            vlm_backend_low = str(getattr(thresholds, "vlm_backend", "clip_fast") or "clip_fast").strip().lower()
+            is_open_vocab_vlm = vlm_backend_low in {"gemini_api", "openai_compatible", "openvino_local"}
             for tid, bbox, _ in tracked_persons:
                 verdict = vlm_activities.get(tid)
                 if not verdict:
@@ -3305,9 +3308,11 @@ class CameraZoneAnalyzer:
                     else:
                         vlm_streak = prev_streak
 
+                    has_visual_phone_box = bool(person_phones_in_hand.get(tid)) or (
+                        person_phone_evidence.get(tid) == "box_in_hand"
+                    )
                     if is_vlm_phone:
-                        # Trust the real VLM directly — never block a genuine "Using Phone" / "Talking"
-                        # verdict just because an open laptop sits on the desk!
+                        # Trust the VLM directly — never block a genuine "Using Phone" verdict because of an open laptop!
                         person_activity_tag[tid] = "On Phone"
                         person_action_label[tid] = "On Phone"
                         person_phone_evidence[tid] = "vlm"
@@ -3317,14 +3322,21 @@ class CameraZoneAnalyzer:
                                 self._person_phone_seconds.get(tid, 0.0) + observed_dt
                             )
                         person_on_phone[tid] = True
+                    elif has_visual_phone_box and not is_open_vocab_vlm:
+                        # CRITICAL: Never let low-res 7x7 CLIP-ViT-B/32 "Laptop Work" erase a confirmed visual phone in hand!
+                        person_activity_tag[tid] = "On Phone"
+                        person_action_label[tid] = "On Phone"
+                        person_on_phone[tid] = True
                     else:
-                        person_activity_tag[tid] = v_act_canon
-                        person_action_label[tid] = v_act_canon
+                        # Open-vocabulary VLM overrides ALL hardcoded heuristic labels (zero hardcoding!)
+                        display_v_label = v_act_raw if (is_open_vocab_vlm and v_act_canon not in {"On Phone", "Laptop Work", "Monitor Work"}) else v_act_canon
+                        person_activity_tag[tid] = display_v_label
+                        person_action_label[tid] = display_v_label
                         person_phone_evidence[tid] = "none"
-                        person_activity_reason[tid] = f"VLM: {v_act_canon} ({conf_v:.2f})"
+                        person_activity_reason[tid] = f"VLM: {display_v_label} ({conf_v:.2f})"
                         person_on_phone[tid] = False
-                        # Clear phone-hold hysteresis when high-conf VLM confirms Laptop/Monitor Work & no strong phone
-                        if conf_v >= 0.60 and not person_phones_in_hand.get(tid):
+                        # Clear phone-hold hysteresis when high-conf VLM confirms non-phone & no strong phone box
+                        if conf_v >= 0.60 and not has_visual_phone_box:
                             self.action_classifier._last_phone_active_at.pop(tid, None)
                             self.action_classifier._phone_onset_start.pop(tid, None)
                             self.action_classifier._phone_onset_hits.pop(tid, None)
@@ -3769,7 +3781,7 @@ class CameraZoneAnalyzer:
                     "hsv_desc": hsv_v,
                     "last_ts": now,
                 }
-        for eid_old in [k for k, v in self._recent_verified_identities.items() if (now - float(v.get("last_ts", 0.0))) > 3.5]:
+        for eid_old in [k for k, v in self._recent_verified_identities.items() if (now - float(v.get("last_ts", 0.0))) > 5.0]:
             self._recent_verified_identities.pop(eid_old, None)
 
         claimed_carryover_emps: set[int] = set(active_emp_ids_now)

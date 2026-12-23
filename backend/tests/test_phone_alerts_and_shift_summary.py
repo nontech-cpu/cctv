@@ -243,8 +243,8 @@ def test_per_employee_shift_end_summary_zero_false_alerts(tmp_path: Path):
     )
     assert [eid for eid, _ in ready_1810] == [dev.id]
     assert "Devender" in ready_1810[0][1]
-    assert "11:00 AM" in ready_1810[0][1]
-    assert "5:59 PM" in ready_1810[0][1]
+    assert "11:00" in ready_1810[0][1]
+    assert "17:59" in ready_1810[0][1]
     by_name = {i["employee_name"]: i["status"] for i in items_1810}
     assert by_name["Pari"] == "waiting_shift_end"
     assert by_name["Rohan"] == "waiting_shift_end"

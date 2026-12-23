@@ -123,7 +123,7 @@ function formatUtcClock(isoTime: string | null | undefined): string {
   const normalized = isoTime.endsWith("Z") || /[+-]\d\d:\d\d$/.test(isoTime) ? isoTime : `${isoTime}Z`;
   const dt = new Date(normalized);
   if (Number.isNaN(dt.getTime())) return "";
-  return dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", hour12: true });
+  return dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 export function FloorPlanDashboard({

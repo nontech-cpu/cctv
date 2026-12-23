@@ -41,8 +41,10 @@ from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds, ZoneConfig
 from app.vlm_activity import (
     DEFAULT_CLIP_FAST_MODEL,
     DEFAULT_LOCAL_VLM_MODEL,
+    OPEN_VOCAB_VLM_BACKENDS,
     VLMActivityEngine,
     VLMConfig,
+    extract_dual_panel_activity_crop,
     extract_person_context_crop,
 )
 
@@ -142,6 +144,7 @@ class VisionEngineService:
         self._vlm_futures: dict[int, Future] = {}
         self._last_vlm_activities: dict[int, dict[int, dict[str, Any]]] = {}
         self._vlm_last_checked: dict[int, dict[int, float]] = {}
+        self._vlm_last_state_sig: dict[tuple[int, int], tuple[str, bool, bool]] = {}
         self._clutter_futures: dict[int, Future] = {}
         self._last_clutter_boxes_async: dict[int, Optional[list[dict[str, Any]]]] = {}
         self._prev_roi_motion_gray: dict[tuple[int, int], tuple[np.ndarray, float]] = {}
@@ -1420,35 +1423,51 @@ class VisionEngineService:
                             cam_vlm_cache.pop(old_t, None)
 
                     due_candidates = []
-                    is_clip_fast_mode = str(thresholds.vlm_backend or "clip_fast").strip().lower() == "clip_fast"
+                    vlm_backend_low = str(thresholds.vlm_backend or "clip_fast").strip().lower()
+                    is_clip_fast_mode = vlm_backend_low == "clip_fast"
+                    is_open_vocab_mode = vlm_backend_low in OPEN_VOCAB_VLM_BACKENDS
+                    steady_api_cd = max(vlm_cd, 8.0) if vlm_backend_low in {"gemini_api", "openai_compatible"} else vlm_cd
                     for p in analyzer.last_overlay_persons:
                         p_tid = int(p["tid"])
                         last_ts = cam_checked.get(p_tid, 0.0)
-                        if (now_proc - last_ts) < vlm_cd:
-                            continue
                         p_view = str(p.get("pose_view") or "front")
                         p_act = str(p.get("activity_tag") or "Sitting")
-                        # Prioritize cupped-hands/phone-suspect, active On Phone, back-facing, side-facing, and ambiguous idle tracks
+                        p_sig = (p_view, bool(p.get("phone_scan_priority", False)), bool(p.get("on_phone", False)))
+                        state_changed = self._vlm_last_state_sig.get((cid, p_tid)) != p_sig
+                        eff_cd = vlm_cd if (state_changed or not is_open_vocab_mode) else steady_api_cd
+                        if (now_proc - last_ts) < eff_cd:
+                            continue
+                        # Prioritize cupped-hands/phone-suspect, active On Phone, back-facing, side-facing, and state-changed tracks
                         is_urgent = (
                             bool(p.get("phone_scan_priority", False))
                             or bool(p.get("on_phone", False))
+                            or state_changed
                             or (p_view in {"back", "side"})
                             or (p_act in {"Sitting", "Standing", "On Phone"})
                         )
                         # On CPU clip_fast mode, skip clear settled tracks to preserve CPU FPS
                         if is_clip_fast_mode and self.model_manager.profile.device == "cpu" and not is_urgent:
                             continue
-                        prio_rank = -1 if bool(p.get("phone_scan_priority", False)) else (
-                            0 if (is_urgent and (now_proc - last_ts) < (vlm_cd * 2.0)) else (
-                                0 if (now_proc - last_ts) >= (vlm_cd * 2.0) else 1
+                        prio_rank = -1 if (bool(p.get("phone_scan_priority", False)) or state_changed) else (
+                            0 if (is_urgent and (now_proc - last_ts) < (eff_cd * 2.0)) else (
+                                0 if (now_proc - last_ts) >= (eff_cd * 2.0) else 1
                             )
                         )
-                        due_candidates.append((prio_rank, last_ts, p_tid, tuple(p["bbox_norm"]), p))
+                        due_candidates.append((prio_rank, last_ts, p_tid, tuple(p["bbox_norm"]), p, p_sig))
                     if due_candidates:
                         due_candidates.sort(key=lambda item: (item[0], item[1]))
-                        _, _, target_tid, target_bbox, target_p = due_candidates[0]
-                        is_clip_fast = str(thresholds.vlm_backend or "clip_fast").strip().lower() == "clip_fast"
-                        if is_clip_fast and bool(target_p.get("phone_scan_priority", False)) and (
+                        _, _, target_tid, target_bbox, target_p, target_sig = due_candidates[0]
+                        is_clip_fast = is_clip_fast_mode
+                        if is_open_vocab_mode:
+                            # Dual-Panel Composite (Left=Context + Cyan Box, Right=2.5x Zoomed Hands/Head/Lap)
+                            # Gives open-vocabulary VLMs equal front/side/back accuracy with ZERO hardcoded rules!
+                            crop_rgb = extract_dual_panel_activity_crop(
+                                frame,
+                                target_bbox,
+                                kps_norm=target_p.get("kps_norm"),
+                                panel_size=384,
+                            )
+                        elif is_clip_fast and bool(target_p.get("phone_scan_priority", False)) and (
                             bool(target_p.get("laptop_attached", False))
                             or bool(target_p.get("monitor_attached", False))
                         ):
@@ -1473,21 +1492,18 @@ class VisionEngineService:
                                 pad_y_bottom=0.02,
                             )
                         else:
-                            crop_rgb = (
-                                extract_person_context_crop(
-                                    frame,
-                                    target_bbox,
-                                    max_dim=384,
-                                    spotlight=False,
-                                    pad_x_ratio=0.06,
-                                    pad_y_top=0.06,
-                                    pad_y_bottom=0.08,
-                                )
-                                if is_clip_fast
-                                else extract_person_context_crop(frame, target_bbox, max_dim=512)
+                            crop_rgb = extract_person_context_crop(
+                                frame,
+                                target_bbox,
+                                max_dim=384,
+                                spotlight=False,
+                                pad_x_ratio=0.06,
+                                pad_y_top=0.06,
+                                pad_y_bottom=0.08,
                             )
                         if crop_rgb is not None:
                             cam_checked[target_tid] = now_proc
+                            self._vlm_last_state_sig[(cid, target_tid)] = target_sig
                             # Only pass neutral viewing angle — NEVER inject biased laptop_at_desk/phone_box hints!
                             scene_ctx_snap = {
                                 "pose_view": str(target_p.get("pose_view") or "front"),

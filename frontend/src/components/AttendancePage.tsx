@@ -39,8 +39,8 @@ function formatUtcToLocalTime(
   return parsed.toLocaleTimeString(
     [],
     includeSeconds
-      ? { hour: "2-digit", minute: "2-digit", second: "2-digit" }
-      : { hour: "2-digit", minute: "2-digit" }
+      ? { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }
+      : { hour: "2-digit", minute: "2-digit", hour12: false }
   );
 }
 
@@ -77,6 +77,11 @@ export function AttendancePage({ attendanceVersion }: Props) {
   const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({});
   const [loading, setLoading] = useState(false);
   const [uploadingId, setUploadingId] = useState<number | null>(null);
+  const [liveEnrollEmp, setLiveEnrollEmp] = useState<Employee | null>(null);
+  const [liveFaces, setLiveFaces] = useState<
+    Array<{ index: number; score: number; width_px: number; height_px: number; crop_b64: string }>
+  >([]);
+  const [liveEnrollLoading, setLiveEnrollLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -181,8 +186,12 @@ export function AttendancePage({ attendanceVersion }: Props) {
       const selected = Array.from(files).slice(0, 5);
       const b64List = await Promise.all(selected.map(fileToBase64DataUrl));
       const res = await api.uploadEmployeePhotos(empId, b64List);
+      const warnSuffix =
+        res.similarity_warnings && res.similarity_warnings.length > 0
+          ? ` ⚠️ ${res.similarity_warnings.join(" ")}`
+          : "";
       setStatusMsg(
-        `Enrolled ${res.added_count} face photo(s) for ${res.employee.name} (total ${res.employee.enrolled_photo_count} reference angle(s) synced live to Vision Engine).`
+        `Enrolled ${res.added_count} face photo(s) for ${res.employee.name} (total ${res.employee.enrolled_photo_count} reference angle(s) synced live to Vision Engine).${warnSuffix}`
       );
       await loadData();
     } catch (err) {
@@ -191,6 +200,53 @@ export function AttendancePage({ attendanceVersion }: Props) {
           ? err.message
           : "Face enrollment failed. Upload a clearer front/angled photo."
       );
+    } finally {
+      setUploadingId(null);
+    }
+  };
+
+  const handleOpenLiveCapture = async (emp: Employee) => {
+    setLiveEnrollEmp(emp);
+    setLiveFaces([]);
+    setLiveEnrollLoading(true);
+    setErrorMsg(null);
+    try {
+      const cams = await api.listCameras();
+      const firstCam = cams.find((c) => c.enabled) || cams[0];
+      if (!firstCam) {
+        throw new Error("No camera configured yet.");
+      }
+      const res = await api.detectCameraFaces(firstCam.id);
+      setLiveFaces(res.faces || []);
+      if (!res.faces || res.faces.length === 0) {
+        setErrorMsg("No faces detected in live CCTV frame right now. Ask employee to look toward camera and retry.");
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to scan live camera for faces.");
+    } finally {
+      setLiveEnrollLoading(false);
+    }
+  };
+
+  const handleEnrollLiveFace = async (cropB64: string) => {
+    if (!liveEnrollEmp) return;
+    setUploadingId(liveEnrollEmp.id);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await api.uploadEmployeePhotos(liveEnrollEmp.id, [cropB64]);
+      const warnSuffix =
+        res.similarity_warnings && res.similarity_warnings.length > 0
+          ? ` ⚠️ ${res.similarity_warnings.join(" ")}`
+          : "";
+      setStatusMsg(
+        `Enrolled live CCTV face for ${res.employee.name} (total ${res.employee.enrolled_photo_count} angle(s) synced).${warnSuffix}`
+      );
+      setLiveEnrollEmp(null);
+      setLiveFaces([]);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Live CCTV enrollment failed.");
     } finally {
       setUploadingId(null);
     }
@@ -866,6 +922,16 @@ export function AttendancePage({ attendanceVersion }: Props) {
                           className="hidden"
                         />
                       </label>
+                      <button
+                        type="button"
+                        disabled={uploadingId === emp.id}
+                        onClick={() => void handleOpenLiveCapture(emp)}
+                        className="flex h-12 items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                        title="Capture real overhead CCTV face angle directly from camera"
+                      >
+                        <Camera className="h-4 w-4" />
+                        Capture Live CCTV
+                      </button>
                     </div>
 
                     <div className="flex items-center justify-between text-[11px] text-slate-500">
@@ -897,6 +963,72 @@ export function AttendancePage({ attendanceVersion }: Props) {
                       )}
                     </div>
                   </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {liveEnrollEmp && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-white">
+                  Capture Live CCTV Face — {liveEnrollEmp.name}
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Click the matching overhead CCTV face below to eliminate selfie-vs-CCTV angle mismatch.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setLiveEnrollEmp(null);
+                  setLiveFaces([]);
+                }}
+                className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+              >
+                Close
+              </button>
+            </div>
+            {liveEnrollLoading ? (
+              <div className="py-8 text-center text-xs text-slate-400">
+                Scanning live CCTV frame for faces...
+              </div>
+            ) : liveFaces.length === 0 ? (
+              <div className="py-6 text-center space-y-3">
+                <p className="text-xs text-amber-300">
+                  No faces detected right now. Ask {liveEnrollEmp.name} to look toward the camera.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenLiveCapture(liveEnrollEmp)}
+                  className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+                >
+                  Rescan Live Frame
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-3">
+                {liveFaces.map((f) => (
+                  <button
+                    key={f.index}
+                    type="button"
+                    disabled={uploadingId === liveEnrollEmp.id}
+                    onClick={() => void handleEnrollLiveFace(f.crop_b64)}
+                    className="group flex flex-col items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 p-2 hover:border-emerald-400"
+                  >
+                    <img
+                      src={f.crop_b64}
+                      alt={`Detected face ${f.index + 1}`}
+                      className="h-24 w-24 rounded-lg object-cover"
+                    />
+                    <span className="text-[10px] text-emerald-300 group-hover:text-emerald-200">
+                      Enroll ({f.width_px}px · {Math.round(f.score * 100)}%)
+                    </span>
+                  </button>
                 ))}
               </div>
             )}

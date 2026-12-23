@@ -719,7 +719,7 @@ def process_attendance_observations(
                 changed = True
 
                 if emp.notify_owner_on_arrival:
-                    time_str = local_now.strftime("%I:%M %p").lstrip("0")
+                    time_str = local_now.strftime("%H:%M")
                     role_tag = " (Cleaning)" if emp.role == "cleaning" else ""
                     if status == "LATE":
                         msg = f"{emp.name}{role_tag} reached office LATE at {time_str} (+{late_mins}m past {emp.shift_start_time})."
@@ -741,6 +741,8 @@ def process_attendance_observations(
                     created_alerts.append(alert)
             else:
                 if not log.is_currently_present:
+                    prev_dep_route = str(getattr(log, "last_departure_route", "") or "")
+                    prev_out_dt = log.exit_at or log.last_seen_at
                     existing_sess_count = (
                         db.query(AttendanceSession.id)
                         .filter(AttendanceSession.attendance_log_id == log.id)
@@ -790,6 +792,33 @@ def process_attendance_observations(
                             status="ACTIVE",
                         )
                     )
+                    # Reset shift_summary_sent if employee returned after shift end (e.g. past 19:00)
+                    if (getattr(settings, "shift_summary_sent_date", "") or "") == date_str:
+                        try:
+                            sent_list = json.loads(getattr(settings, "shift_summary_sent_emp_ids_json", "[]") or "[]")
+                            if emp.id in sent_list:
+                                settings.shift_summary_sent_emp_ids_json = json.dumps(
+                                    [int(x) for x in sent_list if int(x) != int(emp.id)]
+                                )
+                        except Exception:
+                            pass
+                    # 24/7 Main Door Return Alert (fires at ANY hour including past 19:00!)
+                    if emp.notify_owner_on_arrival and prev_dep_route == "MAIN_EXIT":
+                        ret_time_str = local_now.strftime("%H:%M")
+                        away_sec = max(0.0, (now - prev_out_dt).total_seconds()) if prev_out_dt else 0.0
+                        away_txt = _fmt_duration_compact(away_sec)
+                        ret_alert = AlertEvent(
+                            zone_id=None,
+                            zone_name="Main Door Return",
+                            camera_id=camera_id,
+                            event_type="EMPLOYEE_RETURNED",
+                            severity="info",
+                            message=f"{emp.name} returned via Main Door at {ret_time_str} (away {away_txt}).",
+                            status="ACTIVE",
+                            created_at=now,
+                        )
+                        db.add(ret_alert)
+                        created_alerts.append(ret_alert)
                     changed = True
                 log.last_seen_at = now
                 log.camera_id = camera_id
@@ -890,6 +919,27 @@ def process_attendance_observations(
                         status="COMPLETED",
                     )
                 )
+            # 24/7 Main Door Exit Alert (fires at ANY hour including past 19:00; NEVER fires for Inner Door!)
+            if effective_exit_gate and row.last_departure_route == "MAIN_EXIT":
+                emp_ex = db.query(Employee).filter(Employee.id == row.employee_id).first()
+                if emp_ex is not None and emp_ex.notify_owner_on_arrival:
+                    exit_local_dt = local_now - (now - row.last_seen_at)
+                    exit_time_str = exit_local_dt.strftime("%H:%M")
+                    sess_dur_txt = _fmt_duration_compact(
+                        max(0.0, (row.last_seen_at - row.active_session_start).total_seconds())
+                    )
+                    dep_alert = AlertEvent(
+                        zone_id=None,
+                        zone_name="Main Door Exit",
+                        camera_id=camera_id,
+                        event_type="EMPLOYEE_DEPARTED",
+                        severity="info",
+                        message=f"{emp_ex.name} exited via Main Door at {exit_time_str} (session: {sess_dur_txt}).",
+                        status="ACTIVE",
+                        created_at=now,
+                    )
+                    db.add(dep_alert)
+                    created_alerts.append(dep_alert)
             changed = True
 
     if created_alerts or changed or seen_emp_ids:
@@ -969,9 +1019,9 @@ def _fmt_duration_compact(seconds: float) -> str:
     return f"{hrs}h {rmins}m" if rmins else f"{hrs}h"
 
 
-def _fmt_utc_local_12h(dt: datetime) -> str:
+def _fmt_utc_local_24h(dt: datetime) -> str:
     loc = dt.replace(tzinfo=timezone.utc).astimezone()
-    return loc.strftime("%I:%M %p").lstrip("0")
+    return loc.strftime("%H:%M")
 
 
 def process_phone_usage_sessions(
@@ -1074,7 +1124,7 @@ def process_phone_usage_sessions(
         if alert_enabled and not sess.alert_sent and sess.duration_seconds >= alert_thresh_sec:
             sess.alert_sent = True
             dur_txt = _fmt_duration_compact(sess.duration_seconds)
-            start_txt = _fmt_utc_local_12h(sess.started_at)
+            start_txt = _fmt_utc_local_24h(sess.started_at)
             alert = AlertEvent(
                 zone_id=None,
                 zone_name="Phone Monitor",

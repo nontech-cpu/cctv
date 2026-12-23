@@ -307,7 +307,11 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
         await ws_manager.broadcast_dashboard({"type": "hardware_update", "hardware": hw_dict})
 
     if new_alerts:
-        dispatch_telegram_alerts_async(new_alerts, settings_row)
+        dispatch_telegram_alerts_async(
+            new_alerts,
+            settings_row,
+            snapshot_lookup=ws_manager.get_latest_frame_for_telegram,
+        )
 
     if changed_zones or new_alerts or attendance_changed or periodic_attendance_sync:
         kpis = compute_daily_kpis(db).model_dump(mode="json")
@@ -740,6 +744,37 @@ async def get_camera_snapshot(camera_id: int, db: Session = Depends(get_db)):
         media_type="image/jpeg",
         headers={"Cache-Control": "no-store, max-age=0"},
     )
+
+
+@app.get("/api/cameras/{camera_id}/detected-faces")
+async def detect_live_camera_faces(camera_id: int, db: Session = Depends(get_db)):
+    """Detect faces directly from the live CCTV camera feed (RAM-only) for 1-click overhead enrollment."""
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+
+    jpeg_bytes = await ws_manager.request_live_snapshot(camera_id, timeout=3.0)
+    if jpeg_bytes is None:
+        jpeg_bytes = ws_manager.get_latest_frame_for_telegram(camera_id, max_age_seconds=30.0)
+    if jpeg_bytes is None:
+        jpeg_bytes = await asyncio.to_thread(_grab_fallback_snapshot_ram, cam.source)
+    if jpeg_bytes is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to capture live frame from camera. Verify camera is connected.",
+        )
+
+    arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+    frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame_bgr is None or frame_bgr.size == 0:
+        raise HTTPException(status_code=503, detail="Failed to decode live camera frame.")
+
+    fa_mod = _load_face_attendance()
+    models_dir = Path(__file__).resolve().parents[2] / "vision-engine" / "models"
+    faces = await asyncio.to_thread(
+        fa_mod.detect_live_faces_for_enrollment, frame_bgr, models_dir
+    )
+    return {"camera_id": camera_id, "camera_name": cam.name, "faces": faces}
 
 
 @app.get("/api/cameras/live-status")
@@ -1313,6 +1348,35 @@ async def upload_employee_photos(
             existing_thumbs.append(res["thumbnail_b64"])
         added_scores.append(float(res["face_score"]))
 
+    # Cross-employee similarity audit: warn admin if an uploaded photo looks dangerously close to another employee
+    similarity_warnings: list[str] = []
+    if existing_embs:
+        other_emps = (
+            db.query(Employee)
+            .filter(Employee.id != emp.id, Employee.active.is_(True))
+            .all()
+        )
+        new_added_vecs = existing_embs[-len(added_scores) :] if added_scores else []
+        if new_added_vecs and other_emps:
+            new_mat = np.asarray(new_added_vecs, dtype=np.float32)
+            new_mat = new_mat / np.maximum(np.linalg.norm(new_mat, axis=1, keepdims=True), 1e-6)
+            for oe in other_emps:
+                try:
+                    o_embs = json.loads(oe.face_embeddings_json)
+                    o_embs = [e for e in o_embs if isinstance(e, list) and len(e) == expected_dim]
+                except Exception:
+                    o_embs = []
+                if not o_embs:
+                    continue
+                o_mat = np.asarray(o_embs, dtype=np.float32)
+                o_mat = o_mat / np.maximum(np.linalg.norm(o_mat, axis=1, keepdims=True), 1e-6)
+                peak_sim = float(np.max(new_mat @ o_mat.T))
+                if peak_sim >= 0.45:
+                    similarity_warnings.append(
+                        f"Uploaded photo closely resembles {oe.name} (similarity {peak_sim:.2f}). "
+                        f"Verify photo belongs to {emp.name} or enroll a live CCTV capture."
+                    )
+
     # Cap at most recent 6 photos per employee for fast matching
     emp.face_embeddings_json = json.dumps(existing_embs[-6:])
     emp.photo_thumbnails_json = json.dumps(existing_thumbs[-6:])
@@ -1325,6 +1389,7 @@ async def upload_employee_photos(
         employee=employee_to_out(emp),
         added_count=len(added_scores),
         scores=added_scores,
+        similarity_warnings=similarity_warnings,
     )
 
 
@@ -1363,9 +1428,9 @@ def get_vision_employees(date_str: Optional[str] = Query(default=None), db: Sess
             try:
                 cached = json.loads(emp.daily_reid_json)
                 if isinstance(cached, dict):
-                    daily_faces = list(cached.get("daily_face_embeddings") or [])[:6]
+                    daily_faces = list(cached.get("daily_face_embeddings") or [])[:8]
                     daily_torsos = list(cached.get("daily_torso_signatures") or [])[:6]
-                    daily_bodies = list(cached.get("daily_body_embeddings") or [])[:12]
+                    daily_bodies = list(cached.get("daily_body_embeddings") or [])[:18]
             except (TypeError, json.JSONDecodeError):
                 pass
         out.append(
@@ -1395,9 +1460,9 @@ def save_vision_employee_daily_cache(
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
     cache_obj = {
-        "daily_face_embeddings": payload.daily_face_embeddings[-6:],
+        "daily_face_embeddings": payload.daily_face_embeddings[-8:],
         "daily_torso_signatures": payload.daily_torso_signatures[-6:],
-        "daily_body_embeddings": payload.daily_body_embeddings[-12:],
+        "daily_body_embeddings": payload.daily_body_embeddings[-18:],
     }
     emp.daily_reid_date = payload.date_str.strip()
     emp.daily_reid_json = json.dumps(cache_obj)

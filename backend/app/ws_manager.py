@@ -328,6 +328,15 @@ class ConnectionManager:
         """Store incoming base64 live JPEG frame in RAM and notify all active MJPEG viewers."""
         self.handle_live_frame_bytes(camera_id, base64.b64decode(jpeg_b64), overlay=overlay)
 
+    def get_latest_frame_for_telegram(self, camera_id: int, max_age_seconds: float = 15.0) -> Optional[bytes]:
+        """Return freshest in-RAM JPEG (prefer overlay, fallback raw) for Telegram photo alerts (0 disk writes)."""
+        now_ts = time.monotonic()
+        for store in (self._live_overlay_frames, self._live_raw_frames):
+            entry = store.get(camera_id)
+            if entry and entry[0] and (now_ts - entry[1]) <= max_age_seconds:
+                return entry[0]
+        return None
+
     def get_live_stream_health(self) -> dict[str, Any]:
         """Return viewer counts, latest frame sequences, and frame age for browser stall watchdogs."""
         now_ts = time.monotonic()

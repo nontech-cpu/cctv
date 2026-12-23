@@ -894,10 +894,10 @@ class ActionSequenceClassifier:
         elif predicted_class == "standing_or_walking" and not ignore_standing_veto:
             activity_tag = "Standing"
             activity_reason = "upright pose"
-        elif at_laptop_desk:
+        elif at_laptop_desk and not (hands_cupped_in_front and gaze_off_laptop):
             activity_tag = "Laptop Work"
             activity_reason = "hands cupped (verifying phone)" if hands_cupped_in_front else "hands at laptop"
-        elif at_monitor_desk:
+        elif at_monitor_desk and not (hands_cupped_in_front and gaze_off_laptop):
             activity_tag = "Monitor Work"
             activity_reason = "facing monitor"
         elif near_book_or_notes:

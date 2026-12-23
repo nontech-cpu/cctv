@@ -3351,6 +3351,226 @@ def test_door_trajectory_walkout_velocity_ray_and_midroom_non_inner():
     assert 2 not in inner_ids and 2 not in main_ids
 
 
+def test_single_absent_employee_osnet_never_hijacks_different_person():
+    """Verify Deepak walking in with a dark shirt is NEVER hijacked by 1 absent Meethanshu via single-gallery bypass."""
+    import math
+    from app.face_attendance import FaceAttendanceMatcher, _EnrolledProfile
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=Path("vision-engine/models"))
+
+    class _EmptyDet:
+        def detect(self, *args, **kwargs):
+            return []
+
+    class _FakeReID:
+        def __init__(self, probe_vec: np.ndarray):
+            self._v = probe_vec
+
+        def extract(self, *args, **kwargs):
+            return self._v
+
+        def extract_dual(self, *args, **kwargs):
+            return [self._v]
+
+    matcher._detector = _EmptyDet()
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+
+    e_face = np.ones((1, 512), dtype=np.float32) / np.sqrt(512.0)
+    meeth_body = np.zeros(256, dtype=np.float32)
+    meeth_body[0] = 1.0
+    # Different employee (Deepak) shares moderate generic dark-shirt similarity (~0.66) with Meethanshu
+    deepak_body = np.zeros(256, dtype=np.float32)
+    deepak_body[0] = 0.66
+    deepak_body[1] = math.sqrt(1.0 - 0.66 * 0.66)
+    matcher._body_reid = _FakeReID(deepak_body)
+
+    meeth_hsv = np.zeros(576, dtype=np.float32)
+    meeth_hsv[10] = 1.0
+    matcher._profiles = {
+        10: _EnrolledProfile(
+            employee_id=10, name="Meethanshu", role="employee",
+            base_embeddings=e_face, embeddings=e_face, centroid=e_face[0],
+            torso_signatures=[meeth_hsv], body_embeddings=[meeth_body],
+        ),
+    }
+    matcher._face_verified_today = {10}
+
+    frame = np.full((360, 640, 3), 40, dtype=np.uint8)
+    kps_front = np.zeros((17, 3), dtype=np.float32)
+    kps_front[5] = [0.46, 0.30, 0.9]
+    kps_front[6] = [0.54, 0.30, 0.9]
+    kps_front[11] = [0.47, 0.55, 0.9]
+    kps_front[12] = [0.53, 0.55, 0.9]
+
+    for step in range(4):
+        ids, _ = matcher.identify_tracks(
+            frame,
+            tracked_norms=[(77, (0.42, 0.22, 0.58, 0.72))],
+            now=500.0 + step * 1.0,
+            kps_norms={77: kps_front},
+        )
+        assert 77 not in ids, f"Deepak falsely hijacked as {ids.get(77)} on step {step}"
+
+
+def test_doorway_head_cropped_reid_and_no_12s_wipe_for_shared_table():
+    """Verify head-cropped doorway Person 4 re-locks via body Re-ID (triggering MAIN_EXIT) and body Re-ID doesn't wipe at 12s."""
+    from app.face_attendance import FaceAttendanceMatcher, _EnrolledProfile, _TrackIdentityState
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=Path("vision-engine/models"))
+
+    class _EmptyDet:
+        def detect(self, *args, **kwargs):
+            return []
+
+    v_emp1 = np.zeros(256, dtype=np.float32)
+    v_emp1[0] = 1.0
+    v_emp2 = np.zeros(256, dtype=np.float32)
+    v_emp2[1] = 1.0
+
+    class _ExactReID:
+        def extract(self, *args, **kwargs):
+            return v_emp1
+
+        def extract_dual(self, *args, **kwargs):
+            return [v_emp1]
+
+    matcher._detector = _EmptyDet()
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+    matcher._body_reid = _ExactReID()
+
+    e_face = np.ones((1, 512), dtype=np.float32) / np.sqrt(512.0)
+    matcher._profiles = {
+        1: _EnrolledProfile(
+            employee_id=1, name="Sunil", role="employee",
+            base_embeddings=e_face, embeddings=e_face, centroid=e_face[0],
+            body_embeddings=[v_emp1],
+        ),
+        2: _EnrolledProfile(
+            employee_id=2, name="Pari", role="employee",
+            base_embeddings=e_face, embeddings=e_face, centroid=e_face[0],
+            body_embeddings=[v_emp2],
+        ),
+    }
+    matcher._face_verified_today = {1, 2}
+    # Pari is seated at her desk; Sunil stands in Main Door with head clipped at top edge (ny1=0.01, kps missing head)
+    matcher._track_states[2] = _TrackIdentityState(
+        locked_emp_id=2, locked_name="Pari", locked_role="employee", locked_conf=0.90,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    door_zones = [
+        {"zone_type": "entry_exit", "points": [[0.40, 0.02], [0.56, 0.02], [0.56, 0.42], [0.40, 0.42]]},
+    ]
+    frame = np.full((360, 640, 3), 80, dtype=np.uint8)
+    kps_door_headless = np.zeros((17, 3), dtype=np.float32)
+    kps_door_headless[11] = [0.46, 0.28, 0.7]
+    kps_door_headless[12] = [0.51, 0.28, 0.7]
+
+    ids, att = matcher.identify_tracks(
+        frame,
+        tracked_norms=[(4, (0.43, 0.01, 0.54, 0.39)), (2, (0.58, 0.35, 0.70, 0.72))],
+        now=100.0,
+        kps_norms={4: kps_door_headless},
+        door_zones=door_zones,
+    )
+    assert 4 in ids and ids[4]["name"] == "Sunil"
+    # Even 20 seconds later while still visible (no 12s wipe!), Sunil stays locked on track #4
+    ids_20s, _ = matcher.identify_tracks(
+        frame,
+        tracked_norms=[(4, (0.43, 0.01, 0.54, 0.39)), (2, (0.58, 0.35, 0.70, 0.72))],
+        now=120.0,
+        kps_norms={4: kps_door_headless},
+        door_zones=door_zones,
+    )
+    assert 4 in ids_20s and ids_20s[4]["name"] == "Sunil"
+    # Walks out Main Door -> Sunil properly classified as MAIN_EXIT!
+    matcher.identify_tracks(
+        frame,
+        tracked_norms=[(2, (0.58, 0.35, 0.70, 0.72))],
+        now=122.0,
+        door_zones=door_zones,
+    )
+    exit_cfg, main_ids, inner_ids = matcher.get_departure_summary()
+    assert exit_cfg is True and 1 in main_ids and 1 not in inner_ids
+
+
+def test_clip_laptop_never_erases_phone_in_hand_and_open_vocab_vlm_dual_panel():
+    """Verify CLIP 'Laptop Work' cannot erase visual phone-in-hand, Dual-Panel crop builds cleanly, and Gemini open-vocab works."""
+    from types import SimpleNamespace
+    from app.vlm_activity import extract_dual_panel_activity_crop
+
+    fw, fh = 640, 360
+    frame = np.full((fh, fw, 3), 90, dtype=np.uint8)
+    kps_one = np.zeros((1, 17, 3), dtype=np.float32)
+    kps_one[0, 0] = [320, 110, 0.9]
+    kps_one[0, 3] = [305, 105, 0.9]
+    kps_one[0, 4] = [335, 105, 0.9]
+    kps_one[0, 5] = [290, 145, 0.9]
+    kps_one[0, 6] = [350, 145, 0.9]
+    kps_one[0, 7] = [285, 195, 0.9]
+    kps_one[0, 8] = [355, 195, 0.9]
+    kps_one[0, 9] = [312, 182, 0.9]
+    kps_one[0, 10] = [328, 182, 0.9]
+    kps_one[0, 11] = [295, 240, 0.9]
+    kps_one[0, 12] = [345, 240, 0.9]
+
+    # Dual-Panel crop must produce a wider composite (left context + divider + right zoomed hand/head)
+    kps_norm_1 = [[float(kps_one[0, i, 0]) / fw, float(kps_one[0, i, 1]) / fh, float(kps_one[0, i, 2])] for i in range(17)]
+    dual = extract_dual_panel_activity_crop(frame, (0.40, 0.22, 0.60, 0.78), kps_norm=kps_norm_1, panel_size=320)
+    assert dual is not None and dual.shape[1] > dual.shape[0]
+
+    # Confirmed phone-in-hand directly over open laptop MUST NOT be erased by clip_fast 'Working on Laptop'!
+    class _MockBoxes:
+        def __init__(self, xyxy, conf, cls):
+            self.xyxy = torch.tensor(xyxy, dtype=torch.float32)
+            self.conf = torch.tensor(conf, dtype=torch.float32)
+            self.cls = torch.tensor(cls, dtype=torch.float32)
+            self.id = None
+
+        def __len__(self):
+            return len(self.xyxy)
+
+    an = CameraZoneAnalyzer(camera_id=401)
+    pose_res = SimpleNamespace(
+        boxes=_MockBoxes([[256.0, 80.0, 384.0, 280.0]], [0.92], [0.0]),
+        keypoints=SimpleNamespace(data=torch.tensor(kps_one, dtype=torch.float32)),
+        names={0: "person"},
+        masks=None,
+        obb=None,
+        orig_shape=(fh, fw),
+    )
+    # Open laptop sits right in front of person while phone is held in hand over laptop!
+    det_res = SimpleNamespace(
+        boxes=_MockBoxes([[270.0, 155.0, 370.0, 225.0]], [0.85], [63.0]),
+        names={63: "laptop", 67: "cell phone"},
+        masks=None,
+        obb=None,
+        orig_shape=(fh, fw),
+    )
+    th_clip = DynamicThresholds(vlm_backend="clip_fast", enable_vlm_activity=True, vlm_min_confidence=0.60)
+    extra_ph = [(308.0 / fw, 174.0 / fh, 332.0 / fw, 198.0 / fh, 0.36)]
+    for t_i in (500.0, 500.6, 501.2):
+        an.process_frame(
+            (fh, fw), pose_res, det_res, th_clip, now=t_i,
+            frame_gray=np.full((fh, fw), 90, dtype=np.uint8),
+            extra_phone_boxes=extra_ph,
+            vlm_activities={1: {"activity": "Working on Laptop", "open_activity": "Laptop Work", "using_phone": False, "confidence": 0.78, "updated_at": t_i}},
+        )
+    assert an.last_overlay_persons and an.last_overlay_persons[0]["on_phone"] is True
+    assert an.last_overlay_persons[0]["activity_tag"] == "On Phone"
+
+    # Open-vocabulary Gemini VLM outputs arbitrary real-world action ("Eating Lunch") with ZERO hardcoded overrides!
+    an2 = CameraZoneAnalyzer(camera_id=402)
+    th_gem = DynamicThresholds(vlm_backend="gemini_api", enable_vlm_activity=True, vlm_min_confidence=0.60)
+    an2.process_frame(
+        (fh, fw), pose_res, det_res, th_gem, now=600.0,
+        frame_gray=np.full((fh, fw), 90, dtype=np.uint8),
+        vlm_activities={1: {"activity": "Eating / Drinking", "open_activity": "Eating Lunch", "using_phone": False, "confidence": 0.88, "updated_at": 600.0}},
+    )
+    assert an2.last_overlay_persons and an2.last_overlay_persons[0]["activity_tag"] == "Eating Lunch"
+
+
 
 
 

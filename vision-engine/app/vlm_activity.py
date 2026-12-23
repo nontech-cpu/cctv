@@ -36,6 +36,8 @@ logger = logging.getLogger("vision-engine.vlm")
 
 DEFAULT_CLIP_FAST_MODEL = "CLIP-ViT-B/32-OV"
 DEFAULT_LOCAL_VLM_MODEL = "llmware/Qwen2.5-VL-3B-Instruct-ov-int4"
+DEFAULT_GEMINI_VLM_MODEL = "gemini-2.5-flash"
+OPEN_VOCAB_VLM_BACKENDS: frozenset[str] = frozenset({"gemini_api", "openai_compatible", "openvino_local"})
 CLIP_PROMPT_VERSION = 2
 _CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
 _CLIP_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
@@ -110,18 +112,18 @@ CANONICAL_ACTIVITIES: tuple[str, ...] = (
 )
 
 VLM_ACTIVITY_PROMPT = (
-    "You are an office CCTV behavioral analyst. Judge strictly from the REAL IMAGE — ignore assumptions.\n"
-    "Look closely ONLY at the target person inside the bright CYAN highlighted box (the outer dimmed area is only context):\n"
-    "inspect their hands, smartphone, gaze direction, mouth/body orientation, desk items, and any coworker they are looking at.\n"
+    "You are a senior exam-proctoring & office CCTV behavioral analyst. Judge strictly from the REAL IMAGE — NEVER guess or assume.\n"
+    "If the image has TWO side-by-side panels: LEFT shows the target person inside the CYAN box with desk/coworker context; "
+    "RIGHT is a zoomed close-up of that SAME person's hands, lap, and head/ear (for equal front, side, and back accuracy).\n"
     "CRITICAL RULES:\n"
-    "- Ignore other people outside the cyan target box unless the target person is actively turned toward and talking with them.\n"
-    "- An open laptop on the desk does NOT mean \"Laptop Work\"!\n"
-    "- If the target person is talking/listening to or turned toward a nearby coworker (even next to an open laptop), choose \"Talking\" (using_phone: false).\n"
-    "- If the target person is holding or looking at a smartphone in their hand (even while sitting at or glancing toward an open laptop), choose \"Using Phone\" (using_phone: true).\n"
-    "- If the target person holds a phone to their ear, choose \"On Phone Call\" (using_phone: true).\n"
-    "- Resting a chin/cheek on an empty hand while looking at an open laptop or notebook (NO phone visible in hand) is \"Laptop Work\" or \"Writing Notes\" (using_phone: false).\n"
-    "- Back/side view: hunched over open laptop typing -> \"Laptop Work\"; elbow flared with hand behind ear -> \"On Phone Call\" (using_phone: true); head tilted down & elbows tucked in lap -> \"Using Phone\"; facing/turned toward coworker -> \"Talking\".\n"
-    "- Otherwise describe what the target person is ACTUALLY doing in a concise 2-3 word label (e.g. \"Laptop Work\", \"Drinking Tea\", \"Writing Notes\", \"Fixing Glasses\", \"Resting\", \"Walking\", \"Standing\", \"Sitting\").\n"
+    "- Ignore people outside the cyan target box unless the target person is actively turned toward and talking with them.\n"
+    "- An open laptop or monitor on the desk does NOT mean \"Laptop Work\"!\n"
+    "- If the target person is holding, scrolling, or looking at a smartphone in their hand/lap — EVEN directly in front of an open laptop — output \"Using Phone\" (using_phone: true).\n"
+    "- If the target person holds a phone to their ear (front, side, or back view), output \"On Phone Call\" (using_phone: true).\n"
+    "- Back/side view: inspect elbow flare, hand-to-ear, hunched typing, or head-down lap posture closely on the zoomed right panel.\n"
+    "- If talking/listening to a nearby coworker (even beside an open laptop), output \"Talking\" (using_phone: false).\n"
+    "- Do NOT restrict yourself to a fixed list: describe WHATEVER the target person is genuinely doing in a concise, honest 2-3 word label "
+    "(e.g. \"Laptop Work\", \"Using Phone\", \"Eating Lunch\", \"Drinking Water\", \"Writing Notes\", \"Reading Paper\", \"Packing Bag\", \"Stretching\", \"Resting\", \"Standing\", \"Sitting\").\n"
     "Also set \"desk_clutter_clothes\": true ONLY if unworn/folded/scattered clothes lie on a desk, table, or floor.\n"
     "Reply ONLY with valid JSON: "
     "{\"activity\":\"...\",\"using_phone\":false,\"detail\":\"short 3-6 word summary\",\"confidence\":0.0,\"desk_clutter_clothes\":false}"
@@ -196,6 +198,70 @@ def extract_person_context_crop(
             interpolation=cv2.INTER_AREA,
         )
     return cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+
+
+def extract_dual_panel_activity_crop(
+    frame_bgr: np.ndarray,
+    bbox_norm: tuple[float, float, float, float],
+    kps_norm: Any = None,
+    panel_size: int = 384,
+) -> Optional[np.ndarray]:
+    """Build a side-by-side Dual-Panel RGB crop (Left=Context+Cyan Spotlight, Right=2.5x Zoomed Hands/Head/Lap).
+
+    Gives open-vocabulary VLMs equal visual clarity on phones, hands, and desk objects across front,
+    side, and back camera profiles.
+    """
+    left_rgb = extract_person_context_crop(frame_bgr, bbox_norm, max_dim=panel_size, spotlight=True)
+    if left_rgb is None:
+        return None
+    h, w = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = bbox_norm
+    bw = max(0.02, float(x2 - x1))
+    bh = max(0.02, float(y2 - y1))
+
+    # Build tight hand + head/ear + lap focus box from pose keypoints (or upper-mid torso fallback for back views)
+    focus_pts: list[tuple[float, float]] = []
+    if kps_norm is not None and len(kps_norm) >= 11:
+        for idx in (0, 3, 4, 7, 8, 9, 10):
+            try:
+                if float(kps_norm[idx][2]) >= 0.22:
+                    focus_pts.append((float(kps_norm[idx][0]), float(kps_norm[idx][1])))
+            except Exception:
+                pass
+    if len(focus_pts) >= 2:
+        fx1 = max(0.0, min(p[0] for p in focus_pts) - 0.30 * bw)
+        fy1 = max(0.0, min(p[1] for p in focus_pts) - 0.14 * bh)
+        fx2 = min(1.0, max(p[0] for p in focus_pts) + 0.30 * bw)
+        fy2 = min(1.0, max(p[1] for p in focus_pts) + 0.28 * bh)
+    else:
+        fx1 = max(0.0, x1 - 0.06 * bw)
+        fy1 = max(0.0, y1 + 0.04 * bh)
+        fx2 = min(1.0, x2 + 0.06 * bw)
+        fy2 = min(1.0, y1 + 0.82 * bh)
+
+    rx1, ry1 = max(0, int(round(fx1 * w))), max(0, int(round(fy1 * h)))
+    rx2, ry2 = min(w, int(round(fx2 * w))), min(h, int(round(fy2 * h)))
+    if (rx2 - rx1) < 24 or (ry2 - ry1) < 24:
+        return left_rgb
+    zoom_bgr = frame_bgr[ry1:ry2, rx1:rx2]
+    # Mild LAB CLAHE on zoom crop reveals dark phones behind window glare / shadow
+    try:
+        lab = cv2.cvtColor(zoom_bgr, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        l_eq = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(4, 4)).apply(l_ch)
+        zoom_bgr = cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+    except Exception:
+        pass
+    right_rgb = cv2.cvtColor(zoom_bgr, cv2.COLOR_BGR2RGB)
+
+    target_h = left_rgb.shape[0]
+    rz_h, rz_w = right_rgb.shape[:2]
+    scale_r = float(target_h) / float(max(1, rz_h))
+    new_rw = max(48, min(panel_size, int(round(rz_w * scale_r))))
+    interp_r = cv2.INTER_CUBIC if scale_r > 1.0 else cv2.INTER_AREA
+    right_resized = cv2.resize(right_rgb, (new_rw, target_h), interpolation=interp_r)
+    divider = np.full((target_h, 3, 3), 240, dtype=np.uint8)
+    return np.concatenate([left_rgb, divider, right_resized], axis=1)
 
 
 def normalize_vlm_activity(raw_label: str) -> str:
@@ -395,6 +461,18 @@ class VLMActivityEngine:
                 "detail": "CLIP cache missing — run bootstrap_all_models.py (~338 MB once)",
                 "model": DEFAULT_CLIP_FAST_MODEL,
             }
+        if backend == "gemini_api":
+            has_key = bool((cfg.api_key if cfg else "").strip() or os.environ.get("GEMINI_API_KEY", "").strip())
+            g_model = (
+                DEFAULT_GEMINI_VLM_MODEL
+                if (not model_id or model_id in {DEFAULT_CLIP_FAST_MODEL, DEFAULT_LOCAL_VLM_MODEL})
+                else model_id
+            )
+            if not has_key:
+                return {"state": "missing", "detail": "Gemini API Key not set (Settings -> Activity AI)", "model": g_model}
+            if self._last_error:
+                return {"state": "error", "detail": self._last_error[:90], "model": g_model}
+            return {"state": "ready", "detail": f"Gemini Vision Active ({g_model})", "model": g_model}
         if backend == "openai_compatible":
             has_url = bool((cfg.api_base_url if cfg else "").strip())
             if not has_url:
@@ -774,6 +852,65 @@ class VLMActivityEngine:
             logger.debug("OpenAI-compatible VLM request failed (%s): %s", endpoint, exc)
             return None
 
+    def _infer_gemini_api(
+        self,
+        crop_rgb: np.ndarray,
+        cfg: VLMConfig,
+        scene_context: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Query Google Gemini Vision REST API directly (zero extra deps, ~0.4s latency, 0% local CPU load)."""
+        api_key = (cfg.api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            return None
+        model_name = (cfg.model_id or "").strip()
+        if not model_name or model_name in {DEFAULT_CLIP_FAST_MODEL, DEFAULT_LOCAL_VLM_MODEL}:
+            model_name = DEFAULT_GEMINI_VLM_MODEL
+        base_override = (cfg.api_base_url or "").strip().rstrip("/")
+        if base_override and "generativelanguage.googleapis.com" in base_override:
+            endpoint = f"{base_override}/{model_name}:generateContent?key={api_key}"
+        else:
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+
+        bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
+        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        if not ok:
+            return None
+        b64_img = base64.b64encode(bytes(enc)).decode("ascii")
+        prompt = build_vlm_activity_prompt(scene_context)
+
+        body = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 140,
+                "responseMimeType": "application/json",
+            },
+        }
+        try:
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "VisionOps-CCTV/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            cands = data.get("candidates") or []
+            parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+            raw_text = " ".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+            return parse_vlm_activity_json(raw_text)
+        except Exception as exc:
+            self._last_error = f"Gemini API error: {exc}"
+            logger.debug("Gemini Vision request failed (%s): %s", model_name, exc)
+            return None
+
     def classify_person_crop(
         self,
         crop_rgb: np.ndarray,
@@ -786,6 +923,8 @@ class VLMActivityEngine:
         backend = (cfg.backend or "clip_fast").strip().lower()
         if backend == "clip_fast":
             out = self._infer_clip_fast(crop_rgb, cfg, scene_context=scene_context)
+        elif backend == "gemini_api":
+            out = self._infer_gemini_api(crop_rgb, cfg, scene_context=scene_context)
         elif backend == "openai_compatible":
             out = self._infer_openai_compatible(crop_rgb, cfg, scene_context=scene_context)
         elif backend == "openvino_local":

@@ -984,8 +984,12 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                                     vlm_model_id:
                                       e.target.value === "clip_fast"
                                         ? "CLIP-ViT-B/32-OV"
+                                        : e.target.value === "gemini_api"
+                                        ? "gemini-2.5-flash"
                                         : e.target.value === "openvino_local" &&
-                                          (!prev.vlm_model_id || prev.vlm_model_id === "CLIP-ViT-B/32-OV")
+                                          (!prev.vlm_model_id ||
+                                            prev.vlm_model_id === "CLIP-ViT-B/32-OV" ||
+                                            prev.vlm_model_id === "gemini-2.5-flash")
                                         ? "llmware/Qwen2.5-VL-3B-Instruct-ov-int4"
                                         : prev.vlm_model_id,
                                   }
@@ -994,8 +998,9 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                           }
                           className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
                         >
-                          <option value="clip_fast">Fast CLIP ViT-B/32 (OpenVINO / CUDA — 122 ms CPU, Free Recommended)</option>
-                          <option value="openvino_local">Heavy Local VLM (Qwen2.5-VL-3B INT4 — 2.8 GB)</option>
+                          <option value="gemini_api">Gemini Vision API (Zero Hardcoding — Open-Vocab, 0% CPU Load, Recommended)</option>
+                          <option value="clip_fast">Fast CLIP ViT-B/32 (Offline Local OpenVINO / CUDA — 122 ms CPU)</option>
+                          <option value="openvino_local">Heavy Local VLM (Qwen2.5-VL-3B INT4 — 2.8 GB Offline)</option>
                           <option value="openai_compatible">OpenAI-Compatible Endpoint (Ollama / Cloud API)</option>
                           <option value="off">Off (Use RF-DETR + Pose Only)</option>
                         </select>
@@ -1013,10 +1018,36 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                               prev ? { ...prev, vlm_model_id: e.target.value } : prev
                             )
                           }
-                          placeholder="CLIP-ViT-B/32-OV"
+                          placeholder={
+                            form.vlm_backend === "gemini_api"
+                              ? "gemini-2.5-flash"
+                              : "CLIP-ViT-B/32-OV"
+                          }
                           className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
                         />
                       </div>
+
+                      {form.vlm_backend === "gemini_api" && (
+                        <div className="space-y-1 sm:col-span-2">
+                          <label className="block text-xs font-medium text-slate-200">
+                            Gemini API Key (AI Studio)
+                          </label>
+                          <input
+                            type="password"
+                            value={form.vlm_api_key || ""}
+                            onChange={(e) =>
+                              setForm((prev) =>
+                                prev ? { ...prev, vlm_api_key: e.target.value } : prev
+                              )
+                            }
+                            placeholder="AIza..."
+                            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                          />
+                          <p className="text-[11px] text-slate-400">
+                            Uses dual-panel zoomed hand + context crops for true open-vocabulary front/side/back recognition with zero hardcoded labels.
+                          </p>
+                        </div>
+                      )}
 
                       {form.vlm_backend === "openai_compatible" && (
                         <>

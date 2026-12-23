@@ -84,7 +84,7 @@ export interface SystemSettings {
   phone_hold_grace_seconds: number;
   overlay_font_scale: number;
   enable_vlm_activity: boolean;
-  vlm_backend: "clip_fast" | "openvino_local" | "openai_compatible" | "off";
+  vlm_backend: "clip_fast" | "gemini_api" | "openvino_local" | "openai_compatible" | "off";
   vlm_model_id: string;
   vlm_api_base_url: string;
   vlm_api_key: string;
@@ -352,6 +352,22 @@ export interface EmployeePhotoUploadOut {
   employee: Employee;
   added_count: number;
   scores: number[];
+  similarity_warnings?: string[];
+}
+
+export interface DetectedLiveFace {
+  index: number;
+  bbox_norm: [number, number, number, number];
+  score: number;
+  width_px: number;
+  height_px: number;
+  crop_b64: string;
+}
+
+export interface DetectedLiveFacesResponse {
+  camera_id: number;
+  camera_name: string;
+  faces: DetectedLiveFace[];
 }
 
 export interface AttendanceSession {

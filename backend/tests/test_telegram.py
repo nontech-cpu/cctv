@@ -68,3 +68,35 @@ def test_send_telegram_chat_not_found_includes_start_hint():
     assert ok is False
     assert "@MyOfficeCCTVBot" in msg
     assert "/start" in msg
+
+
+def test_send_telegram_photo_sync_and_door_alert_types():
+    from app.telegram_notifier import (
+        format_telegram_alert,
+        send_telegram_photo_sync,
+        should_dispatch_telegram,
+    )
+
+    assert should_dispatch_telegram("EMPLOYEE_ARRIVED", attendance_only=True) is True
+    assert should_dispatch_telegram("EMPLOYEE_DEPARTED", attendance_only=True) is True
+    assert should_dispatch_telegram("EMPLOYEE_RETURNED", attendance_only=True) is True
+    assert "Main Door" in format_telegram_alert(
+        {"event_type": "EMPLOYEE_DEPARTED", "message": "Pari exited via Main Door at 19:22 (session: 2h 10m)."}
+    )
+    assert "Main Door" in format_telegram_alert(
+        {"event_type": "EMPLOYEE_RETURNED", "message": "Pari returned via Main Door at 19:28 (away 6m)."}
+    )
+
+    captured_urls: list[str] = []
+
+    def _fake_urlopen(req, timeout=8.0):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        captured_urls.append(url)
+        return _MockResp({"ok": True, "result": {"message_id": 42}})
+
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        ok, info = send_telegram_photo_sync(
+            "123:ABC", "7284786622", b"\xff\xd8\xff\xe0FAKEJPEG\xff\xd9", "🚪 Pari exited at 19:22"
+        )
+    assert ok is True and "photo" in info.lower()
+    assert any(u.endswith("/sendPhoto") for u in captured_urls)

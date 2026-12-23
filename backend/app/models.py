@@ -64,7 +64,7 @@ class SystemSettings(Base):
     enable_body_reid: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     body_reid_threshold: Mapped[float] = mapped_column(Float, default=0.62, nullable=False)
     body_reid_margin: Mapped[float] = mapped_column(Float, default=0.08, nullable=False)
-    face_match_margin: Mapped[float] = mapped_column(Float, default=0.07, nullable=False)
+    face_match_margin: Mapped[float] = mapped_column(Float, default=0.08, nullable=False)
     face_temporal_window: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     track_stitch_window_seconds: Mapped[float] = mapped_column(Float, default=20.0, nullable=False)
     stitch_reid_threshold: Mapped[float] = mapped_column(Float, default=0.58, nullable=False)

@@ -15,7 +15,9 @@ from app.config import get_settings
 logger = logging.getLogger("backend.telegram")
 
 # Strictly attendance-related event types sent when `telegram_attendance_only` is enabled.
-ATTENDANCE_ALERT_TYPES: frozenset[str] = frozenset({"EMPLOYEE_ARRIVED"})
+ATTENDANCE_ALERT_TYPES: frozenset[str] = frozenset(
+    {"EMPLOYEE_ARRIVED", "EMPLOYEE_DEPARTED", "EMPLOYEE_RETURNED"}
+)
 PHONE_ALERT_TYPES: frozenset[str] = frozenset({"PHONE_USAGE_ALERT"})
 
 
@@ -51,12 +53,18 @@ def should_dispatch_telegram(
 
 
 def format_telegram_alert(alert: dict[str, Any]) -> str:
-    """Format a concise, readable Telegram message for an attendance, phone, or floor alert."""
+    """Format a concise, readable 24-hour Telegram message for attendance, door IN/OUT, phone, or floor alerts."""
     et = (alert.get("event_type") or "").strip().upper()
     sev = (alert.get("severity") or "info").strip().lower()
     msg = (alert.get("message") or "").strip()
     zone_name = (alert.get("zone_name") or "").strip()
-    if et in ATTENDANCE_ALERT_TYPES:
+    if et == "EMPLOYEE_DEPARTED":
+        icon = "🚪"
+        header = "Office Exit (Main Door)"
+    elif et == "EMPLOYEE_RETURNED":
+        icon = "🔄"
+        header = "Office Return (Main Door)"
+    elif et in ATTENDANCE_ALERT_TYPES:
         icon = "⚠️" if sev == "warning" else "✅"
         header = "Office Attendance Alert"
     elif et in PHONE_ALERT_TYPES:
@@ -232,8 +240,65 @@ def send_telegram_message_sync(
         return False, str(exc)
 
 
-def dispatch_telegram_alerts_async(alerts: list[dict[str, Any]], settings: Any) -> int:
-    """Filter qualifying alerts and send them to Telegram in a daemon thread (zero request stall)."""
+def send_telegram_photo_sync(
+    bot_token: str,
+    chat_id: str,
+    jpeg_bytes: bytes,
+    caption: str,
+    timeout: float = 8.0,
+) -> tuple[bool, str]:
+    """Send an in-RAM JPEG snapshot with caption via Telegram /sendPhoto (zero disk writes)."""
+    token = (bot_token or "").strip()
+    cid = (chat_id or "").strip()
+    if not token or not cid or not jpeg_bytes:
+        return send_telegram_message_sync(token, cid, caption, timeout=timeout)
+
+    boundary = "----VisionOpsTelegramPhotoBoundary987654"
+    parts: list[bytes] = []
+    for field_name, field_val in (("chat_id", cid), ("caption", caption[:1024])):
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{field_name}"\r\n\r\n'
+                f"{field_val}\r\n"
+            ).encode("utf-8")
+        )
+    parts.append(
+        (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="photo"; filename="snapshot.jpg"\r\n'
+            "Content-Type: image/jpeg\r\n\r\n"
+        ).encode("utf-8")
+        + jpeg_bytes
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw else {}
+            if parsed.get("ok"):
+                return True, "Telegram photo delivered."
+            return send_telegram_message_sync(token, cid, caption, timeout=timeout)
+    except Exception:
+        return send_telegram_message_sync(token, cid, caption, timeout=timeout)
+
+
+def dispatch_telegram_alerts_async(
+    alerts: list[dict[str, Any]],
+    settings: Any,
+    snapshot_lookup: Any = None,
+) -> int:
+    """Filter qualifying alerts and send them (with optional in-RAM snapshot photo) in a daemon thread."""
     if not alerts:
         return 0
     enabled, token, chat_id, attendance_only = resolve_telegram_config(settings)
@@ -253,11 +318,23 @@ def dispatch_telegram_alerts_async(alerts: list[dict[str, Any]], settings: Any) 
     if not selected:
         return 0
 
-    messages = [format_telegram_alert(a) for a in selected]
+    payloads: list[tuple[str, bytes | None]] = []
+    for a in selected:
+        text = format_telegram_alert(a)
+        photo_bytes: bytes | None = None
+        if callable(snapshot_lookup) and a.get("camera_id") is not None:
+            try:
+                photo_bytes = snapshot_lookup(int(a["camera_id"]))
+            except Exception:
+                photo_bytes = None
+        payloads.append((text, photo_bytes))
 
     def _worker() -> None:
-        for text in messages:
-            ok, info = send_telegram_message_sync(token, chat_id, text)
+        for text, photo_bytes in payloads:
+            if photo_bytes:
+                ok, info = send_telegram_photo_sync(token, chat_id, photo_bytes, text)
+            else:
+                ok, info = send_telegram_message_sync(token, chat_id, text)
             if not ok:
                 logger.warning("Telegram delivery failed: %s", info)
 

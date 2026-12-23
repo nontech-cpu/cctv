@@ -31,8 +31,8 @@ def _parse_shift_dt(hhmm: str, ref_local: datetime, fallback_hour: int = 19) -> 
         return ref_local.replace(hour=fallback_hour, minute=0, second=0, microsecond=0)
 
 
-def _fmt_hhmm_12h(dt: datetime) -> str:
-    return dt.strftime("%I:%M %p").lstrip("0")
+def _fmt_hhmm_24h(dt: datetime) -> str:
+    return dt.strftime("%H:%M")
 
 
 def _fmt_span(seconds: float) -> str:
@@ -149,18 +149,18 @@ def evaluate_shift_summaries(
         phone_total_sec = sum(max(0.0, float(s.duration_seconds)) for s in p_list)
         phone_sessions_parts: list[str] = []
         for s in p_list[-4:]:
-            s_st = _fmt_hhmm_12h(s.started_at.replace(tzinfo=timezone.utc).astimezone())
-            s_en = _fmt_hhmm_12h((s.ended_at or s.last_phone_at).replace(tzinfo=timezone.utc).astimezone())
+            s_st = _fmt_hhmm_24h(s.started_at.replace(tzinfo=timezone.utc).astimezone())
+            s_en = _fmt_hhmm_24h((s.ended_at or s.last_phone_at).replace(tzinfo=timezone.utc).astimezone())
             phone_sessions_parts.append(f"{s_st}–{s_en}")
         phone_sessions_text = ", ".join(phone_sessions_parts)
         phone_total_text = _fmt_span(phone_total_sec) if phone_total_sec >= 30.0 else ""
 
         msg = format_shift_summary_message(
             employee_name=emp.name,
-            first_seen_str=_fmt_hhmm_12h(first_local),
-            last_seen_str=_fmt_hhmm_12h(last_local),
-            shift_start_str=_fmt_hhmm_12h(shift_start_dt),
-            shift_end_str=_fmt_hhmm_12h(shift_end_dt),
+            first_seen_str=_fmt_hhmm_24h(first_local),
+            last_seen_str=_fmt_hhmm_24h(last_local),
+            shift_start_str=_fmt_hhmm_24h(shift_start_dt),
+            shift_end_str=_fmt_hhmm_24h(shift_end_dt),
             span_text=_fmt_span(span_sec),
             phone_total_text=phone_total_text,
             phone_sessions_text=phone_sessions_text,

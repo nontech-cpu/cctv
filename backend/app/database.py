@@ -263,6 +263,13 @@ def _ensure_settings_columns() -> None:
             )
             conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v3_upgrade_cpu_rfdetr_small')"))
 
+        if "v4_production_accuracy_upgrade" not in applied_migrations:
+            # Tighten face_match_margin slightly on legacy untouched DBs to eliminate cross-employee face swaps
+            conn.execute(
+                text("UPDATE system_settings SET face_match_margin = 0.08 WHERE ABS(face_match_margin - 0.07) < 0.005")
+            )
+            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v4_production_accuracy_upgrade')"))
+
         # Clean up any stale restaurant alerts in Office CCTV mode (skip during pytest fixtures testing legacy modes)
         if not os.environ.get("PYTEST_CURRENT_TEST") and "alert_events" in inspector.get_table_names():
             conn.execute(
