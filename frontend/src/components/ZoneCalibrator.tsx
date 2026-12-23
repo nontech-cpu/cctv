@@ -17,7 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
-import type { AutoDetectMode, Camera, Zone, ZoneType } from "../types";
+import type { AutoDetectMode, Camera, Zone, ZoneAuditResponse, ZoneType } from "../types";
 
 interface Props {
   cameras: Camera[];
@@ -127,6 +127,8 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
   const [autoDetecting, setAutoDetecting] = useState(false);
   const [snappingPoint, setSnappingPoint] = useState<[number, number] | null>(null);
   const [savingAll, setSavingAll] = useState(false);
+  const [auditing, setAuditing] = useState(false);
+  const [zoneAudit, setZoneAudit] = useState<ZoneAuditResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [hasSnapshot, setHasSnapshot] = useState(false);
@@ -141,6 +143,26 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
       setSelectedCamId(cameras[0].id);
     }
   }, [cameras, selectedCamId]);
+
+  useEffect(() => {
+    setZoneAudit(null);
+  }, [selectedCamId]);
+
+  const handleAuditZones = async () => {
+    if (selectedCamId === null) return;
+    setAuditing(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.getCameraZoneAudit(selectedCamId);
+      setZoneAudit(res);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to audit zones."
+      );
+    } finally {
+      setAuditing(false);
+    }
+  };
 
   const cameraZones = zones.filter((z) => z.camera_id === selectedCamId);
 
@@ -1393,9 +1415,92 @@ export function ZoneCalibrator({ cameras, zones, onRefresh }: Props) {
           </div>
 
           <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-3">
-            <h3 className="text-sm font-semibold text-white">
-              Saved Zones ({cameraZones.length})
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white">
+                Saved Zones ({cameraZones.length})
+              </h3>
+              <button
+                type="button"
+                disabled={auditing || selectedCamId === null}
+                onClick={() => void handleAuditZones()}
+                className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-45"
+              >
+                <Sparkles className="h-3 w-3" />
+                {auditing ? "Auditing..." : "Audit & Suggest"}
+              </button>
+            </div>
+            {zoneAudit && (
+              <div className="rounded-lg border border-slate-700/80 bg-slate-950 p-3 space-y-2 text-[11px]">
+                <div className="flex items-center justify-between text-slate-400">
+                  <span className="font-semibold text-slate-200">
+                    Zone Audit ({zoneAudit.sample_count} heatmap samples)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setZoneAudit(null)}
+                    className="text-slate-500 hover:text-white"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+                {zoneAudit.overlaps.length === 0 &&
+                  zoneAudit.cold_zones.length === 0 &&
+                  zoneAudit.suggestions.length === 0 && (
+                    <div className="text-emerald-400">
+                      All saved zones look clean with no major overlaps or uncovered hotspots.
+                    </div>
+                  )}
+                {zoneAudit.overlaps.map((ov, idx) => (
+                  <div
+                    key={`ov-${idx}`}
+                    className="rounded border border-rose-500/35 bg-rose-950/20 px-2 py-1.5 text-rose-200"
+                  >
+                    {ov.message}
+                  </div>
+                ))}
+                {zoneAudit.cold_zones.map((cz) => (
+                  <div
+                    key={`cz-${cz.zone_id}`}
+                    className="rounded border border-amber-500/30 bg-amber-950/15 px-2 py-1.5 text-amber-200"
+                  >
+                    {cz.message}
+                  </div>
+                ))}
+                {zoneAudit.suggestions.map((s, idx) => (
+                  <div
+                    key={`sg-${idx}`}
+                    className="flex items-start justify-between gap-2 rounded border border-sky-500/35 bg-sky-950/20 px-2 py-1.5"
+                  >
+                    <div className="min-w-0 flex-1 text-sky-200">
+                      <div className="font-semibold">{s.label}</div>
+                      <div className="text-[10px] text-sky-300/80">{s.message}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const tempId = `suggest-${Date.now()}-${idx}`;
+                        setDraftZones((prev) => [
+                          ...prev,
+                          {
+                            tempId,
+                            name: s.label,
+                            zone_type: s.zone_type,
+                            points: s.points,
+                            origin: "auto",
+                            sourceLabel: "Heatmap Suggest",
+                          },
+                        ]);
+                        setSelectedTarget({ kind: "draft", tempId });
+                        setSuccessMsg(`Added "${s.label}" to Draft Zones — rename & Save All Zones.`);
+                      }}
+                      className="shrink-0 rounded bg-sky-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-sky-500"
+                    >
+                      Add to Drafts
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             {cameraZones.some(
               (z) =>
                 (savedTypeEdits[z.id] ?? z.zone_type) === "walkway" &&

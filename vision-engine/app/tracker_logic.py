@@ -913,6 +913,10 @@ class CameraZoneAnalyzer:
         self._zone_occupant_names: dict[int, list[str]] = {}
         self._zone_activity_tag: dict[int, str] = {}
         self._person_dwell_seconds: dict[int, float] = {}
+        self._heatmap_grid_w: int = 16
+        self._heatmap_grid_h: int = 9
+        self._heatmap_delta = np.zeros((9, 16), dtype=np.float32)
+        self._heatmap_sample_count: int = 0
         self._person_phone_seconds: dict[int, float] = {}
         self._person_on_phone_last: dict[int, float] = {}
         self._phone_roi_cursor: int = 0
@@ -3926,7 +3930,38 @@ class CameraZoneAnalyzer:
         self.last_overlay_persons = overlay_persons
         self._last_office_mode = not bool(thresholds.enable_waiter_call_alerts)
 
+        # Accumulate lightweight 16x9 spatial occupancy dwell grid in RAM (< 1 KB, 0% FPS overhead)
+        if overlay_persons:
+            dt_w = float(max(0.05, min(2.0, observed_dt)))
+            gw, gh = self._heatmap_grid_w, self._heatmap_grid_h
+            for op_hm in overlay_persons:
+                bn_hm = op_hm.get("bbox_norm")
+                if not bn_hm or len(bn_hm) < 4:
+                    continue
+                hx_hm = max(0.0, min(0.9999, (float(bn_hm[0]) + float(bn_hm[2])) * 0.5))
+                # Use torso/lower-body anchor (72% down bbox) so seated & standing bins align cleanly with desks/doors
+                hy_hm = max(0.0, min(0.9999, float(bn_hm[1]) + 0.72 * (float(bn_hm[3]) - float(bn_hm[1]))))
+                gx = int(hx_hm * gw)
+                gy = int(hy_hm * gh)
+                self._heatmap_delta[gy, gx] += dt_w
+            self._heatmap_sample_count += len(overlay_persons)
+
         return observations, staff_tracks_active
+
+    def pop_heatmap_delta(self) -> Optional[dict[str, Any]]:
+        """Return and clear accumulated 16x9 spatial dwell delta for periodic SQLite merge."""
+        if self._heatmap_sample_count <= 0:
+            return None
+        cells = [round(float(v), 3) for v in self._heatmap_delta.reshape(-1).tolist()]
+        sc = int(self._heatmap_sample_count)
+        self._heatmap_delta.fill(0.0)
+        self._heatmap_sample_count = 0
+        return {
+            "grid_w": self._heatmap_grid_w,
+            "grid_h": self._heatmap_grid_h,
+            "cells": cells,
+            "sample_count": sc,
+        }
 
     def get_live_monitor_summary(self, now: Optional[float] = None) -> dict[str, Any]:
         """Return live object inventory counts + per-desk & per-person On-Phone monitoring summary."""

@@ -112,8 +112,71 @@ class SystemSettings(Base):
     auto_hardware_tune: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     detected_hardware_tier: Mapped[str] = mapped_column(String(32), default="auto", nullable=False)
     max_stream_width: Mapped[int] = mapped_column(Integer, default=960, nullable=False)
+    unknown_visitor_alert_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    unknown_visitor_dwell_seconds: Mapped[float] = mapped_column(Float, default=20.0, nullable=False)
+    unknown_visitor_cooldown_seconds: Mapped[float] = mapped_column(Float, default=180.0, nullable=False)
+    unknown_visitor_after_hours_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    office_hours_start: Mapped[str] = mapped_column(String(8), default="09:00", nullable=False)
+    office_hours_end: Mapped[str] = mapped_column(String(8), default="20:00", nullable=False)
+    focus_phone_penalty_weight: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    focus_late_penalty_per_min: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
     tryon_gpu_dispatch_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class ActivityInterval(Base):
+    """Transition-only per-person activity interval powering 24h swimlane timelines & analytics."""
+
+    __tablename__ = "activity_intervals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    employee_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("employees.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    person_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    person_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    date_str: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    camera_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    activity: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    evidence: Mapped[str] = mapped_column(String(96), default="", nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    duration_seconds: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
+
+
+class SpatialHeatmapDay(Base):
+    """Daily aggregated 16x9 spatial occupancy dwell matrix per camera (< 2 KB/day)."""
+
+    __tablename__ = "spatial_heatmap_days"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    camera_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    date_str: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    grid_w: Mapped[int] = mapped_column(Integer, default=16, nullable=False)
+    grid_h: Mapped[int] = mapped_column(Integer, default=9, nullable=False)
+    cells_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    sample_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class ActivityFeedback(Base):
+    """Operator-submitted 'Wrong label?' corrections powering AI self-diagnostics & accuracy tracking."""
+
+    __tablename__ = "activity_feedback"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    camera_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    employee_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    person_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    predicted_activity: Mapped[str] = mapped_column(String(64), nullable=False)
+    corrected_activity: Mapped[str] = mapped_column(String(64), nullable=False)
+    evidence: Mapped[str] = mapped_column(String(96), default="", nullable=False)
+    note: Mapped[str] = mapped_column(String(256), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
 
 
 class Camera(Base):

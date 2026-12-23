@@ -3652,6 +3652,24 @@ def test_overhead_typing_stationary_wrist_hull_and_chin_rest_not_on_phone():
     assert ev_last.active_phone_use is False and ev_last.activity_tag != "On Phone", f"Chin rest wrongly flagged: {ev_last}"
 
 
+def test_spatial_heatmap_delta_accumulates_and_resets():
+    an = CameraZoneAnalyzer(camera_id=7)
+    pose_res = _make_pose_result(
+        boxes=[[600.0, 200.0, 760.0, 560.0]],
+        kps_list=[_build_person_kps(cx=680.0, shoulder_y=280.0, hip_y=400.0, knee_y=460.0, left_wrist_y=390.0)],
+        confs=[0.9],
+    )
+    an.process_frame((720, 1280), pose_res, None, DynamicThresholds(), now=100.0)
+    delta = an.pop_heatmap_delta()
+    assert delta is not None
+    assert delta["grid_w"] == 16 and delta["grid_h"] == 9
+    assert len(delta["cells"]) == 144
+    assert delta["sample_count"] == 1
+    assert abs(sum(delta["cells"]) - 0.25) < 0.01
+    # Second pop right after reset should return None (no duplicate writes!)
+    assert an.pop_heatmap_delta() is None
+
+
 
 
 

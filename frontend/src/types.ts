@@ -102,6 +102,14 @@ export interface SystemSettings {
   auto_hardware_tune?: boolean;
   detected_hardware_tier?: string;
   max_stream_width?: number;
+  unknown_visitor_alert_enabled?: boolean;
+  unknown_visitor_dwell_seconds?: number;
+  unknown_visitor_cooldown_seconds?: number;
+  unknown_visitor_after_hours_only?: boolean;
+  office_hours_start?: string;
+  office_hours_end?: string;
+  focus_phone_penalty_weight?: number;
+  focus_late_penalty_per_min?: number;
   updated_at: string;
 }
 
@@ -353,6 +361,133 @@ export interface EmployeePhotoUploadOut {
   added_count: number;
   scores: number[];
   similarity_warnings?: string[];
+}
+
+export interface SpatialHeatmapResponse {
+  camera_id: number;
+  date_str: string;
+  grid_w: number;
+  grid_h: number;
+  cells: number[];
+  raw_cells: number[];
+  max_value: number;
+  sample_count: number;
+}
+
+export interface ZoneAuditOverlap {
+  zone_a_id: number;
+  zone_a_name: string;
+  zone_b_id: number;
+  zone_b_name: string;
+  iou: number;
+  message: string;
+}
+
+export interface ZoneAuditSuggestion {
+  label: string;
+  zone_type: ZoneType;
+  score: number;
+  points: [number, number][];
+  message: string;
+}
+
+export interface ZoneAuditResponse {
+  camera_id: number;
+  date_str: string;
+  sample_count: number;
+  overlaps: ZoneAuditOverlap[];
+  cold_zones: Array<{ zone_id: number; name: string; zone_type: string; message: string }>;
+  suggestions: ZoneAuditSuggestion[];
+}
+
+export interface AnalyticsOverviewResponse {
+  start_date: string;
+  end_date: string;
+  days_count: number;
+  summary: {
+    total_employees_seen: number;
+    total_present_minutes: number;
+    total_phone_minutes: number;
+    total_activity_minutes: number;
+    total_alerts: number;
+    avg_focus_score: number;
+  };
+  formula: {
+    phone_penalty_weight: number;
+    late_penalty_per_min: number;
+    description: string;
+  };
+  activity_breakdown: Array<{ activity: string; seconds: number; minutes: number; percent: number }>;
+  hourly_matrix: number[][];
+  hourly_phone_minutes: number[];
+  hourly_door_in: number[];
+  hourly_door_out: number[];
+  leaderboard: Array<{
+    employee_id: number;
+    name: string;
+    department: string;
+    days_present: number;
+    late_days: number;
+    total_late_minutes: number;
+    total_present_minutes: number;
+    total_phone_minutes: number;
+    phone_ratio_percent: number;
+    focus_score: number;
+  }>;
+}
+
+export interface TimelineSegment {
+  id: number;
+  activity: string;
+  evidence: string;
+  camera_id: number;
+  started_at: string;
+  ended_at: string;
+  start_label: string;
+  end_label: string;
+  start_min: number;
+  end_min: number;
+  duration_seconds: number;
+  is_active: boolean;
+}
+
+export interface EmployeeTimelineResponse {
+  date_str: string;
+  lanes: Array<{
+    person_key: string;
+    employee_id: number | null;
+    name: string;
+    segments: TimelineSegment[];
+    sessions: Array<{ in_label: string; out_label: string; start_min: number; end_min: number; status: string }>;
+  }>;
+}
+
+export interface AIDiagnosticsResponse {
+  enrollment_audit: Array<{
+    employee_id: number;
+    name: string;
+    photo_count: number;
+    consistency: number;
+    nearest_other_name: string;
+    nearest_other_sim: number;
+    quality_score: number;
+    issues: string[];
+  }>;
+  camera_health: Array<
+    CameraHealthTelemetry & { brightness?: number; glare_pct?: number; sharpness?: number }
+  >;
+  pipeline_latency: { fps: number; pose_ms: number; obj_ms: number; vlm_s: number; vlm_state: string };
+  feedback_total: number;
+  top_confusions: Array<{ pair: string; count: number }>;
+  recent_feedback: Array<{
+    id: number;
+    camera_id: number;
+    person_name: string;
+    predicted_activity: string;
+    corrected_activity: string;
+    note: string;
+    created_at: string;
+  }>;
 }
 
 export interface DetectedLiveFace {

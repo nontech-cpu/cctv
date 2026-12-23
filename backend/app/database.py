@@ -197,6 +197,14 @@ def _ensure_settings_columns() -> None:
         "auto_hardware_tune": "ALTER TABLE system_settings ADD COLUMN auto_hardware_tune BOOLEAN NOT NULL DEFAULT 1",
         "detected_hardware_tier": "ALTER TABLE system_settings ADD COLUMN detected_hardware_tier VARCHAR(32) NOT NULL DEFAULT 'auto'",
         "max_stream_width": "ALTER TABLE system_settings ADD COLUMN max_stream_width INTEGER NOT NULL DEFAULT 960",
+        "unknown_visitor_alert_enabled": "ALTER TABLE system_settings ADD COLUMN unknown_visitor_alert_enabled BOOLEAN NOT NULL DEFAULT 0",
+        "unknown_visitor_dwell_seconds": "ALTER TABLE system_settings ADD COLUMN unknown_visitor_dwell_seconds FLOAT NOT NULL DEFAULT 20.0",
+        "unknown_visitor_cooldown_seconds": "ALTER TABLE system_settings ADD COLUMN unknown_visitor_cooldown_seconds FLOAT NOT NULL DEFAULT 180.0",
+        "unknown_visitor_after_hours_only": "ALTER TABLE system_settings ADD COLUMN unknown_visitor_after_hours_only BOOLEAN NOT NULL DEFAULT 0",
+        "office_hours_start": "ALTER TABLE system_settings ADD COLUMN office_hours_start VARCHAR(8) NOT NULL DEFAULT '09:00'",
+        "office_hours_end": "ALTER TABLE system_settings ADD COLUMN office_hours_end VARCHAR(8) NOT NULL DEFAULT '20:00'",
+        "focus_phone_penalty_weight": "ALTER TABLE system_settings ADD COLUMN focus_phone_penalty_weight FLOAT NOT NULL DEFAULT 1.0",
+        "focus_late_penalty_per_min": "ALTER TABLE system_settings ADD COLUMN focus_late_penalty_per_min FLOAT NOT NULL DEFAULT 0.5",
     }
     first_vlm_upgrade = "enable_vlm_activity" not in existing
     with engine.begin() as conn:

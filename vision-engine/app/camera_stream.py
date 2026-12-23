@@ -59,6 +59,10 @@ class CameraStream:
         self._measured_fps: float = 0.0
         self._fps_window_t0: float = time.monotonic()
         self._fps_window_frames: int = 0
+        self._quality_last_at: float = 0.0
+        self._quality_brightness: float = 0.0
+        self._quality_glare_pct: float = 0.0
+        self._quality_sharpness: float = 0.0
 
     def update_capture_profile(
         self,
@@ -89,6 +93,18 @@ class CameraStream:
     def get_health_snapshot(self) -> dict:
         with self._lock:
             age = round(max(0.0, time.monotonic() - self._latest_timestamp), 1) if self._latest_timestamp > 0 else -1.0
+            frame_ref = self._latest_frame
+        now_m = time.monotonic()
+        if frame_ref is not None and (now_m - self._quality_last_at) >= 5.0:
+            self._quality_last_at = now_m
+            try:
+                small = cv2.resize(frame_ref, (320, 180), interpolation=cv2.INTER_AREA)
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                self._quality_brightness = round(float(np.mean(gray)), 1)
+                self._quality_glare_pct = round(float(np.mean(gray >= 245)) * 100.0, 1)
+                self._quality_sharpness = round(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 1)
+            except Exception:
+                pass
         return {
             "camera_id": self.camera_id,
             "name": self.name,
@@ -98,6 +114,9 @@ class CameraStream:
             "capture_res": f"{self._capture_width}x{self._capture_height}" if self._capture_width > 0 else "",
             "measured_fps": round(self._measured_fps, 1),
             "last_frame_age_s": age,
+            "brightness": self._quality_brightness,
+            "glare_pct": self._quality_glare_pct,
+            "sharpness": self._quality_sharpness,
         }
 
     @property

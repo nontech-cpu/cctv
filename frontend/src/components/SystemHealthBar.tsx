@@ -1,6 +1,7 @@
 import { NavLink } from "react-router-dom";
 import {
   Activity,
+  BarChart3,
   BellRing,
   Cpu,
   LayoutGrid,
@@ -74,6 +75,10 @@ export function SystemHealthBar({
               <NavLink to="/attendance" className={navLinkClass}>
                 <Users className="h-4 w-4" />
                 Attendance
+              </NavLink>
+              <NavLink to="/analytics" className={navLinkClass}>
+                <BarChart3 className="h-4 w-4" />
+                Analytics
               </NavLink>
               <NavLink to="/settings" className={navLinkClass}>
                 <Settings className="h-4 w-4" />

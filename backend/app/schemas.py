@@ -110,6 +110,14 @@ class SystemSettingsBase(BaseModel):
     auto_hardware_tune: bool = True
     detected_hardware_tier: str = Field(default="auto", max_length=32)
     max_stream_width: int = Field(default=960, ge=480, le=1920)
+    unknown_visitor_alert_enabled: bool = False
+    unknown_visitor_dwell_seconds: float = Field(default=20.0, ge=3.0, le=300.0)
+    unknown_visitor_cooldown_seconds: float = Field(default=180.0, ge=15.0, le=3600.0)
+    unknown_visitor_after_hours_only: bool = False
+    office_hours_start: str = Field(default="09:00", max_length=8)
+    office_hours_end: str = Field(default="20:00", max_length=8)
+    focus_phone_penalty_weight: float = Field(default=1.0, ge=0.0, le=5.0)
+    focus_late_penalty_per_min: float = Field(default=0.5, ge=0.0, le=5.0)
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -205,6 +213,14 @@ class SystemSettingsUpdate(BaseModel):
     auto_hardware_tune: Optional[bool] = None
     detected_hardware_tier: Optional[str] = Field(default=None, max_length=32)
     max_stream_width: Optional[int] = Field(default=None, ge=480, le=1920)
+    unknown_visitor_alert_enabled: Optional[bool] = None
+    unknown_visitor_dwell_seconds: Optional[float] = Field(default=None, ge=3.0, le=300.0)
+    unknown_visitor_cooldown_seconds: Optional[float] = Field(default=None, ge=15.0, le=3600.0)
+    unknown_visitor_after_hours_only: Optional[bool] = None
+    office_hours_start: Optional[str] = Field(default=None, max_length=8)
+    office_hours_end: Optional[str] = Field(default=None, max_length=8)
+    focus_phone_penalty_weight: Optional[float] = Field(default=None, ge=0.0, le=5.0)
+    focus_late_penalty_per_min: Optional[float] = Field(default=None, ge=0.0, le=5.0)
 
 
 class SystemSettingsOut(SystemSettingsBase):
@@ -458,6 +474,23 @@ class CameraMonitorSummary(BaseModel):
     timestamp: Optional[datetime] = None
 
 
+class SpatialHeatmapDelta(BaseModel):
+    grid_w: int = Field(default=16, ge=4, le=64)
+    grid_h: int = Field(default=9, ge=4, le=36)
+    cells: list[float] = Field(default_factory=list)
+    sample_count: int = Field(default=0, ge=0)
+
+
+class ActivityFeedbackCreate(BaseModel):
+    camera_id: int
+    employee_id: Optional[int] = None
+    person_name: str = Field(min_length=1, max_length=120)
+    predicted_activity: str = Field(min_length=1, max_length=64)
+    corrected_activity: str = Field(min_length=1, max_length=64)
+    evidence: str = Field(default="", max_length=96)
+    note: str = Field(default="", max_length=256)
+
+
 class VisionTelemetryBatch(BaseModel):
     camera_id: int
     observations: list[ZoneObservation] = Field(default_factory=list)
@@ -466,6 +499,7 @@ class VisionTelemetryBatch(BaseModel):
     exit_gate_configured: bool = False
     departed_via_main_door_emp_ids: list[int] = Field(default_factory=list)
     inner_room_emp_ids: list[int] = Field(default_factory=list)
+    heatmap_delta: Optional[SpatialHeatmapDelta] = None
     monitor_summary: Optional[CameraMonitorSummary] = None
     hardware: Optional[HardwareTelemetryPayload] = None
 

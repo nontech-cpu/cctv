@@ -1,0 +1,442 @@
+"""Tests for Enterprise Suite features #1, #2, #6, #8, #9, #12 (zero hardcoding, real SQLite)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_DIR))
+os.environ["DATABASE_URL"] = "sqlite:///./test_cctv_enterprise.db"
+
+from app.analytics_service import (  # noqa: E402
+    audit_and_suggest_zones,
+    compute_ai_diagnostics,
+    compute_analytics_overview,
+    evaluate_unknown_visitor_alerts,
+    get_employee_timeline,
+    get_spatial_heatmap,
+    merge_spatial_heatmap_delta,
+    record_activity_feedback,
+    record_activity_transitions,
+    render_executive_report_html,
+    reset_unknown_visitor_state,
+)
+from app.database import Base, SessionLocal, engine, init_db  # noqa: E402
+from app.main import app  # noqa: E402
+from app.models import (  # noqa: E402
+    ActivityInterval,
+    AttendanceLog,
+    AttendanceSession,
+    Camera,
+    Employee,
+    PhoneUsageSession,
+    SystemSettings,
+    Zone,
+    utcnow,
+)
+
+
+@pytest.fixture(autouse=True)
+def reset_db():
+    reset_unknown_visitor_state()
+    Base.metadata.drop_all(bind=engine)
+    init_db()
+    yield
+    reset_unknown_visitor_state()
+    Base.metadata.drop_all(bind=engine)
+
+
+def _seed_camera_and_employees(db):
+    if db.query(SystemSettings).first() is None:
+        db.add(SystemSettings(id=1))
+        db.flush()
+    cam = Camera(name="Office Cam 1", source="0", location="Floor 1", enabled=True)
+    db.add(cam)
+    db.flush()
+
+    v1 = np.zeros(512, dtype=np.float32)
+    v1[0] = 1.0
+    v2 = np.zeros(512, dtype=np.float32)
+    v2[0] = 0.60
+    v2[1] = 0.80  # cosine similarity with v1 = 0.60 (>= 0.45 cross-match warning!)
+
+    emp_a = Employee(
+        name="Aarav",
+        role="employee",
+        department="Eng",
+        shift_start_time="09:00",
+        shift_end_time="19:00",
+        grace_minutes=15,
+        active=True,
+        face_embeddings_json=json.dumps([v1.tolist()]),
+    )
+    emp_b = Employee(
+        name="Meera",
+        role="employee",
+        department="Ops",
+        shift_start_time="09:00",
+        shift_end_time="19:00",
+        grace_minutes=15,
+        active=True,
+        face_embeddings_json=json.dumps([v2.tolist(), v2.tolist()]),
+    )
+    db.add_all([emp_a, emp_b])
+    db.commit()
+    db.refresh(cam)
+    db.refresh(emp_a)
+    db.refresh(emp_b)
+    return cam, emp_a, emp_b
+
+
+def test_activity_transitions_only_write_on_change_and_close_stale():
+    db = SessionLocal()
+    try:
+        cam, emp_a, _ = _seed_camera_and_employees(db)
+        t0 = utcnow() - timedelta(minutes=10)
+        local_t0 = datetime(2026, 12, 23, 11, 0)
+
+        # Frame 1: Aarav Laptop Work
+        record_activity_transitions(
+            db,
+            cam.id,
+            [{"employee_id": emp_a.id, "track_id": 1, "name": "Aarav", "activity": "Laptop Work", "on_phone": False}],
+            now=t0,
+            local_now_override=local_t0,
+        )
+        # Frame 2: Same state (should NOT create second row)
+        record_activity_transitions(
+            db,
+            cam.id,
+            [{"employee_id": emp_a.id, "track_id": 1, "name": "Aarav", "activity": "Laptop Work", "on_phone": False}],
+            now=t0 + timedelta(seconds=30),
+            local_now_override=local_t0,
+        )
+        # Frame 3: Open-vocab VLM label ("Drinking Water") -> closes Laptop Work and opens Drinking Water
+        record_activity_transitions(
+            db,
+            cam.id,
+            [{"employee_id": emp_a.id, "track_id": 1, "name": "Aarav", "activity": "Drinking Water", "on_phone": False, "activity_reason": "vlm:cup"}],
+            now=t0 + timedelta(seconds=90),
+            local_now_override=local_t0,
+        )
+        # Frame 4: Empty frame after 30s -> closes Drinking Water
+        record_activity_transitions(
+            db,
+            cam.id,
+            [],
+            now=t0 + timedelta(seconds=120),
+            local_now_override=local_t0,
+            stale_close_seconds=20.0,
+        )
+
+        rows = db.query(ActivityInterval).order_by(ActivityInterval.started_at.asc()).all()
+        assert len(rows) == 2
+        assert rows[0].activity == "Laptop Work"
+        assert rows[0].is_active is False
+        assert pytest.approx(rows[0].duration_seconds, abs=0.5) == 90.0
+        assert rows[1].activity == "Drinking Water"
+        assert rows[1].evidence == "vlm:cup"
+        assert rows[1].is_active is False
+    finally:
+        db.close()
+
+
+def test_heatmap_merge_and_zone_audit_overlaps_cold_and_hotspot():
+    db = SessionLocal()
+    try:
+        cam, _, _ = _seed_camera_and_employees(db)
+        # Two overlapping zones (IoU > 0.25) + one cold zone
+        z1 = Zone(camera_id=cam.id, name="Desk A", zone_type="desk", points_json="[[0.1,0.1],[0.4,0.1],[0.4,0.4],[0.1,0.4]]")
+        z2 = Zone(camera_id=cam.id, name="Desk B", zone_type="desk", points_json="[[0.15,0.15],[0.45,0.15],[0.45,0.45],[0.15,0.45]]")
+        z3 = Zone(camera_id=cam.id, name="Cold Corner", zone_type="desk", points_json="[[0.75,0.75],[0.95,0.75],[0.95,0.95],[0.75,0.95]]")
+        db.add_all([z1, z2, z3])
+        db.commit()
+
+        delta1 = [0.0] * (16 * 9)
+        delta1[2 * 16 + 12] = 6.0  # Uncovered hotspot at top-right!
+        delta1[2 * 16 + 13] = 5.0
+        merge_spatial_heatmap_delta(db, cam.id, 16, 9, delta1, sample_count=11, date_str="2026-12-23")
+
+        delta2 = [0.0] * (16 * 9)
+        delta2[2 * 16 + 12] = 4.0
+        merge_spatial_heatmap_delta(db, cam.id, 16, 9, delta2, sample_count=4, date_str="2026-12-23")
+
+        hm = get_spatial_heatmap(db, cam.id, date_str="2026-12-23")
+        assert hm["sample_count"] == 15
+        assert hm["max_value"] == 10.0
+        assert hm["cells"][2 * 16 + 12] == 1.0
+
+        audit = audit_and_suggest_zones(db, cam.id, date_str="2026-12-23")
+        assert len(audit["overlaps"]) == 1
+        assert audit["overlaps"][0]["iou"] >= 0.25
+        assert any(c["name"] == "Cold Corner" for c in audit["cold_zones"])
+        assert len(audit["suggestions"]) >= 1
+        assert audit["suggestions"][0]["zone_type"] == "desk"
+    finally:
+        db.close()
+
+
+def test_unknown_visitor_alert_hours_dwell_and_cooldown():
+    db = SessionLocal()
+    try:
+        cam, emp_a, _ = _seed_camera_and_employees(db)
+        settings = db.query(SystemSettings).first()
+        settings.unknown_visitor_alert_enabled = True
+        settings.unknown_visitor_dwell_seconds = 10.0
+        settings.unknown_visitor_cooldown_seconds = 120.0
+        settings.unknown_visitor_after_hours_only = True
+        settings.office_hours_start = "09:00"
+        settings.office_hours_end = "19:00"
+        db.commit()
+
+        t0 = utcnow()
+        # During office hours -> NO alert
+        daytime = datetime(2026, 12, 23, 14, 0)
+        assert (
+            evaluate_unknown_visitor_alerts(
+                db,
+                cam.id,
+                cam.name,
+                [{"employee_id": None, "track_id": 77, "name": "Person 77"}],
+                settings,
+                now=t0,
+                local_now_override=daytime,
+            )
+            == []
+        )
+
+        # After hours, enrolled employee -> NO alert
+        after_hrs = datetime(2026, 12, 23, 21, 30)
+        assert (
+            evaluate_unknown_visitor_alerts(
+                db,
+                cam.id,
+                cam.name,
+                [{"employee_id": emp_a.id, "track_id": 1, "name": "Aarav"}],
+                settings,
+                now=t0,
+                local_now_override=after_hrs,
+            )
+            == []
+        )
+
+        # After hours, unknown starts dwelling -> not yet at 0s, fires at 12s, suppressed by cooldown at 30s
+        assert (
+            evaluate_unknown_visitor_alerts(
+                db,
+                cam.id,
+                cam.name,
+                [{"employee_id": None, "track_id": 88, "name": "Person 88"}],
+                settings,
+                now=t0,
+                local_now_override=after_hrs,
+            )
+            == []
+        )
+        fired = evaluate_unknown_visitor_alerts(
+            db,
+            cam.id,
+            cam.name,
+            [{"employee_id": None, "track_id": 88, "name": "Person 88"}],
+            settings,
+            now=t0 + timedelta(seconds=12),
+            local_now_override=after_hrs,
+        )
+        assert len(fired) == 1
+        assert fired[0].event_type == "UNKNOWN_VISITOR_ALERT"
+        assert fired[0].severity == "critical"
+
+        # Cooldown blocks repeat alert
+        assert (
+            evaluate_unknown_visitor_alerts(
+                db,
+                cam.id,
+                cam.name,
+                [{"employee_id": None, "track_id": 88, "name": "Person 88"}],
+                settings,
+                now=t0 + timedelta(seconds=30),
+                local_now_override=after_hrs,
+            )
+            == []
+        )
+    finally:
+        db.close()
+
+
+def test_analytics_overview_timeline_report_and_diagnostics():
+    db = SessionLocal()
+    try:
+        cam, emp_a, emp_b = _seed_camera_and_employees(db)
+        settings = db.query(SystemSettings).first()
+        settings.focus_phone_penalty_weight = 1.5
+        settings.focus_late_penalty_per_min = 0.5
+        db.commit()
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        t_in = utcnow() - timedelta(hours=2)
+        t_out = utcnow() - timedelta(hours=1)
+        att_log = AttendanceLog(
+            employee_id=emp_a.id,
+            camera_id=cam.id,
+            date_str=today,
+            first_seen_at=t_in,
+            last_seen_at=t_out,
+            active_session_start=t_in,
+            exit_at=t_out,
+            status="LATE",
+            late_minutes=10,
+            is_currently_present=False,
+            accumulated_seconds=3600.0,
+        )
+        db.add(att_log)
+        db.flush()
+        db.add(
+            AttendanceSession(
+                attendance_log_id=att_log.id,
+                employee_id=emp_a.id,
+                camera_id=cam.id,
+                date_str=today,
+                in_at=t_in,
+                out_at=t_out,
+                duration_seconds=3600.0,
+                status="CLOSED",
+            )
+        )
+        db.add(
+            PhoneUsageSession(
+                employee_id=emp_a.id,
+                person_key=f"emp:{emp_a.id}",
+                person_name="Aarav",
+                date_str=today,
+                camera_id=cam.id,
+                started_at=t_in + timedelta(minutes=10),
+                last_phone_at=t_in + timedelta(minutes=16),
+                ended_at=t_in + timedelta(minutes=16),
+                duration_seconds=360.0,
+                is_active=False,
+            )
+        )
+        db.add(
+            ActivityInterval(
+                employee_id=emp_a.id,
+                person_key=f"emp:{emp_a.id}",
+                person_name="Aarav",
+                date_str=today,
+                camera_id=cam.id,
+                activity="Whiteboard Demo",
+                evidence="vlm:board",
+                started_at=t_in,
+                last_seen_at=t_in + timedelta(minutes=30),
+                ended_at=t_in + timedelta(minutes=30),
+                duration_seconds=1800.0,
+                is_active=False,
+            )
+        )
+        db.commit()
+
+        ov = compute_analytics_overview(db, settings, start_date=today, end_date=today)
+        assert ov["summary"]["total_employees_seen"] == 1
+        assert ov["summary"]["total_phone_minutes"] == 6.0
+        assert any(r["activity"] == "Whiteboard Demo" for r in ov["activity_breakdown"])
+        lb = ov["leaderboard"][0]
+        # 6 / 60 = 10% phone ratio -> 10 * 1.5 = 15 penalty; 10 late min * 0.5 = 5 penalty -> score = 80.0
+        assert lb["focus_score"] == 80.0
+
+        tl = get_employee_timeline(db, date_str=today)
+        assert len(tl["lanes"]) == 1
+        assert tl["lanes"][0]["segments"][0]["activity"] == "Whiteboard Demo"
+
+        report_html = render_executive_report_html(db, settings, start_date=today, end_date=today)
+        assert "Whiteboard Demo" in report_html
+        assert "Aarav" in report_html
+
+        record_activity_feedback(
+            db,
+            camera_id=cam.id,
+            employee_id=emp_a.id,
+            person_name="Aarav",
+            predicted_activity="On Phone",
+            corrected_activity="Laptop Work",
+            evidence="phone box 0.36",
+        )
+        diag = compute_ai_diagnostics(db, hardware_telemetry={"fps": 4.2, "camera_health": []})
+        assert diag["feedback_total"] == 1
+        assert diag["top_confusions"][0]["pair"] == "On Phone → Laptop Work"
+        aarav_audit = next(a for a in diag["enrollment_audit"] if a["employee_id"] == emp_a.id)
+        assert aarav_audit["photo_count"] == 1
+        assert aarav_audit["nearest_other_name"] == "Meera"
+        assert aarav_audit["nearest_other_sim"] >= 0.45
+        assert any("similarity" in msg.lower() for msg in aarav_audit["issues"])
+    finally:
+        db.close()
+
+
+def test_all_seven_enterprise_api_endpoints():
+    with TestClient(app) as client:
+        cams = client.get("/api/cameras").json()
+        cam_id = cams[0]["id"]
+
+        r_hm = client.get(f"/api/cameras/{cam_id}/heatmap")
+        assert r_hm.status_code == 200
+        assert r_hm.json()["grid_w"] == 16 and r_hm.json()["grid_h"] == 9
+
+        r_za = client.get(f"/api/cameras/{cam_id}/zone-audit")
+        assert r_za.status_code == 200
+        assert "overlaps" in r_za.json() and "suggestions" in r_za.json()
+
+        r_ov = client.get("/api/analytics/overview")
+        assert r_ov.status_code == 200
+        assert "activity_breakdown" in r_ov.json() and "leaderboard" in r_ov.json()
+
+        r_tl = client.get("/api/analytics/timeline")
+        assert r_tl.status_code == 200
+        assert "lanes" in r_tl.json()
+
+        r_rp = client.get("/api/analytics/report")
+        assert r_rp.status_code == 200
+        assert "text/html" in r_rp.headers.get("content-type", "")
+        assert "VisionOps CCTV AI" in r_rp.text
+
+        r_fb = client.post(
+            "/api/feedback/activity",
+            json={
+                "camera_id": cam_id,
+                "person_name": "Test User",
+                "predicted_activity": "On Phone",
+                "corrected_activity": "Laptop Work",
+            },
+        )
+        assert r_fb.status_code == 200
+        assert r_fb.json()["status"] == "saved"
+
+        r_diag = client.get("/api/diagnostics/accuracy")
+        assert r_diag.status_code == 200
+        assert r_diag.json()["feedback_total"] == 1
+
+        # Settings update for the 8 new configurable fields persists cleanly
+        r_set = client.put(
+            "/api/settings",
+            json={
+                "unknown_visitor_alert_enabled": True,
+                "unknown_visitor_dwell_seconds": 15.0,
+                "unknown_visitor_cooldown_seconds": 90.0,
+                "unknown_visitor_after_hours_only": True,
+                "office_hours_start": "09:30",
+                "office_hours_end": "18:30",
+                "focus_phone_penalty_weight": 2.0,
+                "focus_late_penalty_per_min": 0.75,
+            },
+        )
+        assert r_set.status_code == 200
+        s = r_set.json()
+        assert s["unknown_visitor_alert_enabled"] is True
+        assert s["office_hours_start"] == "09:30"
+        assert s["focus_phone_penalty_weight"] == 2.0

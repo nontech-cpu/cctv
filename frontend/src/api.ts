@@ -1,5 +1,7 @@
 import type {
+  AIDiagnosticsResponse,
   AlertEvent,
+  AnalyticsOverviewResponse,
   AttendanceLog,
   AutoDetectMode,
   AutoDetectResponse,
@@ -9,12 +11,15 @@ import type {
   Employee,
   EmployeePhotoUploadOut,
   EmployeeRole,
+  EmployeeTimelineResponse,
   HardwareTelemetry,
   KPIStats,
   MagicSnapResponse,
   RetrainActionResponse,
   ShiftSummaryPreviewResponse,
+  SpatialHeatmapResponse,
   SystemSettings,
+  ZoneAuditResponse,
   TryOnCatalogFilters,
   TryOnCatalogItem,
   TryOnConfig,
@@ -304,6 +309,54 @@ export const api = {
     request<Employee>(`/api/employees/${id}/photos`, { method: "DELETE" }),
   detectCameraFaces: (cameraId: number) =>
     request<DetectedLiveFacesResponse>(`/api/cameras/${cameraId}/detected-faces`),
+  getCameraHeatmap: (cameraId: number, dateStr?: string) =>
+    request<SpatialHeatmapResponse>(
+      dateStr
+        ? `/api/cameras/${cameraId}/heatmap?date_str=${encodeURIComponent(dateStr)}`
+        : `/api/cameras/${cameraId}/heatmap`
+    ),
+  getCameraZoneAudit: (cameraId: number, dateStr?: string) =>
+    request<ZoneAuditResponse>(
+      dateStr
+        ? `/api/cameras/${cameraId}/zone-audit?date_str=${encodeURIComponent(dateStr)}`
+        : `/api/cameras/${cameraId}/zone-audit`
+    ),
+  getAnalyticsOverview: (startDate?: string, endDate?: string, employeeId?: number) => {
+    const params = new URLSearchParams();
+    if (startDate) params.set("start_date", startDate);
+    if (endDate) params.set("end_date", endDate);
+    if (employeeId !== undefined) params.set("employee_id", String(employeeId));
+    const qs = params.toString();
+    return request<AnalyticsOverviewResponse>(qs ? `/api/analytics/overview?${qs}` : "/api/analytics/overview");
+  },
+  getAnalyticsTimeline: (dateStr?: string, employeeId?: number) => {
+    const params = new URLSearchParams();
+    if (dateStr) params.set("date_str", dateStr);
+    if (employeeId !== undefined) params.set("employee_id", String(employeeId));
+    const qs = params.toString();
+    return request<EmployeeTimelineResponse>(qs ? `/api/analytics/timeline?${qs}` : "/api/analytics/timeline");
+  },
+  getExecutiveReportUrl: (startDate?: string, endDate?: string) => {
+    const params = new URLSearchParams();
+    if (startDate) params.set("start_date", startDate);
+    if (endDate) params.set("end_date", endDate);
+    const qs = params.toString();
+    return `${API_BASE_URL}/api/analytics/report${qs ? `?${qs}` : ""}`;
+  },
+  submitActivityFeedback: (data: {
+    camera_id: number;
+    employee_id?: number | null;
+    person_name: string;
+    predicted_activity: string;
+    corrected_activity: string;
+    evidence?: string;
+    note?: string;
+  }) =>
+    request<{ status: string; id: number }>("/api/feedback/activity", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  getAiDiagnostics: () => request<AIDiagnosticsResponse>("/api/diagnostics/accuracy"),
 
   listAttendance: (dateStr?: string, role?: string) => {
     const params = new URLSearchParams();

@@ -184,6 +184,14 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
         pose_model_name: form.pose_model_name,
         auto_hardware_tune: form.auto_hardware_tune,
         max_stream_width: form.max_stream_width,
+        unknown_visitor_alert_enabled: form.unknown_visitor_alert_enabled,
+        unknown_visitor_dwell_seconds: form.unknown_visitor_dwell_seconds,
+        unknown_visitor_cooldown_seconds: form.unknown_visitor_cooldown_seconds,
+        unknown_visitor_after_hours_only: form.unknown_visitor_after_hours_only,
+        office_hours_start: form.office_hours_start,
+        office_hours_end: form.office_hours_end,
+        focus_phone_penalty_weight: form.focus_phone_penalty_weight,
+        focus_late_penalty_per_min: form.focus_late_penalty_per_min,
       });
       setForm(updated);
       setStatusMsg(
@@ -1382,6 +1390,93 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                       </div>
                     )}
                   </div>
+                </div>
+              </div>
+
+              <div className="space-y-3 rounded-lg border border-amber-500/30 bg-amber-950/15 p-3.5">
+                <div>
+                  <h4 className="text-xs font-semibold text-amber-200">
+                    Security Mode (Unknown Visitor / After-Hours) &amp; Analytics Weights
+                  </h4>
+                  <p className="text-[11px] text-slate-400">
+                    Zero hardcoded schedules or scores. Raises in-app alerts only when an unrecognized person lingers beyond threshold.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(form.unknown_visitor_alert_enabled)}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, unknown_visitor_alert_enabled: e.target.checked } : prev
+                        )
+                      }
+                      className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-amber-500"
+                    />
+                    <span>Enable Unknown Visitor Alert</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(form.unknown_visitor_after_hours_only)}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, unknown_visitor_after_hours_only: e.target.checked } : prev
+                        )
+                      }
+                      className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-amber-500"
+                    />
+                    <span>Alert After Office Hours Only</span>
+                  </label>
+                </div>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  {numField("Dwell (s)", "unknown_visitor_dwell_seconds", "1", "Seconds before alert")}
+                  {numField("Cooldown (s)", "unknown_visitor_cooldown_seconds", "10", "Min gap per camera")}
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-300">
+                      Office Start
+                    </label>
+                    <input
+                      type="time"
+                      value={form.office_hours_start || "09:00"}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, office_hours_start: e.target.value } : prev
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-300">
+                      Office End
+                    </label>
+                    <input
+                      type="time"
+                      value={form.office_hours_end || "19:00"}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, office_hours_end: e.target.value } : prev
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  {numField(
+                    "Phone Penalty Weight",
+                    "focus_phone_penalty_weight",
+                    "0.1",
+                    "Focus Score weight on phone % (default 1.5)"
+                  )}
+                  {numField(
+                    "Late Penalty / Min",
+                    "focus_late_penalty_per_min",
+                    "0.1",
+                    "Points deducted per late min (default 0.5)"
+                  )}
                 </div>
               </div>
 

@@ -22,7 +22,7 @@ import cv2
 import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -50,7 +50,20 @@ from app.rule_engine import (
     process_unassigned_call_alerts,
     zone_to_out,
 )
+from app.analytics_service import (
+    audit_and_suggest_zones,
+    compute_ai_diagnostics,
+    compute_analytics_overview,
+    evaluate_unknown_visitor_alerts,
+    get_employee_timeline,
+    get_spatial_heatmap,
+    merge_spatial_heatmap_delta,
+    record_activity_feedback,
+    record_activity_transitions,
+    render_executive_report_html,
+)
 from app.schemas import (
+    ActivityFeedbackCreate,
     AlertEventOut,
     AlertFeedbackRequest,
     AttendanceLogOut,
@@ -277,6 +290,16 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
         ):
             new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))
 
+    if batch.heatmap_delta is not None:
+        merge_spatial_heatmap_delta(
+            db=db,
+            camera_id=batch.camera_id,
+            grid_w=batch.heatmap_delta.grid_w,
+            grid_h=batch.heatmap_delta.grid_h,
+            delta_cells=batch.heatmap_delta.cells,
+            sample_count=batch.heatmap_delta.sample_count,
+        )
+
     if batch.monitor_summary is not None:
         phone_alerts = process_phone_usage_sessions(
             db=db,
@@ -287,6 +310,29 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
         )
         for alert in phone_alerts:
             new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))
+
+        # Feature #2: Transition-only activity intervals powering 24h timeline & analytics
+        record_activity_transitions(
+            db=db,
+            camera_id=batch.camera_id,
+            persons=list(batch.monitor_summary.persons),
+            now=now,
+        )
+
+        # Feature #6: Unknown Visitor / Intruder Security Mode (zero extra AI model)
+        cam_sec_row = db.query(Camera.name).filter(Camera.id == batch.camera_id).first()
+        cam_sec_name = str(cam_sec_row[0]) if cam_sec_row else f"Camera {batch.camera_id}"
+        sec_alerts = evaluate_unknown_visitor_alerts(
+            db=db,
+            camera_id=batch.camera_id,
+            camera_name=cam_sec_name,
+            persons=list(batch.monitor_summary.persons),
+            settings=settings_row,
+            now=now,
+        )
+        for alert in sec_alerts:
+            new_alerts.append(AlertEventOut.model_validate(alert).model_dump(mode="json"))
+
         mon_dict = batch.monitor_summary.model_dump(mode="json")
         mon_dict["timestamp"] = now.isoformat()
         mon_dict = enrich_monitor_summary_from_db(
@@ -1874,6 +1920,96 @@ async def vision_websocket(websocket: WebSocket):
     except Exception as ws_exc:
         logging.getLogger("backend.ws").warning("Vision WS closed: %s", ws_exc)
         await ws_manager.disconnect_vision(websocket)
+
+
+@app.get("/api/cameras/{camera_id}/heatmap")
+def get_camera_heatmap(
+    camera_id: int,
+    date_str: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    return get_spatial_heatmap(db, camera_id=camera_id, date_str=date_str)
+
+
+@app.get("/api/cameras/{camera_id}/zone-audit")
+def get_camera_zone_audit(
+    camera_id: int,
+    date_str: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    return audit_and_suggest_zones(db, camera_id=camera_id, date_str=date_str)
+
+
+@app.get("/api/analytics/overview")
+def get_analytics_overview(
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    employee_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    settings_row = _get_or_create_settings(db)
+    return compute_analytics_overview(
+        db=db,
+        settings=settings_row,
+        start_date=start_date,
+        end_date=end_date,
+        employee_id=employee_id,
+    )
+
+
+@app.get("/api/analytics/timeline")
+def get_analytics_timeline(
+    date_str: Optional[str] = Query(default=None),
+    employee_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    return get_employee_timeline(db=db, date_str=date_str, employee_id=employee_id)
+
+
+@app.get("/api/analytics/report", response_class=HTMLResponse)
+def get_executive_report(
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    settings_row = _get_or_create_settings(db)
+    html_doc = render_executive_report_html(
+        db=db,
+        settings=settings_row,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    return HTMLResponse(content=html_doc)
+
+
+@app.post("/api/feedback/activity")
+def submit_activity_feedback(
+    payload: ActivityFeedbackCreate,
+    db: Session = Depends(get_db),
+):
+    row = record_activity_feedback(
+        db=db,
+        camera_id=payload.camera_id,
+        employee_id=payload.employee_id,
+        person_name=payload.person_name,
+        predicted_activity=payload.predicted_activity,
+        corrected_activity=payload.corrected_activity,
+        evidence=payload.evidence,
+        note=payload.note,
+    )
+    return {"status": "saved", "id": row.id}
+
+
+@app.get("/api/diagnostics/accuracy")
+def get_ai_diagnostics(db: Session = Depends(get_db)):
+    hw_snapshot = ws_manager.latest_hardware if isinstance(ws_manager.latest_hardware, dict) else {}
+    return compute_ai_diagnostics(db=db, hardware_telemetry=hw_snapshot)
 
 
 def _mount_frontend_spa(target_app: FastAPI) -> None:

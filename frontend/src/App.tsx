@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { BellRing, X } from "lucide-react";
+import { AnalyticsPage } from "./components/AnalyticsPage";
 import { AttendancePage } from "./components/AttendancePage";
 import { FloorPlanDashboard } from "./components/FloorPlanDashboard";
 import { SettingsPanel } from "./components/SettingsPanel";
@@ -64,6 +65,7 @@ function AppShell() {
             path="/attendance"
             element={<AttendancePage attendanceVersion={attendanceVersion} />}
           />
+          <Route path="/analytics" element={<AnalyticsPage />} />
           <Route
             path="/settings"
             element={

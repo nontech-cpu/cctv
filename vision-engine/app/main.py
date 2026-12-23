@@ -1733,8 +1733,10 @@ class VisionEngineService:
                 hw["frame_age_seconds"] = round(float(stream.get_frame_age_seconds()), 2)
 
                 monitor_summary = None
+                heatmap_delta = None
                 if (now_proc - last_monitor_push.get(cid, 0.0)) >= 0.9:
                     monitor_summary = analyzer.get_live_monitor_summary(now=now_proc)
+                    heatmap_delta = analyzer.pop_heatmap_delta()
                     last_monitor_push[cid] = now_proc
 
                 batch_payload = {
@@ -1745,6 +1747,7 @@ class VisionEngineService:
                     "exit_gate_configured": exit_gate_cfg,
                     "departed_via_main_door_emp_ids": main_door_emps,
                     "inner_room_emp_ids": inner_room_emps,
+                    "heatmap_delta": heatmap_delta,
                     "monitor_summary": monitor_summary,
                     "hardware": hw,
                 }

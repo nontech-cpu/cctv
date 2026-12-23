@@ -7,6 +7,9 @@ import {
   Box,
   CheckCircle2,
   Eye,
+  Flag,
+  Flame,
+  Grid2x2,
   Maximize2,
   Minimize2,
   RefreshCw,
@@ -23,6 +26,7 @@ import type {
   CameraMonitorSummary,
   HardwareTelemetry,
   KPIStats,
+  SpatialHeatmapResponse,
   Zone,
   ZoneState,
 } from "../types";
@@ -149,6 +153,14 @@ export function FloorPlanDashboard({
   const [streamError, setStreamError] = useState(false);
   const [streamStalled, setStreamStalled] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [wallMode, setWallMode] = useState<"single" | "grid">("single");
+  const [showHeatmap, setShowHeatmap] = useState(false);
+  const [heatmapData, setHeatmapData] = useState<SpatialHeatmapResponse | null>(null);
+  const [feedbackTrackId, setFeedbackTrackId] = useState<number | null>(null);
+  const [feedbackChoice, setFeedbackChoice] = useState("Laptop Work");
+  const [feedbackSaving, setFeedbackSaving] = useState(false);
+  const [feedbackSavedMap, setFeedbackSavedMap] = useState<Record<number, string>>({});
+  const heatmapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveImgRef = useRef<HTMLImageElement | null>(null);
   const lastFrameSeqRef = useRef<number>(-1);
   const lastProgressAtRef = useRef<number>(Date.now());
@@ -169,6 +181,8 @@ export function FloorPlanDashboard({
     }
     setStreamStalled(false);
     setIsFullscreen(false);
+    setWallMode("single");
+    setFeedbackTrackId(null);
     setLiveModalOpen(false);
   };
 
@@ -261,6 +275,67 @@ export function FloorPlanDashboard({
       }
     };
   }, [liveModalOpen, liveCamId]);
+
+  useEffect(() => {
+    if (!liveModalOpen || !showHeatmap || liveCamId === null || wallMode !== "single") {
+      return;
+    }
+    let active = true;
+    const loadHeatmap = () => {
+      void api
+        .getCameraHeatmap(liveCamId)
+        .then((res) => {
+          if (active) setHeatmapData(res);
+        })
+        .catch(() => {});
+    };
+    loadHeatmap();
+    const timer = window.setInterval(loadHeatmap, 15000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [liveModalOpen, showHeatmap, liveCamId, wallMode]);
+
+  useEffect(() => {
+    const canvas = heatmapCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    if (!showHeatmap || !heatmapData || wallMode !== "single") return;
+    const gw = heatmapData.grid_w || 16;
+    const gh = heatmapData.grid_h || 9;
+    const cells = heatmapData.cells || [];
+    const cw = w / gw;
+    const ch = h / gh;
+    for (let gy = 0; gy < gh; gy++) {
+      for (let gx = 0; gx < gw; gx++) {
+        const val = Math.min(1, Math.max(0, cells[gy * gw + gx] || 0));
+        if (val < 0.04) continue;
+        const cx = (gx + 0.5) * cw;
+        const cy = (gy + 0.5) * ch;
+        const radius = Math.max(cw, ch) * 1.15;
+        const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, radius);
+        if (val >= 0.7) {
+          grad.addColorStop(0, `rgba(244, 63, 94, ${0.42 * val})`);
+          grad.addColorStop(0.55, `rgba(245, 158, 11, ${0.28 * val})`);
+        } else if (val >= 0.35) {
+          grad.addColorStop(0, `rgba(245, 158, 11, ${0.36 * val})`);
+          grad.addColorStop(0.55, `rgba(14, 165, 233, ${0.22 * val})`);
+        } else {
+          grad.addColorStop(0, `rgba(14, 165, 233, ${0.32 * val})`);
+        }
+        grad.addColorStop(1, "rgba(0, 0, 0, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }, [showHeatmap, heatmapData, wallMode, liveCamId]);
 
   useEffect(() => {
     if (!liveModalOpen) return;
@@ -743,7 +818,40 @@ export function FloorPlanDashboard({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {cameras.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWallMode((m) => (m === "single" ? "grid" : "single"));
+                      reconnectLiveStream();
+                    }}
+                    className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      wallMode === "grid"
+                        ? "border-emerald-500/60 bg-emerald-600 text-white"
+                        : "border-slate-700 bg-slate-800 text-slate-300 hover:text-white"
+                    }`}
+                    title="Switch between single camera view and 2×2 multi-camera wall"
+                  >
+                    <Grid2x2 className="h-3.5 w-3.5" />
+                    {wallMode === "grid" ? "1×1 View" : "2×2 Wall"}
+                  </button>
+                )}
+                {wallMode === "single" && (
+                  <button
+                    type="button"
+                    onClick={() => setShowHeatmap((v) => !v)}
+                    className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      showHeatmap
+                        ? "border-rose-500/60 bg-rose-600/90 text-white"
+                        : "border-slate-700 bg-slate-800 text-slate-300 hover:text-white"
+                    }`}
+                    title="Toggle live spatial thermal dwell heatmap (16×9 grid)"
+                  >
+                    <Flame className="h-3.5 w-3.5" />
+                    Heatmap: {showHeatmap ? "ON" : "OFF"}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -821,11 +929,63 @@ export function FloorPlanDashboard({
               </div>
             </div>
 
+            {wallMode === "grid" ? (
+              <div className={`grid gap-2 bg-black p-2 ${cameras.length <= 2 ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-2"} ${isFullscreen ? "h-[calc(96vh-120px)]" : "min-h-[420px]"}`}>
+                {cameras.slice(0, 4).map((cam) => {
+                  const mon = cameraMonitors[cam.id];
+                  const pCount = mon?.persons?.length ?? 0;
+                  const phCount = mon?.persons?.filter((p) => p.on_phone).length ?? 0;
+                  return (
+                    <button
+                      key={cam.id}
+                      type="button"
+                      onClick={() => {
+                        setLiveCamId(cam.id);
+                        setWallMode("single");
+                        reconnectLiveStream();
+                      }}
+                      className="group relative flex flex-col overflow-hidden rounded-lg border border-slate-800 bg-slate-950 text-left hover:border-indigo-500"
+                    >
+                      <img
+                        src={api.getLiveStreamUrl(cam.id, showOverlay, streamKey)}
+                        alt={cam.name}
+                        className="h-full min-h-[190px] w-full object-contain bg-black"
+                      />
+                      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-slate-950/90 to-transparent px-2.5 py-1.5 text-[11px]">
+                        <span className="font-semibold text-white">
+                          {cam.name} <span className="text-slate-400">({cam.location})</span>
+                        </span>
+                        <span className="flex items-center gap-1.5">
+                          <span className="rounded bg-slate-900/90 px-1.5 py-0.5 text-slate-200">
+                            {pCount} live
+                          </span>
+                          {phCount > 0 && (
+                            <span className="rounded bg-rose-600/90 px-1.5 py-0.5 font-semibold text-white">
+                              {phCount} phone
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                      <span className="pointer-events-none absolute bottom-2 right-2 rounded bg-indigo-600/90 px-2 py-0.5 text-[10px] font-semibold text-white opacity-0 transition-opacity group-hover:opacity-100">
+                        Expand 1×1
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
             <div className="relative flex min-h-[320px] items-center justify-center bg-black">
               {streamStalled && !streamError && (
                 <div className="pointer-events-none absolute top-3 left-3 z-10 flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-slate-950/85 px-3 py-1 text-[11px] font-medium text-amber-300">
                   <RefreshCw className="h-3 w-3 animate-spin" />
                   Reconnecting live feed...
+                </div>
+              )}
+              {showHeatmap && heatmapData && !streamError && (
+                <div className="pointer-events-none absolute bottom-3 left-3 z-10 flex items-center gap-2 rounded-full border border-rose-500/40 bg-slate-950/85 px-3 py-1 text-[10px] font-medium text-slate-200">
+                  <Flame className="h-3 w-3 text-rose-400" />
+                  <span>Thermal Dwell ({heatmapData.sample_count} samples)</span>
+                  <span className="inline-block h-2 w-10 rounded-full bg-gradient-to-r from-sky-400 via-amber-400 to-rose-500" />
                 </div>
               )}
               {streamError ? (
@@ -840,32 +1000,43 @@ export function FloorPlanDashboard({
                   </button>
                 </div>
               ) : (
-                <img
-                  ref={liveImgRef}
-                  key={`${liveCamId}-${showOverlay}-${streamKey}`}
-                  src={api.getLiveStreamUrl(liveCamId, showOverlay, streamKey)}
-                  alt="Live Camera Stream"
-                  onLoad={() => {
-                    setStreamStalled(false);
-                    lastProgressAtRef.current = Date.now();
-                  }}
-                  onError={() => {
-                    setStreamError(true);
-                    if (retryTimerRef.current !== null) {
-                      window.clearTimeout(retryTimerRef.current);
+                <div className="relative w-full">
+                  <img
+                    ref={liveImgRef}
+                    key={`${liveCamId}-${showOverlay}-${streamKey}`}
+                    src={api.getLiveStreamUrl(liveCamId, showOverlay, streamKey)}
+                    alt="Live Camera Stream"
+                    onLoad={() => {
+                      setStreamStalled(false);
+                      lastProgressAtRef.current = Date.now();
+                    }}
+                    onError={() => {
+                      setStreamError(true);
+                      if (retryTimerRef.current !== null) {
+                        window.clearTimeout(retryTimerRef.current);
+                      }
+                      retryTimerRef.current = window.setTimeout(() => {
+                        reconnectLiveStream();
+                      }, 2000);
+                    }}
+                    className={
+                      isFullscreen
+                        ? "h-[calc(96vh-185px)] w-full object-contain"
+                        : "max-h-[68vh] w-full object-contain"
                     }
-                    retryTimerRef.current = window.setTimeout(() => {
-                      reconnectLiveStream();
-                    }, 2000);
-                  }}
-                  className={
-                    isFullscreen
-                      ? "h-[calc(96vh-185px)] w-full object-contain"
-                      : "max-h-[68vh] w-full object-contain"
-                  }
-                />
+                  />
+                  {showHeatmap && (
+                    <canvas
+                      ref={heatmapCanvasRef}
+                      width={960}
+                      height={540}
+                      className="pointer-events-none absolute inset-0 h-full w-full"
+                    />
+                  )}
+                </div>
               )}
             </div>
+            )}
 
             {/* Live AI Object Inventory Bar & Desk / Person On-Phone Monitoring Grid */}
             {(() => {
@@ -1057,6 +1228,81 @@ export function FloorPlanDashboard({
                                 )}
                               </div>
                             )}
+                            <div className="mt-1.5 border-t border-slate-800/60 pt-1">
+                              {feedbackTrackId === p.track_id ? (
+                                <div className="flex items-center gap-1">
+                                  <select
+                                    value={feedbackChoice}
+                                    onChange={(e) => setFeedbackChoice(e.target.value)}
+                                    className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-200 focus:outline-none"
+                                  >
+                                    <option value="On Phone">On Phone</option>
+                                    <option value="Laptop Work">Laptop Work</option>
+                                    <option value="Monitor Work">Monitor Work</option>
+                                    <option value="Talking">Talking</option>
+                                    <option value="Reading/Writing">Reading/Writing</option>
+                                    <option value="Eating/Drinking">Eating/Drinking</option>
+                                    <option value="Sitting">Sitting</option>
+                                    <option value="Standing">Standing</option>
+                                  </select>
+                                  <button
+                                    type="button"
+                                    disabled={feedbackSaving}
+                                    onClick={() => {
+                                      setFeedbackSaving(true);
+                                      void api
+                                        .submitActivityFeedback({
+                                          camera_id: liveCamId,
+                                          employee_id: p.employee_id ?? null,
+                                          person_name: p.name,
+                                          predicted_activity: p.activity,
+                                          corrected_activity: feedbackChoice,
+                                          evidence: p.phone_evidence || p.activity_reason || "",
+                                        })
+                                        .then(() => {
+                                          setFeedbackSavedMap((prev) => ({
+                                            ...prev,
+                                            [p.track_id]: feedbackChoice,
+                                          }));
+                                          setFeedbackTrackId(null);
+                                        })
+                                        .finally(() => setFeedbackSaving(false));
+                                    }}
+                                    className="rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                                  >
+                                    Save
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setFeedbackTrackId(null)}
+                                    className="rounded px-1 text-[10px] text-slate-400 hover:text-white"
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center justify-between text-[10px]">
+                                  {feedbackSavedMap[p.track_id] ? (
+                                    <span className="text-emerald-400">
+                                      Saved: {feedbackSavedMap[p.track_id]}
+                                    </span>
+                                  ) : (
+                                    <span />
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setFeedbackTrackId(p.track_id);
+                                      setFeedbackChoice(p.on_phone ? "Laptop Work" : "On Phone");
+                                    }}
+                                    className="inline-flex items-center gap-1 text-slate-400 hover:text-amber-300"
+                                  >
+                                    <Flag className="h-2.5 w-2.5" />
+                                    Wrong label?
+                                  </button>
+                                </div>
+                              )}
+                            </div>
                           </div>
                         );
                       })}
