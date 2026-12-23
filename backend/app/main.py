@@ -307,11 +307,7 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
         await ws_manager.broadcast_dashboard({"type": "hardware_update", "hardware": hw_dict})
 
     if new_alerts:
-        dispatch_telegram_alerts_async(
-            new_alerts,
-            settings_row,
-            snapshot_lookup=ws_manager.get_latest_frame_for_telegram,
-        )
+        dispatch_telegram_alerts_async(new_alerts, settings_row)
 
     if changed_zones or new_alerts or attendance_changed or periodic_attendance_sync:
         kpis = compute_daily_kpis(db).model_dump(mode="json")

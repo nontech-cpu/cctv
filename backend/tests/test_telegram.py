@@ -100,3 +100,40 @@ def test_send_telegram_photo_sync_and_door_alert_types():
         )
     assert ok is True and "photo" in info.lower()
     assert any(u.endswith("/sendPhoto") for u in captured_urls)
+
+
+def test_dispatch_telegram_alerts_text_only_no_screenshot(monkeypatch):
+    from types import SimpleNamespace
+    from app.telegram_notifier import dispatch_telegram_alerts_async
+
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "")
+    settings = SimpleNamespace(
+        telegram_enabled=True,
+        telegram_bot_token="123:ABC",
+        telegram_chat_id="7284786622",
+        telegram_attendance_only=True,
+        telegram_phone_alerts=True,
+    )
+    sent_urls: list[str] = []
+
+    def _fake_urlopen(req, timeout=6.0):
+        sent_urls.append(req.full_url if hasattr(req, "full_url") else str(req))
+        return _MockResp({"ok": True, "result": {"message_id": 99}})
+
+    alerts = [
+        {"event_type": "EMPLOYEE_ARRIVED", "camera_id": 1, "message": "Pari reached office at 10:02 (ON TIME)."},
+        {"event_type": "EMPLOYEE_DEPARTED", "camera_id": 1, "message": "Pari exited via Main Door at 19:22."},
+    ]
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        cnt = dispatch_telegram_alerts_async(
+            alerts, settings, snapshot_lookup=lambda _cid: b"\xff\xd8\xff\xe0FAKE\xff\xd9"
+        )
+        assert cnt == 2
+        import time as _t
+        for _ in range(25):
+            if len(sent_urls) >= 2:
+                break
+            _t.sleep(0.02)
+    assert len(sent_urls) == 2
+    assert all(u.endswith("/sendMessage") for u in sent_urls)
+    assert not any(u.endswith("/sendPhoto") for u in sent_urls)

@@ -297,8 +297,9 @@ def dispatch_telegram_alerts_async(
     alerts: list[dict[str, Any]],
     settings: Any,
     snapshot_lookup: Any = None,
+    attach_photo: bool = False,
 ) -> int:
-    """Filter qualifying alerts and send them (with optional in-RAM snapshot photo) in a daemon thread."""
+    """Filter qualifying alerts and send clean text notifications to Telegram in a daemon thread."""
     if not alerts:
         return 0
     enabled, token, chat_id, attendance_only = resolve_telegram_config(settings)
@@ -322,7 +323,7 @@ def dispatch_telegram_alerts_async(
     for a in selected:
         text = format_telegram_alert(a)
         photo_bytes: bytes | None = None
-        if callable(snapshot_lookup) and a.get("camera_id") is not None:
+        if attach_photo and callable(snapshot_lookup) and a.get("camera_id") is not None:
             try:
                 photo_bytes = snapshot_lookup(int(a["camera_id"]))
             except Exception:
