@@ -101,7 +101,7 @@ class SystemSettingsBase(BaseModel):
     vlm_min_confidence: float = Field(default=0.60, ge=0.30, le=0.95)
     phone_alert_enabled: bool = True
     phone_alert_minutes: float = Field(default=5.0, ge=0.2, le=120.0)
-    phone_session_merge_seconds: float = Field(default=60.0, ge=5.0, le=300.0)
+    phone_session_merge_seconds: float = Field(default=15.0, ge=5.0, le=300.0)
     telegram_phone_alerts: bool = True
     shift_summary_enabled: bool = True
     shift_summary_absent_minutes: float = Field(default=10.0, ge=1.0, le=120.0)

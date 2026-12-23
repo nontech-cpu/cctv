@@ -370,3 +370,44 @@ def test_db_restart_preserves_user_model_and_desk_occupied_exit_grace(tmp_path: 
     init_db()
     db.refresh(settings)
     assert abs(float(settings.face_match_threshold) - 0.39) < 0.001
+
+
+def test_phone_timer_does_not_inflate_across_long_off_phone_flickers(tmp_path: Path):
+    """Verify brief 2s flickers separated by 45s of normal work NEVER inflate into 40-50m phone timers."""
+    _, db, settings = _make_db(tmp_path)
+    emp = Employee(name="Meethanshu", role="employee", shift_start_time="10:00", shift_end_time="19:00")
+    db.add(emp)
+    db.commit()
+
+    # Even with a generous 60s merge window, 2s flickers separated by 45s off-phone MUST NOT count the 45s idle gaps!
+    t0 = datetime(2026, 12, 23, 7, 0, 0)
+    for cycle in range(5):
+        t_on = t0 + timedelta(seconds=cycle * 47)
+        # 2s brief flicker ON
+        process_phone_usage_sessions(
+            db, 1, [{"track_id": 5, "employee_id": emp.id, "name": "Meethanshu", "on_phone": True}],
+            settings, now=t_on, local_now_override=t_on + timedelta(hours=5, minutes=30),
+        )
+        process_phone_usage_sessions(
+            db, 1, [{"track_id": 5, "employee_id": emp.id, "name": "Meethanshu", "on_phone": True}],
+            settings, now=t_on + timedelta(seconds=2), local_now_override=t_on + timedelta(hours=5, minutes=30, seconds=2),
+        )
+        # Off-phone for 45s -> freezes immediately at last_phone_at!
+        t_off = t_on + timedelta(seconds=10)
+        process_phone_usage_sessions(
+            db, 1, [{"track_id": 5, "employee_id": emp.id, "name": "Meethanshu", "on_phone": False}],
+            settings, now=t_off, local_now_override=t_off + timedelta(hours=5, minutes=30),
+        )
+
+    # Total elapsed wall-clock is ~235s, but actual on-phone time was ~14s (NOT 235s!)
+    mon_out = enrich_monitor_summary_from_db(
+        db,
+        1,
+        {"camera_id": 1, "persons": [{"track_id": 5, "employee_id": emp.id, "name": "Meethanshu", "on_phone": False, "dwell_seconds": 60.0, "phone_seconds": 0.0}]},
+        now=t0 + timedelta(seconds=235),
+        local_now_override=t0 + timedelta(hours=5, minutes=30, seconds=235),
+    )
+    p = mon_out["persons"][0]
+    assert p["phone_seconds"] < 30.0, f"Phone timer inflated across off-phone gaps: {p['phone_seconds']}"
+    assert p["current_phone_started_at"] is None
+    assert SystemSettings.phone_session_merge_seconds.default.arg == 15.0

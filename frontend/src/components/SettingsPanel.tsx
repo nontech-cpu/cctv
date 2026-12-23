@@ -1306,7 +1306,7 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                         "Phone Merge Grace (s)",
                         "phone_session_merge_seconds",
                         "5",
-                        "Brief drop tolerance (60s)"
+                        "Brief drop tolerance (15s)"
                       )}
                       {numField(
                         "Shift-End Absent Buffer (m)",

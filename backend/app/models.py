@@ -101,7 +101,7 @@ class SystemSettings(Base):
     vlm_min_confidence: Mapped[float] = mapped_column(Float, default=0.60, nullable=False)
     phone_alert_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     phone_alert_minutes: Mapped[float] = mapped_column(Float, default=5.0, nullable=False)
-    phone_session_merge_seconds: Mapped[float] = mapped_column(Float, default=60.0, nullable=False)
+    phone_session_merge_seconds: Mapped[float] = mapped_column(Float, default=15.0, nullable=False)
     telegram_phone_alerts: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     shift_summary_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     shift_summary_absent_minutes: Mapped[float] = mapped_column(Float, default=10.0, nullable=False)

@@ -3571,6 +3571,87 @@ def test_clip_laptop_never_erases_phone_in_hand_and_open_vocab_vlm_dual_panel():
     assert an2.last_overlay_persons and an2.last_overlay_persons[0]["activity_tag"] == "Eating Lunch"
 
 
+def test_overhead_typing_stationary_wrist_hull_and_chin_rest_not_on_phone():
+    """Regression for Meethanshu (overhead typing), Mitali (clasped hands near flat notebook phone), and Deepak (side-view chin rest)."""
+    from app.action_classifier import ActionSequenceClassifier
+
+    an = CameraZoneAnalyzer(camera_id=405)
+    fw, fh = 1280, 720
+
+    # 1. Meethanshu: overhead camera makes elbows slightly lower than keyboard wrists (ey > wy by ~0.07*eff_th),
+    #    with a stationary 0.36 desk phone just forward of keyboard -> MUST stay on_desk (NOT in_hand)!
+    kps_meeth = np.zeros((17, 3), dtype=np.float32)
+    kps_meeth[5] = [320, 360, 0.9]
+    kps_meeth[6] = [420, 360, 0.9]
+    kps_meeth[7] = [340, 445, 0.9]
+    kps_meeth[8] = [440, 445, 0.9]
+    kps_meeth[9] = [430, 434, 0.9]   # slightly above elbow in 2D overhead angle (ey - wy = 11px)
+    kps_meeth[10] = [490, 434, 0.9]
+    kps_meeth[11] = [330, 520, 0.9]
+    kps_meeth[12] = [410, 520, 0.9]
+    kb_box = (410 / fw, 415 / fh, 520 / fw, 465 / fh)
+    desk_phone = {
+        "bbox_norm": (525 / fw, 418 / fh, 558 / fw, 444 / fh),
+        "conf": 0.36,
+        "stationary_on_desk": True,
+        "from_wrist_roi": False,
+    }
+    res_m, in_hand_m = an._resolve_phones_in_hand_vs_desk(
+        [desk_phone],
+        [(1, np.array([290.0, 290.0, 510.0, 580.0], dtype=np.float32), kps_meeth)],
+        laptop_boxes_norm=[(515 / fw, 390 / fh, 610 / fw, 470 / fh)],
+        keyboard_mouse_boxes_norm=[kb_box],
+        frame_w=fw,
+        frame_h=fh,
+    )
+    assert 1 not in in_hand_m and res_m and res_m[0]["state"] == "on_desk"
+
+    # 2. Mitali: hands clasped together (both_wrists_close -> wrist_hull active!) while 0.78 phone lies FLAT on notebook -> MUST stay on_desk!
+    kps_mit = np.zeros((17, 3), dtype=np.float32)
+    kps_mit[5] = [880, 340, 0.9]
+    kps_mit[6] = [960, 340, 0.9]
+    kps_mit[7] = [860, 420, 0.9]
+    kps_mit[8] = [950, 420, 0.9]
+    kps_mit[9] = [840, 445, 0.9]
+    kps_mit[10] = [855, 448, 0.9]
+    kps_mit[11] = [885, 500, 0.9]
+    kps_mit[12] = [955, 500, 0.9]
+    notebook_phone = {
+        "bbox_norm": (795 / fw, 455 / fh, 832 / fw, 488 / fh),
+        "conf": 0.78,
+        "stationary_on_desk": True,
+        "from_wrist_roi": False,
+    }
+    res_mit, in_hand_mit = an._resolve_phones_in_hand_vs_desk(
+        [notebook_phone],
+        [(2, np.array([820.0, 280.0, 1000.0, 570.0], dtype=np.float32), kps_mit)],
+        laptop_boxes_norm=[],
+        keyboard_mouse_boxes_norm=[],
+        frame_w=fw,
+        frame_h=fh,
+    )
+    assert 2 not in in_hand_mit and res_mit and res_mit[0]["state"] == "on_desk"
+
+    # 3. Deepak: side-view chin rest (hand under nose/chin in front of face, NOT at ear!) -> MUST NOT fire strict_ear_call / On Phone!
+    clf = ActionSequenceClassifier()
+    kp_chin = np.zeros((17, 3), dtype=np.float32)
+    kp_chin[0] = [0.46, 0.30, 0.90]   # nose facing right
+    kp_chin[3] = [0.43, 0.29, 0.90]   # left ear behind nose
+    kp_chin[5] = [0.42, 0.39, 0.90]
+    kp_chin[6] = [0.48, 0.39, 0.90]
+    kp_chin[7] = [0.44, 0.49, 0.90]
+    kp_chin[8] = [0.49, 0.49, 0.90]
+    kp_chin[9] = [0.465, 0.325, 0.90]  # wrist tucked right under chin/mouth on nose side of ear!
+    kp_chin[10] = [0.51, 0.48, 0.90]
+    kp_chin[11] = [0.42, 0.56, 0.90]
+    kp_chin[12] = [0.48, 0.56, 0.90]
+    ev_last = None
+    for idx_t in range(8):
+        _, ev_last = clf.evaluate_track(99, kp_chin, now=100.0 + idx_t * 0.5)
+    assert ev_last is not None
+    assert ev_last.active_phone_use is False and ev_last.activity_tag != "On Phone", f"Chin rest wrongly flagged: {ev_last}"
+
+
 
 
 

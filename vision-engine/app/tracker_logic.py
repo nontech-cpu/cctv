@@ -1581,16 +1581,25 @@ class CameraZoneAnalyzer:
                         (float(kps[5, 1]) - float(kps[6, 1])) / max(1, frame_h),
                     )
                     eff_sh = max(0.03, s_w, eff_th * 0.45)
+                ws_pad = min(0.030, max(0.012, eff_sh * 0.25))
+                kb_boxes = list(keyboard_mouse_boxes_norm or [])
                 for w_i, e_i in ((9, 7), (10, 8)):
                     if float(kps[w_i, 2]) >= kp_conf_thresh:
                         wx = float(kps[w_i, 0]) / max(1, frame_w)
                         wy = float(kps[w_i, 1]) / max(1, frame_h)
                         hands.append((wx, wy))
                         raw_wrists.append((wx, wy))
+                        wrist_on_kb = any(
+                            (kx1 - ws_pad) <= wx <= (kx2 + ws_pad) and (ky1 - ws_pad) <= wy <= (ky2 + ws_pad)
+                            for kx1, ky1, kx2, ky2 in kb_boxes
+                        )
                         if float(kps[e_i, 2]) >= kp_conf_thresh:
                             ex = float(kps[e_i, 0]) / max(1, frame_w)
                             ey = float(kps[e_i, 1]) / max(1, frame_h)
-                            if (ey - wy) >= 0.04 * eff_th:
+                            # Overhead typing naturally puts elbows slightly lower in 2D (ey > wy);
+                            # require genuine upward forearm lift (>= 0.12*eff_th) off the keyboard!
+                            min_lift = 0.20 * eff_th if wrist_on_kb else 0.12 * eff_th
+                            if (ey - wy) >= min_lift:
                                 has_raised_forearm = True
                             # Project palm/fingers 32% beyond wrist along forearm vector
                             hx = max(0.0, min(1.0, wx + 0.32 * (wx - ex)))
@@ -1598,7 +1607,6 @@ class CameraZoneAnalyzer:
                             hands.append((hx, hy))
                             hands.append(((wx + hx) * 0.5, (wy + hy) * 0.5))
                 if raw_wrists and workstation_boxes:
-                    ws_pad = min(0.030, max(0.012, eff_sh * 0.25))
                     at_workstation = any(
                         (lx1 - ws_pad) <= wx <= (lx2 + ws_pad) and (ly1 - ws_pad) <= wy <= (ly2 + ws_pad)
                         for wx, wy in raw_wrists
@@ -1655,9 +1663,12 @@ class CameraZoneAnalyzer:
                     and not pg["both_wrists_close"]
                     and not pg["has_raised_forearm"]
                 )
-                # Physics gate: a motionless phone lying flat on the table (stationary_on_desk) when not holding
-                # a raised forearm (or while typing) must ONLY count as in-hand if a raw wrist directly sits on it.
-                is_flat_desk_phone = bool(is_stationary_desk and (ws_typing or not pg["has_raised_forearm"]))
+                # Physics gate: a motionless phone lying flat on the table (stationary_on_desk) MUST stay
+                # guarded against overhead typing & clasped hands — require a raw wrist directly on top of it!
+                is_flat_desk_phone = bool(
+                    is_stationary_desk
+                    and (pg["at_workstation"] or not pg["has_raised_forearm"])
+                )
                 if is_flat_desk_phone:
                     pad_x = min(0.010, max(0.004, eff_sh * 0.08))
                     pad_y = min(0.012, max(0.005, eff_th * 0.08))
@@ -1701,7 +1712,8 @@ class CameraZoneAnalyzer:
                         if matched_dist is None or d < matched_dist:
                             matched_dist = d
 
-                if matched_dist is None and pg["wrist_hull"] is not None:
+                # NEVER let projected fingertip wrist_hull claim a motionless flat desk phone lying on table/notebook!
+                if matched_dist is None and not is_stationary_desk and pg["wrist_hull"] is not None:
                     wx1, wy1, wx2, wy2 = pg["wrist_hull"]
                     hpad = min(0.032, max(0.015, eff_sh * 0.26))
                     if (wx1 - hpad) <= pcx <= (wx2 + hpad) and (wy1 - hpad) <= pcy <= (wy2 + hpad):
@@ -3054,7 +3066,7 @@ class CameraZoneAnalyzer:
             person_activity_reason[tid] = str(getattr(action_eval, "activity_reason", "") or "")
             person_phone_scan_priority[tid] = bool(getattr(action_eval, "needs_phone_roi_scan", False))
 
-            # Single unified phone state + brief occlusion hysteresis latch (prevents flicker behind laptops/mugs)
+            # Single unified phone state (no double sticky latch on top of action_classifier's own grace!)
             if action_eval is not None:
                 on_phone_raw = bool(action_eval.active_phone_use or action_eval.activity_tag == "On Phone")
                 if on_phone_raw:
@@ -3062,16 +3074,31 @@ class CameraZoneAnalyzer:
                     on_phone_now = True
                 else:
                     last_ph_at = self._person_on_phone_last.get(tid, -999.0)
-                    occlusion_grace = max(2.5, float(thresholds.phone_hold_grace_seconds))
+                    occlusion_grace = max(0.3, min(1.5, float(thresholds.phone_hold_grace_seconds)))
                     reason_low = str(getattr(action_eval, "activity_reason", "") or "").lower()
                     tag_now = str(getattr(action_eval, "activity_tag", "") or "")
                     clear_work_posture = bool(
                         not is_sitting
                         or tag_now in {"Standing", "Walking", "Talking"}
-                        or ("typing" in reason_low)
-                        or ("keyboard" in reason_low)
+                        or (
+                            tag_now in {"Laptop Work", "Monitor Work"}
+                            and not bool(getattr(action_eval, "hands_cupped_in_front", False))
+                        )
+                        or any(k in reason_low for k in ("laptop", "monitor", "typing", "keyboard"))
                     )
-                    on_phone_now = bool((now - last_ph_at) <= occlusion_grace and not clear_work_posture)
+                    phone_like_posture = bool(
+                        getattr(action_eval, "hands_cupped_in_front", False)
+                        or getattr(action_eval, "looking_down", False)
+                        or getattr(action_eval, "monitor_occlusion_proxy", False)
+                        or getattr(action_eval, "tight_ear_call_raw", False)
+                    )
+                    on_phone_now = bool(
+                        (now - last_ph_at) <= occlusion_grace
+                        and not clear_work_posture
+                        and phone_like_posture
+                    )
+                    if on_phone_now:
+                        person_activity_reason[tid] = "phone occlusion hold"
                 self._person_on_phone_nokps_hits.pop(tid, None)
             else:
                 if tid_phone_in_hand:

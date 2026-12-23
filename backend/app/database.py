@@ -186,7 +186,7 @@ def _ensure_settings_columns() -> None:
         "vlm_min_confidence": "ALTER TABLE system_settings ADD COLUMN vlm_min_confidence FLOAT NOT NULL DEFAULT 0.55",
         "phone_alert_enabled": "ALTER TABLE system_settings ADD COLUMN phone_alert_enabled BOOLEAN NOT NULL DEFAULT 1",
         "phone_alert_minutes": "ALTER TABLE system_settings ADD COLUMN phone_alert_minutes FLOAT NOT NULL DEFAULT 5.0",
-        "phone_session_merge_seconds": "ALTER TABLE system_settings ADD COLUMN phone_session_merge_seconds FLOAT NOT NULL DEFAULT 60.0",
+        "phone_session_merge_seconds": "ALTER TABLE system_settings ADD COLUMN phone_session_merge_seconds FLOAT NOT NULL DEFAULT 15.0",
         "telegram_phone_alerts": "ALTER TABLE system_settings ADD COLUMN telegram_phone_alerts BOOLEAN NOT NULL DEFAULT 1",
         "shift_summary_enabled": "ALTER TABLE system_settings ADD COLUMN shift_summary_enabled BOOLEAN NOT NULL DEFAULT 1",
         "shift_summary_absent_minutes": "ALTER TABLE system_settings ADD COLUMN shift_summary_absent_minutes FLOAT NOT NULL DEFAULT 10.0",
@@ -269,6 +269,13 @@ def _ensure_settings_columns() -> None:
                 text("UPDATE system_settings SET face_match_margin = 0.08 WHERE ABS(face_match_margin - 0.07) < 0.005")
             )
             conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v4_production_accuracy_upgrade')"))
+
+        if "v5_phone_merge_15s" not in applied_migrations:
+            # Lower factory 60s phone merge grace -> 15s so brief flickers never chain into 40-50m sessions
+            conn.execute(
+                text("UPDATE system_settings SET phone_session_merge_seconds = 15.0 WHERE ABS(phone_session_merge_seconds - 60.0) < 0.1")
+            )
+            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v5_phone_merge_15s')"))
 
         # Clean up any stale restaurant alerts in Office CCTV mode (skip during pytest fixtures testing legacy modes)
         if not os.environ.get("PYTEST_CURRENT_TEST") and "alert_events" in inspector.get_table_names():

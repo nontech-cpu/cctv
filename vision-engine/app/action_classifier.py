@@ -402,9 +402,26 @@ class ActionSequenceClassifier:
                 nearest_ear = min(ear_pts_only, key=lambda ep: float(np.linalg.norm(curr[w_idx, :2] - ep)))
                 ear_dist = float(np.linalg.norm(curr[w_idx, :2] - nearest_ear))
                 ear_dist_ratio = ear_dist / eff_sh_w
-                # Strict ear-call: wrist pressed tightly at ear/temple level (not down at chin/cheek/jaw)
+                # Reject side-view chin/mouth rests: hand pressed under nose/chin in front of face is NOT an ear call!
+                is_chin_or_mouth_rest = False
+                if curr[0, 2] >= 0.25:
+                    nose_pt = curr[0, :2]
+                    chin_pt = np.array([float(curr[0, 0]), float(curr[0, 1]) + 0.30 * head_h], dtype=np.float32)
+                    chin_dist = float(np.linalg.norm(curr[w_idx, :2] - chin_pt))
+                    nose_dist = float(np.linalg.norm(curr[w_idx, :2] - nose_pt))
+                    ear_to_nose_x = float(curr[0, 0]) - float(nearest_ear[0])
+                    wrist_to_ear_x = float(curr[w_idx, 0]) - float(nearest_ear[0])
+                    on_front_face_side = (abs(ear_to_nose_x) >= 0.004) and ((wrist_to_ear_x * ear_to_nose_x) > 0.0)
+                    if (
+                        chin_dist < ear_dist * 0.92
+                        or (on_front_face_side and float(curr[w_idx, 1]) > float(curr[0, 1]) + 0.08 * head_h)
+                        or (nose_dist < ear_dist * 0.85 and float(curr[w_idx, 1]) > float(nearest_ear[1]) + 0.06 * head_h)
+                    ):
+                        is_chin_or_mouth_rest = True
+                # Strict ear-call: wrist pressed tightly at ear/temple level (not down at chin/cheek/mouth)
                 if (
-                    ear_dist_ratio <= min(0.36, float(ear_phone_clearance_ratio))
+                    not is_chin_or_mouth_rest
+                    and ear_dist_ratio <= min(0.36, float(ear_phone_clearance_ratio))
                     and abs(float(curr[w_idx, 1]) - float(nearest_ear[1])) <= 0.34 * head_h
                 ):
                     strict_ear_call_raw = True
@@ -1190,9 +1207,18 @@ class ActionSequenceClassifier:
             eval_res.active_phone_use = True
         else:
             last_p = self._last_phone_active_at.get(track_id)
-            if last_p is not None and (now - last_p) <= max(0.3, float(phone_hold_grace_seconds)):
+            clear_non_phone_work = bool(
+                raw_tag in {"Laptop Work", "Monitor Work", "Standing", "Walking"}
+                and not eval_res.hands_cupped_in_front
+            )
+            if (
+                last_p is not None
+                and not clear_non_phone_work
+                and (now - last_p) <= max(0.3, float(phone_hold_grace_seconds))
+            ):
                 tag = "On Phone"
                 eval_res.active_phone_use = True
+                eval_res.activity_reason = "phone hold grace"
             else:
                 eval_res.active_phone_use = False
                 if raw_tag == "On Phone":

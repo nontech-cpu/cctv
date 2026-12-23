@@ -1036,7 +1036,7 @@ def process_phone_usage_sessions(
     now = now or utcnow()
     local_now = local_now_override or now.replace(tzinfo=timezone.utc).astimezone()
     date_str = local_now.strftime("%Y-%m-%d")
-    merge_sec = max(5.0, float(getattr(settings, "phone_session_merge_seconds", 60.0) or 60.0))
+    merge_sec = max(5.0, float(getattr(settings, "phone_session_merge_seconds", 15.0) or 15.0))
     alert_enabled = bool(getattr(settings, "phone_alert_enabled", True))
     alert_thresh_sec = max(10.0, float(getattr(settings, "phone_alert_minutes", 5.0) or 5.0) * 60.0)
 
@@ -1091,6 +1091,9 @@ def process_phone_usage_sessions(
                 latest_by_key[pkey] = sess
 
         if sess is not None and (sess.is_active or (now - sess.last_phone_at).total_seconds() <= merge_sec):
+            prev_last_at = sess.last_phone_at
+            step_dt = max(0.0, (now - prev_last_at).total_seconds())
+            was_paused_off_phone = sess.ended_at is not None
             sess.is_active = True
             sess.ended_at = None
             sess.last_phone_at = now
@@ -1098,7 +1101,13 @@ def process_phone_usage_sessions(
             sess.person_name = pname
             if evidence:
                 sess.evidence = evidence
-            sess.duration_seconds = max(0.0, (now - sess.started_at).total_seconds())
+            # Accumulate genuine active phone time — never inflate across long (>20s) confirmed off-phone pauses
+            # while still bridging brief <=20s occlusions seamlessly!
+            off_pause_sec = max(0.0, (now - sess.updated_at).total_seconds()) if was_paused_off_phone else 0.0
+            if was_paused_off_phone and off_pause_sec > 20.0:
+                sess.duration_seconds = float(sess.duration_seconds) + 1.0
+            else:
+                sess.duration_seconds = float(sess.duration_seconds) + step_dt
             sess.updated_at = now
             dirty = True
         else:
@@ -1142,15 +1151,17 @@ def process_phone_usage_sessions(
             created_alerts.append(alert)
             dirty = True
 
-    # Close stale active sessions on this camera once past merge window
+    # Freeze off-phone sessions immediately at last_phone_at and preserve updated_at as pause-start timestamp
     for row in recent_rows:
         if not row.is_active or row.person_key in phone_keys_now:
             continue
+        if row.ended_at is None:
+            row.ended_at = row.last_phone_at
+            row.updated_at = now
+            dirty = True
         if (now - row.last_phone_at).total_seconds() >= merge_sec:
             row.is_active = False
             row.ended_at = row.last_phone_at
-            row.duration_seconds = max(0.0, (row.last_phone_at - row.started_at).total_seconds())
-            row.updated_at = now
             dirty = True
 
     if dirty:
@@ -1220,14 +1231,17 @@ def enrich_monitor_summary_from_db(
             active_start: Optional[datetime] = None
             active_dur = 0.0
             recent_out: list[dict[str, Any]] = []
+            is_live_on_phone = bool(p.get("on_phone", False))
             for s in s_list:
+                # Only tick live duration forward when the person is ACTUALLY on phone right now (not paused/idle!)
+                actively_using = bool(is_live_on_phone and s.is_active and s.ended_at is None)
                 dur = (
-                    max(float(s.duration_seconds), (now - s.started_at).total_seconds())
-                    if s.is_active
+                    float(s.duration_seconds) + max(0.0, (now - s.last_phone_at).total_seconds())
+                    if actively_using
                     else float(s.duration_seconds)
                 )
                 total_phone_s += max(0.0, dur)
-                if s.is_active and active_start is None:
+                if actively_using and active_start is None:
                     active_start = s.started_at
                     active_dur = dur
                 if len(recent_out) < 5:
@@ -1237,7 +1251,7 @@ def enrich_monitor_summary_from_db(
                             "started_at": s.started_at.isoformat(),
                             "ended_at": s.ended_at.isoformat() if s.ended_at is not None else None,
                             "duration_seconds": round(max(0.0, dur), 1),
-                            "is_active": bool(s.is_active),
+                            "is_active": actively_using,
                             "evidence": str(s.evidence or ""),
                         }
                     )
