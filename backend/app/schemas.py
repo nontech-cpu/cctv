@@ -459,11 +459,17 @@ class PersonMonitorStatus(BaseModel):
     total_day_dwell_seconds: float = 0.0
     phone_evidence: str = ""
     activity_reason: str = ""
+    id_reason: str = ""
     current_phone_started_at: Optional[datetime] = None
     current_phone_session_seconds: float = 0.0
     recent_phone_sessions: list[PhoneSessionSummaryOut] = Field(default_factory=list)
     activity: str = "Sitting"
     zone_name: Optional[str] = None
+
+
+class AssignTrackRequest(BaseModel):
+    track_id: int = Field(ge=0)
+    employee_id: int = Field(ge=1)
 
 
 class CameraMonitorSummary(BaseModel):

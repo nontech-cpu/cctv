@@ -132,6 +132,7 @@ class VisionEngineService:
         self.analyzers: dict[int, CameraZoneAnalyzer] = {}
         self.face_matchers: dict[int, FaceAttendanceMatcher] = {}
         self._last_identities: dict[int, dict[int, dict[str, Any]]] = {}
+        self._last_id_reasons: dict[int, dict[int, str]] = {}
         self._face_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="face-rec")
         self._face_futures: dict[int, Future] = {}
         self._object_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="obj-det")
@@ -348,6 +349,7 @@ class VisionEngineService:
                     self.analyzers.pop(cid, None)
                     self.face_matchers.pop(cid, None)
                     self._last_identities.pop(cid, None)
+                    self._last_id_reasons.pop(cid, None)
 
             # Add or update enabled cameras
             for c in cameras:
@@ -1550,7 +1552,7 @@ class VisionEngineService:
                 if pending_future is not None and pending_future.done():
                     self._face_futures.pop(cid, None)
                     try:
-                        f_identities, f_att_obs, f_dirty, f_cleared_tids = pending_future.result()
+                        f_identities, f_att_obs, f_dirty, f_cleared_tids, f_reasons = pending_future.result()
                         act_by_tid = {
                             int(p["tid"]): str(p.get("activity_tag") or "")
                             for p in analyzer.last_overlay_persons
@@ -1580,6 +1582,7 @@ class VisionEngineService:
                             active_now_tids = {int(p["tid"]) for p in analyzer.last_overlay_persons}
                             merged_ids = {k_m: v_m for k_m, v_m in merged_ids.items() if k_m in active_now_tids}
                             self._last_identities[cid] = merged_ids
+                            self._last_id_reasons[cid] = dict(f_reasons or {})
                         for p in analyzer.last_overlay_persons:
                             ptid = int(p["tid"])
                             if ptid in merged_ids:
@@ -1587,10 +1590,14 @@ class VisionEngineService:
                                 p["employee_id"] = ident.get("employee_id")
                                 p["employee_name"] = ident["name"]
                                 p["employee_role"] = ident["role"]
+                                p["id_reason"] = ""
                             elif ptid in f_cleared_tids or p.get("employee_name") is not None:
                                 p["employee_id"] = None
                                 p["employee_name"] = None
                                 p["employee_role"] = None
+                                p["id_reason"] = str((f_reasons or {}).get(ptid, ""))
+                            else:
+                                p["id_reason"] = str((f_reasons or {}).get(ptid, ""))
                     except Exception as exc:
                         logger.debug("Async face job failed for cam %d: %s", cid, exc)
 
@@ -1658,7 +1665,7 @@ class VisionEngineService:
                         srt=m_stitch_thresh,
                         dz=door_zones_snapshot,
                         dm=m_door_margin,
-                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int]]:
+                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int], dict[int, str]]:
                         ids_out, att_out = fm.identify_tracks(
                             raw_frame_bgr=fr,
                             tracked_norms=tn,
@@ -1681,7 +1688,7 @@ class VisionEngineService:
                             door_zones=dz,
                             door_proximity_margin=dm,
                         )
-                        return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids()
+                        return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids(), fm.get_track_id_reasons()
 
                     self._face_futures[cid] = self._face_executor.submit(_run_face_job)
                 elif (
@@ -2038,6 +2045,64 @@ class VisionEngineService:
                                 )
                             elif msg_type == "reload_employees":
                                 await asyncio.to_thread(self.fetch_and_apply_employees)
+                            elif msg_type == "assign_track":
+                                a_cam_id = int(data["camera_id"])
+                                a_track_id = int(data["track_id"])
+                                a_emp_id = int(data["employee_id"])
+                                with self._config_lock:
+                                    a_stream = self.streams.get(a_cam_id)
+                                    a_analyzer = self.analyzers.get(a_cam_id)
+                                    a_matcher = self.face_matchers.get(a_cam_id)
+                                if a_matcher is not None:
+                                    a_frame = a_stream.get_latest_frame()[0] if a_stream is not None else None
+                                    a_bbox = None
+                                    a_kps = None
+                                    if a_analyzer is not None:
+                                        for p_item in list(a_analyzer.last_overlay_persons):
+                                            if int(p_item["tid"]) == a_track_id:
+                                                a_bbox = tuple(p_item["bbox_norm"])
+                                                a_kps = p_item.get("kps_norm")
+                                                break
+                                    assigned = await asyncio.to_thread(
+                                        a_matcher.assign_track_to_employee,
+                                        a_track_id,
+                                        a_emp_id,
+                                        a_frame,
+                                        a_bbox,
+                                        a_kps,
+                                        time.monotonic(),
+                                    )
+                                    if assigned is not None:
+                                        with self._config_lock:
+                                            cur_ids = dict(self._last_identities.get(a_cam_id) or {})
+                                            for pk in [
+                                                k for k, v in list(cur_ids.items())
+                                                if k != a_track_id and v.get("employee_id") == a_emp_id
+                                            ]:
+                                                cur_ids.pop(pk, None)
+                                            cur_ids[a_track_id] = {
+                                                "employee_id": assigned["employee_id"],
+                                                "name": assigned["name"],
+                                                "role": assigned["role"],
+                                                "confidence": assigned["confidence"],
+                                            }
+                                            self._last_identities[a_cam_id] = cur_ids
+                                            if a_cam_id in self._last_id_reasons:
+                                                self._last_id_reasons[a_cam_id].pop(a_track_id, None)
+                                        if a_analyzer is not None:
+                                            for p_item in a_analyzer.last_overlay_persons:
+                                                if int(p_item["tid"]) == a_track_id:
+                                                    p_item["employee_id"] = assigned["employee_id"]
+                                                    p_item["employee_name"] = assigned["name"]
+                                                    p_item["employee_role"] = assigned["role"]
+                                                    p_item["id_reason"] = ""
+                                                elif p_item.get("employee_id") == a_emp_id:
+                                                    p_item["employee_id"] = None
+                                                    p_item["employee_name"] = None
+                                                    p_item["employee_role"] = None
+                                        dirty_a = a_matcher.pop_dirty_daily_caches()
+                                        if dirty_a:
+                                            self._sync_daily_caches_async(dirty_a)
                             elif msg_type == "reset_zone_hold":
                                 zid = int(data["zone_id"])
                                 cooldown = float(data.get("cooldown_seconds", 5.0))

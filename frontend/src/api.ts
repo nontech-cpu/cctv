@@ -309,6 +309,17 @@ export const api = {
     request<Employee>(`/api/employees/${id}/photos`, { method: "DELETE" }),
   detectCameraFaces: (cameraId: number) =>
     request<DetectedLiveFacesResponse>(`/api/cameras/${cameraId}/detected-faces`),
+  assignCameraTrack: (cameraId: number, trackId: number, employeeId: number) =>
+    request<{
+      status: string;
+      camera_id: number;
+      track_id: number;
+      employee_id: number;
+      employee_name: string;
+    }>(`/api/cameras/${cameraId}/assign-track`, {
+      method: "POST",
+      body: JSON.stringify({ track_id: trackId, employee_id: employeeId }),
+    }),
   getCameraHeatmap: (cameraId: number, dateStr?: string) =>
     request<SpatialHeatmapResponse>(
       dateStr

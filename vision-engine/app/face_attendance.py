@@ -537,7 +537,7 @@ def _torso_box_from_kps(
 
 
 def _is_back_turned_pose(kps_norm: Any) -> bool:
-    """Return True when person faces away (~150-180°) without visible face landmarks."""
+    """Return True when person faces away (~150-180°), rejecting sharp 1-ear side profiles while catching noisy back-of-head ear dots."""
     if kps_norm is None or len(kps_norm) < 7:
         return False
     shoulders_ok = float(kps_norm[5][2]) >= 0.25 or float(kps_norm[6][2]) >= 0.25
@@ -545,8 +545,14 @@ def _is_back_turned_pose(kps_norm: Any) -> bool:
         return False
     nose_vis = float(kps_norm[0][2])
     eyes_vis = max(float(kps_norm[1][2]), float(kps_norm[2][2]))
-    ears_vis = max(float(kps_norm[3][2]), float(kps_norm[4][2]))
-    return nose_vis < 0.16 and eyes_vis < 0.16 and ears_vis <= 0.25
+    l_ear, r_ear = float(kps_norm[3][2]), float(kps_norm[4][2])
+    max_ear, min_ear = max(l_ear, r_ear), min(l_ear, r_ear)
+    if nose_vis >= 0.16 or eyes_vis >= 0.16:
+        return False
+    # Sharp side profile: one ear clearly visible, opposite ear hidden -> NOT back-turned
+    if max_ear > 0.50 and min_ear < 0.25:
+        return False
+    return max_ear <= 0.50 or min_ear >= 0.25
 
 
 def _has_valid_human_pose(
@@ -836,6 +842,8 @@ class _TrackIdentityState:
     reid_low_strikes: int = 0
     last_hires_head_retry_at: float = -999.0
     prev_anchor_xy: Optional[tuple[float, float]] = None
+    no_face_streak: int = 0
+    id_reason: str = ""
 
 
 def _face_geometry(face: np.ndarray) -> tuple[float, float, float, float, float, float]:
@@ -1198,7 +1206,7 @@ class FaceAttendanceMatcher:
                 if arr.shape[0] == BODY_REID_DIM and np.linalg.norm(arr) > 1e-6:
                     nv = _normalize_vec(arr)
                     if not preserved_bodies or float(np.max(np.stack(preserved_bodies, axis=0) @ nv)) < 0.94:
-                        if len(preserved_bodies) < 18:
+                        if len(preserved_bodies) < 24:
                             preserved_bodies.append(nv)
             # Outlier-trim daily torso signatures so mixed chair/background crops cannot hijack coworkers
             if len(preserved_torsos) >= 3:
@@ -1281,16 +1289,16 @@ class FaceAttendanceMatcher:
             self._dirty_cache_emp_ids.add(prof.employee_id)
 
     def _record_torso_signature(self, emp_id: int, tsig: Optional[np.ndarray]) -> None:
-        """Store up to 4 diverse same-day upper-torso signatures after verified face lock."""
+        """Store up to 6 diverse same-day upper-torso signatures after verified face lock or manual link."""
         if tsig is None:
             return
         with self._lock:
             live_prof = self._profiles.get(emp_id)
-            if live_prof is None or len(live_prof.torso_signatures) >= 4:
+            if live_prof is None or len(live_prof.torso_signatures) >= 6:
                 return
             if live_prof.torso_signatures:
                 sim_existing = float(np.max(np.stack(live_prof.torso_signatures, axis=0) @ tsig))
-                if sim_existing >= 0.88 or sim_existing < 0.45:
+                if sim_existing >= 0.88 or sim_existing < 0.35:
                     return
             live_prof.torso_signatures.append(tsig.copy())
             self._dirty_cache_emp_ids.add(emp_id)
@@ -1373,7 +1381,7 @@ class FaceAttendanceMatcher:
                 "date_str": self._cache_date_str,
                 "daily_face_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.session_embeddings[-8:]],
                 "daily_torso_signatures": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.torso_signatures[-6:]],
-                "daily_body_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.body_embeddings[-18:]],
+                "daily_body_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.body_embeddings[-24:]],
             }
 
     def pop_dirty_daily_caches(self) -> list[dict[str, Any]]:
@@ -1411,6 +1419,109 @@ class FaceAttendanceMatcher:
         st.locked_by_body_reid = False
         st.strong_face_verified = False
         st.face_emb_history.clear()
+        st.id_reason = ""
+
+    def get_track_id_reasons(self) -> dict[int, str]:
+        """Return concise diagnostic reason per active unmatched track (e.g. 'back view · overlap blocked')."""
+        with self._lock:
+            return {
+                tid: st.id_reason
+                for tid, st in self._track_states.items()
+                if st.locked_emp_id is None and st.id_reason
+            }
+
+    def assign_track_to_employee(
+        self,
+        track_id: int,
+        employee_id: int,
+        raw_frame_bgr: Optional[np.ndarray],
+        bbox_norm: Optional[tuple[float, float, float, float]],
+        kps_norm: Any = None,
+        now: float = 0.0,
+    ) -> Optional[dict[str, Any]]:
+        """1-click live assignment: lock track_id -> employee_id and learn back/jacket OSNet + torso vectors for today."""
+        self._rollover_if_new_day()
+        with self._lock:
+            prof = self._profiles.get(int(employee_id))
+            if prof is None:
+                return None
+            # Mutual exclusivity: unlock any other active track claiming this employee
+            for other_tid, other_st in list(self._track_states.items()):
+                if other_tid != int(track_id) and other_st.locked_emp_id == int(employee_id):
+                    self._clear_lock(other_st)
+                    self._recently_cleared_tids.add(other_tid)
+            st = self._track_states.setdefault(int(track_id), _TrackIdentityState(first_seen_at=now, last_seen_at=now))
+            st.locked_emp_id = prof.employee_id
+            st.locked_name = prof.name
+            st.locked_role = prof.role
+            st.locked_conf = 0.90
+            st.locked_by_body_reid = True
+            st.locked_by_torso = False
+            st.locked_by_anchor = False
+            st.strong_face_verified = False
+            st.had_face_mismatch = False
+            st.mismatch_strikes = 0
+            st.reid_low_strikes = 0
+            st.no_face_streak = 0
+            st.id_reason = ""
+            st.last_verified_at = now
+            st.last_seen_at = now
+            if bbox_norm is not None:
+                st.last_bbox = bbox_norm
+            self._face_verified_today.add(prof.employee_id)
+            name_out, role_out, eid_out = prof.name, prof.role, prof.employee_id
+
+        vectors_added = 0
+        if raw_frame_bgr is not None and raw_frame_bgr.size > 0 and bbox_norm is not None:
+            if not self._reid_init_attempted:
+                self._reid_init_attempted = True
+                self._body_reid = _get_shared_reid_extractor(self.model_cache_dir)
+            nx1, ny1, nx2, ny2 = bbox_norm
+            bw = max(0.02, nx2 - nx1)
+            bh = max(0.02, ny2 - ny1)
+            inner_box = (nx1 + 0.12 * bw, ny1 + 0.04 * bh, nx2 - 0.12 * bw, min(ny2, ny1 + 0.85 * bh))
+            bvecs: list[np.ndarray] = []
+            if self._body_reid is not None:
+                bvecs = self._body_reid.extract_dual(raw_frame_bgr, inner_box, kps_norm=kps_norm) or []
+                if not bvecs:
+                    bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_norm) or []
+            for bv in bvecs:
+                with self._lock:
+                    live_p = self._profiles.get(eid_out)
+                    if live_p is None:
+                        break
+                    if live_p.body_embeddings and float(np.max(np.stack(live_p.body_embeddings, axis=0) @ bv)) >= 0.92:
+                        continue
+                    if len(live_p.body_embeddings) >= 18:
+                        live_p.body_embeddings.pop(0)
+                    live_p.body_embeddings.append(bv.copy())
+                    self._dirty_cache_emp_ids.add(eid_out)
+                    vectors_added += 1
+            if bvecs:
+                with self._lock:
+                    if int(track_id) in self._track_states:
+                        self._track_states[int(track_id)].last_body_vecs = list(bvecs)
+            tsig = _extract_bbox_clothing_sig(raw_frame_bgr, inner_box, kps_norm)
+            if tsig is not None:
+                self._record_torso_signature(eid_out, tsig)
+            with self._lock:
+                self._dirty_cache_emp_ids.add(eid_out)
+
+        logger.info(
+            "Manual live track assignment: #%d -> %s (eid=%d, vectors_added=%d)",
+            track_id,
+            name_out,
+            eid_out,
+            vectors_added,
+        )
+        return {
+            "track_id": int(track_id),
+            "employee_id": eid_out,
+            "name": name_out,
+            "role": role_out,
+            "confidence": 0.90,
+            "vectors_added": vectors_added,
+        }
 
     def pop_recently_cleared_tids(self) -> set[int]:
         """Return track IDs explicitly unlocked by verified mismatch (never silent no-face frames)."""
@@ -1565,19 +1676,24 @@ class FaceAttendanceMatcher:
                     torso_ov = _bbox_norm_iou(box_a, tb)
                 else:
                     torso_ov = ov_iou
-                # Depth-aware occlusion check: a person standing clearly in the FOREGROUND (lower y2 in image)
-                # has an unoccluded torso even when their bbox covers a coworker behind them!
-                a_fg_back = (tid_a in back_turned_tids) and (box_a[3] > box_b[3] + 0.035)
-                b_fg_back = (tid_b in back_turned_tids) and (box_b[3] > box_a[3] + 0.035)
+                # Depth-aware occlusion check: a person standing/crouching clearly in the FOREGROUND
+                # (lower y2 in image) has an unoccluded torso/back even when their bbox overlaps a rear coworker
+                # AND even if YOLO hallucinated noisy ear keypoints on their hair!
+                st_a_ov = self._track_states.get(tid_a)
+                st_b_ov = self._track_states.get(tid_b)
+                a_is_no_face = (tid_a in back_turned_tids) or (st_a_ov is not None and st_a_ov.no_face_streak >= 2)
+                b_is_no_face = (tid_b in back_turned_tids) or (st_b_ov is not None and st_b_ov.no_face_streak >= 2)
+                a_fg_back = a_is_no_face and (box_a[3] > box_b[3] + 0.035)
+                b_fg_back = b_is_no_face and (box_b[3] > box_a[3] + 0.035)
                 if torso_ov >= 0.12 or (ov_iou >= 0.25):
                     if not a_fg_back:
                         torso_overlapping_tids.add(tid_a)
                     if not b_fg_back:
                         torso_overlapping_tids.add(tid_b)
                 if ov_iou >= 0.14:
-                    if not a_fg_back and (tid_a not in back_turned_tids or ov_iou >= 0.34 or torso_ov >= 0.18):
+                    if not a_fg_back and (not a_is_no_face or ov_iou >= 0.34 or torso_ov >= 0.18):
                         reid_blocked_tids.add(tid_a)
-                    if not b_fg_back and (tid_b not in back_turned_tids or ov_iou >= 0.34 or torso_ov >= 0.18):
+                    if not b_fg_back and (not b_is_no_face or ov_iou >= 0.34 or torso_ov >= 0.18):
                         reid_blocked_tids.add(tid_b)
         track_to_face_ctx: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
 
@@ -1841,7 +1957,12 @@ class FaceAttendanceMatcher:
             for tid, _, st in tracks_needing_check:
                 ctx = track_to_face_ctx.get(tid)
                 if ctx is None:
+                    if st.locked_emp_id is None:
+                        st.no_face_streak = min(30, st.no_face_streak + 1)
+                        if not st.id_reason:
+                            st.id_reason = "back view · no face" if tid in back_turned_tids else "no usable face"
                     continue
+                st.no_face_streak = 0
                 face_img, best_face, up_scale = ctx
                 aligned = self._recognizer.align_crop(face_img, best_face)
                 emb = self._recognizer.feature(aligned)
@@ -2110,7 +2231,7 @@ class FaceAttendanceMatcher:
                     _, _, det_n, eye_n, yaw_n, _ = _face_geometry(best_face)
                     if (
                         native_fw_n >= min_face_px
-                        and det_n >= 0.58
+                        and det_n >= 0.62
                         and eye_n >= 0.18
                         and yaw_n <= 0.85
                         and sim < max(0.26, match_threshold - 0.08)
@@ -2467,30 +2588,40 @@ class FaceAttendanceMatcher:
                 for p in all_body_profiles
                 if p.employee_id in self._face_verified_today and p.employee_id not in active_locked_emps
             ]
+            reid_proposals: list[tuple[float, int, _EnrolledProfile, float]] = []
             if reid_candidates:
-                reid_proposals: list[tuple[float, int, _EnrolledProfile, float]] = []
                 for tid, bbox_norm in tracked_norms:
                     st = self._track_states.get(tid)
-                    is_back_tid = tid in back_turned_tids
+                    is_back_tid = (tid in back_turned_tids) or (st is not None and st.no_face_streak >= 2)
                     is_door_tid = tid in doorway_cropped_tids
                     is_no_face_reid = is_back_tid or is_door_tid
-                    if (
-                        st is None
-                        or tid in reid_blocked_tids
-                        or st.locked_emp_id is not None
-                        or st.candidate_emp_id is not None
-                        or st.had_face_mismatch
-                    ):
+                    if st is None or st.locked_emp_id is not None:
+                        continue
+                    if tid in reid_blocked_tids:
+                        st.id_reason = "back view · overlap blocked" if is_back_tid else "overlap blocked"
+                        continue
+                    if st.candidate_emp_id is not None:
+                        st.id_reason = "verifying face..."
+                        continue
+                    if st.had_face_mismatch:
+                        st.id_reason = "face did not match"
                         continue
                     if kps_norms is not None and not _has_valid_human_pose(
                         kps_map.get(tid), bbox_norm=bbox_norm, allow_doorway_cropped=is_door_tid
                     ):
+                        st.id_reason = "partial pose"
                         continue
-                    if is_back_tid and tid in overlapping_tids and tid in torso_boxes and tid not in torso_overlapping_tids:
+                    if tid in overlapping_tids and tid in torso_boxes and tid not in torso_overlapping_tids:
                         bvecs = self._body_reid.extract_dual(raw_frame_bgr, torso_boxes[tid], kps_norm=None)
+                    elif tid in overlapping_tids:
+                        nx1_i, ny1_i, nx2_i, ny2_i = bbox_norm
+                        bw_i, bh_i = max(0.02, nx2_i - nx1_i), max(0.02, ny2_i - ny1_i)
+                        inner_reid_box = (nx1_i + 0.15 * bw_i, ny1_i + 0.04 * bh_i, nx2_i - 0.15 * bw_i, min(ny2_i, ny1_i + 0.85 * bh_i))
+                        bvecs = self._body_reid.extract_dual(raw_frame_bgr, inner_reid_box, kps_norm=None)
                     else:
                         bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
                     if not bvecs:
+                        st.id_reason = "crop too small"
                         continue
                     track_tsig_reid = _extract_bbox_clothing_sig(raw_frame_bgr, bbox_norm, kps_map.get(tid))
 
@@ -2550,6 +2681,14 @@ class FaceAttendanceMatcher:
                     else:
                         st.body_reid_emp_id = None
                         st.body_reid_hits = 0
+                        if best_b < effective_reid_th:
+                            st.id_reason = f"back/body {best_b:.2f} < {effective_reid_th:.2f}"
+                        elif not torso_ok:
+                            st.id_reason = f"clothing mismatch ({max(0.0, best_hsv):.2f})"
+                        elif not margin_ok:
+                            st.id_reason = f"ambiguous body ({best_fused - second_fused:.2f})"
+                        elif not neg_ok:
+                            st.id_reason = "matches un-enrolled body"
 
                 reid_proposals.sort(key=lambda item: item[0], reverse=True)
                 assigned_reid_tids: set[int] = set()
@@ -2565,7 +2704,11 @@ class FaceAttendanceMatcher:
                         st.body_reid_emp_id = best_b_prof.employee_id
                         st.body_reid_hits = 1
                     assigned_reid_tids.add(tid)
-                    is_no_face_p = (tid in back_turned_tids) or (tid in doorway_cropped_tids)
+                    is_no_face_p = (
+                        (tid in back_turned_tids)
+                        or (tid in doorway_cropped_tids)
+                        or st.no_face_streak >= 2
+                    )
                     req_reid_hits = (
                         1
                         if (is_no_face_p and best_b >= max(0.74, float(body_reid_threshold) + 0.08))
@@ -2581,6 +2724,7 @@ class FaceAttendanceMatcher:
                         st.locked_by_anchor = False
                         st.strong_face_verified = False
                         st.reid_low_strikes = 0
+                        st.id_reason = ""
                         st.last_verified_at = now
                         st.mismatch_strikes = 0
                         active_locked_emps.add(best_b_prof.employee_id)
@@ -2593,6 +2737,16 @@ class FaceAttendanceMatcher:
                             tid in back_turned_tids,
                             tid in doorway_cropped_tids,
                         )
+            else:
+                for tid, _ in tracked_norms:
+                    st_nr = self._track_states.get(tid)
+                    if st_nr is not None and st_nr.locked_emp_id is None and not st_nr.id_reason:
+                        if tid in reid_blocked_tids:
+                            st_nr.id_reason = "overlap blocked"
+                        elif tid in back_turned_tids or st_nr.no_face_streak >= 2:
+                            st_nr.id_reason = "back view · link name once"
+                        else:
+                            st_nr.id_reason = "no body profile today"
 
         # Layer 4: Global 1-Employee-to-1-Track Mutual Exclusivity (no duplicate clones!)
         claims_by_emp: dict[int, list[tuple[int, _TrackIdentityState]]] = {}

@@ -243,6 +243,7 @@ export interface PersonMonitorStatus {
   total_day_dwell_seconds?: number;
   phone_evidence?: string;
   activity_reason?: string;
+  id_reason?: string;
   current_phone_started_at?: string | null;
   current_phone_session_seconds?: number;
   recent_phone_sessions?: PhoneSessionSummary[];

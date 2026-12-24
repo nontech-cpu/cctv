@@ -3913,6 +3913,7 @@ class CameraZoneAnalyzer:
                     "activity_tag": person_activity_tag.get(tid, "Sitting"),
                     "phone_evidence": person_phone_evidence.get(tid, "none"),
                     "activity_reason": person_activity_reason.get(tid, ""),
+                    "id_reason": str(ident.get("id_reason") or "") if ident else "",
                     "phone_scan_priority": bool(person_phone_scan_priority.get(tid, False)),
                     "on_phone": bool(person_on_phone.get(tid, False)),
                     "phone_seconds": round(float(self._person_phone_seconds.get(tid, 0.0)), 1),
@@ -4015,6 +4016,7 @@ class CameraZoneAnalyzer:
                     "dwell_seconds": float(p.get("dwell_seconds", 0.0)),
                     "phone_evidence": str(p.get("phone_evidence") or ""),
                     "activity_reason": str(p.get("activity_reason") or ""),
+                    "id_reason": str(p.get("id_reason") or ""),
                     "activity": str(p.get("activity_tag") or "Sitting"),
                     "zone_name": p.get("zone_name"),
                 }

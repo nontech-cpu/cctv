@@ -763,3 +763,143 @@ def test_foreground_back_turned_person_reid_exempt_from_rear_overlap(tmp_path):
             body_reid_threshold=0.62,
         )
     assert out.get(49, {}).get("name") == "Sunil", f"Foreground back-turned #49 stayed unnamed: {out}"
+
+
+def test_back_turned_noisy_ear_keypoints_foreground_still_recovers_reid(tmp_path):
+    """YOLO noisy ear keypoints (0.45) on back of hair MUST NOT block foreground OSNet Re-ID recovery."""
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _TrackIdentityState, _is_back_turned_pose
+
+    rng = np.random.default_rng(123)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    kp_noisy_back = np.zeros((17, 3), dtype=np.float32)
+    kp_noisy_back[0] = [0.62, 0.56, 0.05]  # nose hidden
+    kp_noisy_back[1:3] = [[0.60, 0.55, 0.04], [0.64, 0.55, 0.04]]  # eyes hidden
+    kp_noisy_back[3:5] = [[0.58, 0.56, 0.45], [0.66, 0.56, 0.42]]  # NOISY ear dots from hair!
+    kp_noisy_back[5:7] = [[0.55, 0.64, 0.92], [0.70, 0.64, 0.92]]
+    assert _is_back_turned_pose(kp_noisy_back) is True
+
+    kp_mitali = np.zeros((17, 3), dtype=np.float32)
+    kp_mitali[0] = [0.61, 0.46, 0.90]
+    kp_mitali[5:7] = [[0.56, 0.53, 0.90], [0.67, 0.53, 0.90]]
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    v_sunil = _unit(rng.standard_normal(512))
+    v_mitali = _unit(rng.standard_normal(512))
+    matcher.reload_employees(
+        [
+            {"id": 41, "name": "Sunil", "role": "employee", "active": True, "face_embeddings": [v_sunil.tolist()]},
+            {"id": 42, "name": "Mitali", "role": "employee", "active": True, "face_embeddings": [v_mitali.tolist()]},
+        ]
+    )
+    b_sunil = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_mitali = _unit(rng.standard_normal(BODY_REID_DIM))
+    matcher._face_verified_today.add(41)
+    matcher._profiles[41].body_embeddings = [b_sunil]
+    matcher._profiles[42].body_embeddings = [b_mitali]
+    raw_o = rng.standard_normal(BODY_REID_DIM)
+    ortho = _unit(raw_o - float(np.dot(b_sunil, raw_o)) * b_sunil)
+    b_probe = _unit(0.72 * b_sunil + 0.694 * ortho)
+
+    class _MockReID:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_probe]
+
+    class _NoDet:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReID()
+    matcher._detector = _NoDet()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    matcher._track_states[5] = _TrackIdentityState(
+        locked_emp_id=42, locked_name="Mitali", locked_role="employee", locked_conf=0.85,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+
+    out = {}
+    for t_s in (100.0, 100.5):
+        out, _ = matcher.identify_tracks(
+            raw_frame_bgr=frame,
+            tracked_norms=[(5, (0.55, 0.41, 0.68, 0.63)), (4, (0.56, 0.52, 0.72, 0.78))],
+            kps_norms={5: kp_mitali, 4: kp_noisy_back},
+            now=t_s,
+            enable_body_reid=True,
+            body_reid_threshold=0.62,
+        )
+    assert out.get(4, {}).get("name") == "Sunil", f"Noisy-ear back-turned #4 stayed unnamed: {out}"
+    assert out.get(5, {}).get("name") == "Mitali"
+
+
+def test_assign_track_to_employee_and_id_reason_diagnostics(tmp_path):
+    """1-click assign_track_to_employee locks immediately, caches daily OSNet vectors, and enforces mutual exclusivity; unmatched tracks emit id_reason."""
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(7)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    v_sunil = _unit(rng.standard_normal(512))
+    matcher.reload_employees(
+        [{"id": 51, "name": "Sunil", "role": "employee", "active": True, "face_embeddings": [v_sunil.tolist()]}]
+    )
+    b_back = _unit(rng.standard_normal(BODY_REID_DIM))
+
+    class _MockReID:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_back]
+
+    class _NoDet:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReID()
+    matcher._detector = _NoDet()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+    frame = np.full((360, 640, 3), 100, dtype=np.uint8)
+
+    # Initially no body profile today -> emits clear id_reason
+    ids_0, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(4, (0.55, 0.50, 0.72, 0.78))],
+        now=10.0,
+        enable_body_reid=True,
+    )
+    assert 4 not in ids_0
+    reasons = matcher.get_track_id_reasons()
+    assert 4 in reasons and reasons[4]
+
+    # Suppose a stale duplicate clone existed on track 99
+    matcher._track_states[99] = _TrackIdentityState(
+        locked_emp_id=51, locked_name="Sunil", locked_role="employee", locked_conf=0.55,
+        locked_by_body_reid=True, last_verified_at=9.0, last_seen_at=9.0,
+    )
+
+    assigned = matcher.assign_track_to_employee(
+        track_id=4,
+        employee_id=51,
+        raw_frame_bgr=frame,
+        bbox_norm=(0.55, 0.50, 0.72, 0.78),
+        kps_norm=None,
+        now=11.0,
+    )
+    assert assigned is not None
+    assert assigned["name"] == "Sunil"
+    assert assigned["vectors_added"] == 1
+    assert 51 in matcher._face_verified_today
+    assert matcher._track_states[99].locked_emp_id is None
+    assert 99 in matcher.pop_recently_cleared_tids()
+    dirty = matcher.pop_dirty_daily_caches()
+    assert len(dirty) == 1 and dirty[0]["employee_id"] == 51
+    assert len(dirty[0]["daily_body_embeddings"]) == 1

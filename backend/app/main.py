@@ -70,6 +70,7 @@ from app.schemas import (
     AttendRequest,
     AutoDetectRequest,
     AutoDetectResponse,
+    AssignTrackRequest,
     CameraCreate,
     CameraMonitorSummary,
     CameraOut,
@@ -819,6 +820,36 @@ async def detect_live_camera_faces(camera_id: int, db: Session = Depends(get_db)
     return {"camera_id": camera_id, "camera_name": cam.name, "faces": faces}
 
 
+@app.post("/api/cameras/{camera_id}/assign-track")
+async def assign_camera_track_to_employee(
+    camera_id: int,
+    payload: AssignTrackRequest,
+    db: Session = Depends(get_db),
+):
+    """1-click live assignment: bind an unmatched track (e.g. back-turned Person 4) to an active employee."""
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    emp = db.query(Employee).filter(Employee.id == payload.employee_id, Employee.active.is_(True)).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="Active employee not found")
+    await ws_manager.broadcast_vision(
+        {
+            "type": "assign_track",
+            "camera_id": camera_id,
+            "track_id": payload.track_id,
+            "employee_id": emp.id,
+        }
+    )
+    return {
+        "status": "queued",
+        "camera_id": camera_id,
+        "track_id": payload.track_id,
+        "employee_id": emp.id,
+        "employee_name": emp.name,
+    }
+
+
 @app.get("/api/cameras/live-status")
 def get_live_stream_status():
     """Return active live viewer counts, monotonic frame sequences, and frame ages."""
@@ -1472,7 +1503,7 @@ def get_vision_employees(date_str: Optional[str] = Query(default=None), db: Sess
                 if isinstance(cached, dict):
                     daily_faces = list(cached.get("daily_face_embeddings") or [])[:8]
                     daily_torsos = list(cached.get("daily_torso_signatures") or [])[:6]
-                    daily_bodies = list(cached.get("daily_body_embeddings") or [])[:18]
+                    daily_bodies = list(cached.get("daily_body_embeddings") or [])[:24]
             except (TypeError, json.JSONDecodeError):
                 pass
         out.append(
@@ -1504,7 +1535,7 @@ def save_vision_employee_daily_cache(
     cache_obj = {
         "daily_face_embeddings": payload.daily_face_embeddings[-8:],
         "daily_torso_signatures": payload.daily_torso_signatures[-6:],
-        "daily_body_embeddings": payload.daily_body_embeddings[-18:],
+        "daily_body_embeddings": payload.daily_body_embeddings[-24:],
     }
     emp.daily_reid_date = payload.date_str.strip()
     emp.daily_reid_json = json.dumps(cache_obj)

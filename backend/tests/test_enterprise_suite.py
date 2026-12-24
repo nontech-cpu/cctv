@@ -440,3 +440,52 @@ def test_all_seven_enterprise_api_endpoints():
         assert s["unknown_visitor_alert_enabled"] is True
         assert s["office_hours_start"] == "09:30"
         assert s["focus_phone_penalty_weight"] == 2.0
+
+
+def test_assign_track_endpoint_validation_and_queue():
+    with TestClient(app) as client:
+        cams = client.get("/api/cameras").json()
+        cam_id = cams[0]["id"]
+
+        # Create active employee
+        r_emp = client.post(
+            "/api/employees",
+            json={
+                "name": "Sunil",
+                "role": "employee",
+                "department": "Ops",
+                "shift_start_time": "10:00",
+                "shift_end_time": "19:00",
+                "grace_minutes": 15,
+                "notify_owner_on_arrival": True,
+            },
+        )
+        assert r_emp.status_code == 201
+        emp_id = r_emp.json()["id"]
+
+        # 404 on invalid camera or employee
+        assert (
+            client.post(
+                "/api/cameras/9999/assign-track",
+                json={"track_id": 4, "employee_id": emp_id},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                f"/api/cameras/{cam_id}/assign-track",
+                json={"track_id": 4, "employee_id": 9999},
+            ).status_code
+            == 404
+        )
+
+        # Valid 1-click assignment queues WS command cleanly
+        r_ok = client.post(
+            f"/api/cameras/{cam_id}/assign-track",
+            json={"track_id": 4, "employee_id": emp_id},
+        )
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert body["status"] == "queued"
+        assert body["track_id"] == 4
+        assert body["employee_name"] == "Sunil"

@@ -10,6 +10,7 @@ import {
   Flag,
   Flame,
   Grid2x2,
+  Link2,
   Maximize2,
   Minimize2,
   RefreshCw,
@@ -24,6 +25,7 @@ import type {
   AlertEvent,
   Camera,
   CameraMonitorSummary,
+  Employee,
   HardwareTelemetry,
   KPIStats,
   SpatialHeatmapResponse,
@@ -160,6 +162,11 @@ export function FloorPlanDashboard({
   const [feedbackChoice, setFeedbackChoice] = useState("Laptop Work");
   const [feedbackSaving, setFeedbackSaving] = useState(false);
   const [feedbackSavedMap, setFeedbackSavedMap] = useState<Record<number, string>>({});
+  const [employeesList, setEmployeesList] = useState<Employee[]>([]);
+  const [assignTrackId, setAssignTrackId] = useState<number | null>(null);
+  const [assignEmpId, setAssignEmpId] = useState<number | "">("");
+  const [assignSaving, setAssignSaving] = useState(false);
+  const [assignSavedMap, setAssignSavedMap] = useState<Record<number, string>>({});
   const heatmapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveImgRef = useRef<HTMLImageElement | null>(null);
   const lastFrameSeqRef = useRef<number>(-1);
@@ -183,6 +190,7 @@ export function FloorPlanDashboard({
     setIsFullscreen(false);
     setWallMode("single");
     setFeedbackTrackId(null);
+    setAssignTrackId(null);
     setLiveModalOpen(false);
   };
 
@@ -208,6 +216,10 @@ export function FloorPlanDashboard({
     void api
       .getSettings()
       .then((s) => setShowObjectBoxes(Boolean(s.show_object_boxes)))
+      .catch(() => {});
+    void api
+      .listEmployees()
+      .then((emps) => setEmployeesList(emps.filter((e) => e.active)))
       .catch(() => {});
     setStreamKey(Date.now());
     setLiveModalOpen(true);
@@ -1226,10 +1238,63 @@ export function FloorPlanDashboard({
                                     {p.activity_reason}
                                   </div>
                                 )}
+                                {p.employee_id == null && p.id_reason && (
+                                  <div className="truncate text-[9px] text-amber-300/90">
+                                    ID: {p.id_reason}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {p.employee_id == null && !p.activity_reason && !phoneStartClock && recentPhone.length === 0 && p.id_reason && (
+                              <div className="mt-1 truncate border-t border-slate-800/70 pt-1 text-[9px] text-amber-300/90">
+                                ID: {p.id_reason}
                               </div>
                             )}
                             <div className="mt-1.5 border-t border-slate-800/60 pt-1">
-                              {feedbackTrackId === p.track_id ? (
+                              {assignTrackId === p.track_id ? (
+                                <div className="flex items-center gap-1">
+                                  <select
+                                    value={assignEmpId}
+                                    onChange={(e) => setAssignEmpId(e.target.value ? Number(e.target.value) : "")}
+                                    className="min-w-0 flex-1 rounded border border-emerald-600/50 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-200 focus:outline-none"
+                                  >
+                                    <option value="">Select employee...</option>
+                                    {employeesList.map((emp) => (
+                                      <option key={emp.id} value={emp.id}>
+                                        {emp.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    disabled={assignSaving || assignEmpId === ""}
+                                    onClick={() => {
+                                      if (assignEmpId === "") return;
+                                      setAssignSaving(true);
+                                      void api
+                                        .assignCameraTrack(liveCamId, p.track_id, Number(assignEmpId))
+                                        .then((res) => {
+                                          setAssignSavedMap((prev) => ({
+                                            ...prev,
+                                            [p.track_id]: res.employee_name,
+                                          }));
+                                          setAssignTrackId(null);
+                                        })
+                                        .finally(() => setAssignSaving(false));
+                                    }}
+                                    className="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                                  >
+                                    Assign
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setAssignTrackId(null)}
+                                    className="rounded px-1 text-[10px] text-slate-400 hover:text-white"
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              ) : feedbackTrackId === p.track_id ? (
                                 <div className="flex items-center gap-1">
                                   <select
                                     value={feedbackChoice}
@@ -1281,21 +1346,39 @@ export function FloorPlanDashboard({
                                   </button>
                                 </div>
                               ) : (
-                                <div className="flex items-center justify-between text-[10px]">
-                                  {feedbackSavedMap[p.track_id] ? (
-                                    <span className="text-emerald-400">
+                                <div className="flex items-center justify-between gap-2 text-[10px]">
+                                  {assignSavedMap[p.track_id] ? (
+                                    <span className="truncate text-emerald-400">
+                                      Linked: {assignSavedMap[p.track_id]}
+                                    </span>
+                                  ) : feedbackSavedMap[p.track_id] ? (
+                                    <span className="truncate text-emerald-400">
                                       Saved: {feedbackSavedMap[p.track_id]}
                                     </span>
+                                  ) : p.employee_id == null ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setFeedbackTrackId(null);
+                                        setAssignTrackId(p.track_id);
+                                        setAssignEmpId(employeesList[0]?.id ?? "");
+                                      }}
+                                      className="inline-flex items-center gap-1 font-medium text-emerald-300 hover:text-emerald-200"
+                                    >
+                                      <Link2 className="h-2.5 w-2.5" />
+                                      Link name
+                                    </button>
                                   ) : (
                                     <span />
                                   )}
                                   <button
                                     type="button"
                                     onClick={() => {
+                                      setAssignTrackId(null);
                                       setFeedbackTrackId(p.track_id);
                                       setFeedbackChoice(p.on_phone ? "Laptop Work" : "On Phone");
                                     }}
-                                    className="inline-flex items-center gap-1 text-slate-400 hover:text-amber-300"
+                                    className="inline-flex shrink-0 items-center gap-1 text-slate-400 hover:text-amber-300"
                                   >
                                     <Flag className="h-2.5 w-2.5" />
                                     Wrong label?
