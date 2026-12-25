@@ -2810,19 +2810,17 @@ class FaceAttendanceMatcher:
         for tid in stale:
             self._track_states.pop(tid, None)
 
-        # Update per-employee trajectory & follow unclaimed walking tracks past lock-drop toward doors
+        # Update per-employee foot-point trajectory ONLY (mixing torso center with foot_y corrupts velocity & door checks!)
         for eid, info in present_employees.items():
             tid = int(info["track_id"])
             self._emp_last_tid[eid] = tid
             b = bbox_map.get(tid)
             if b is not None:
                 cx_t = (b[0] + b[2]) * 0.5
-                cy_t = (b[1] + b[3]) * 0.5
                 foot_y_t = b[3]
                 traj = self._emp_trajectories.setdefault(eid, [])
-                traj.append((cx_t, cy_t, now))
                 traj.append((cx_t, foot_y_t, now))
-                self._emp_trajectories[eid] = [p for p in traj if p[2] >= now - 6.0][-16:]
+                self._emp_trajectories[eid] = [p for p in traj if p[2] >= now - 8.0][-16:]
             self._departed_main_door_emps.discard(eid)
             self._inner_room_emps.discard(eid)
 
@@ -2834,15 +2832,13 @@ class FaceAttendanceMatcher:
             if (
                 b is not None
                 and traj
-                and (now - traj[-1][2]) <= 4.0
+                and (now - traj[-1][2]) <= 5.0
                 and last_tid not in track_identities
             ):
                 cx_t = (b[0] + b[2]) * 0.5
-                cy_t = (b[1] + b[3]) * 0.5
                 foot_y_t = b[3]
-                traj.append((cx_t, cy_t, now))
                 traj.append((cx_t, foot_y_t, now))
-                self._emp_trajectories[eid] = [p for p in traj if p[2] >= now - 6.0][-16:]
+                self._emp_trajectories[eid] = [p for p in traj if p[2] >= now - 8.0][-16:]
 
         self._classify_departures(
             now=now,
@@ -2876,41 +2872,52 @@ class FaceAttendanceMatcher:
             return
 
         margin = max(0.02, float(door_proximity_margin))
-        ray_margin = max(margin, 0.11)
+        # Short momentum ray only (no 1.7s cross-room false Main Door hits!)
+        ray_margin = min(0.09, max(margin, 0.08))
         for eid, traj in list(self._emp_trajectories.items()):
             if eid in present_emp_ids or not traj:
                 continue
-            # Use strict tail-end (<= 4s / last 8 points = 4 center+foot pairs) so earlier
-            # walks past another door never poison where the person actually disappeared.
-            tail = [p for p in traj if p[2] >= now - 4.0][-8:] or traj[-2:]
-            static_pts: list[tuple[float, float]] = [(px, py) for px, py, _ in tail[-4:]]
+            # Use clean foot-point tail (<= 8s / last 8 samples matching trajectory retention)
+            tail = [p for p in traj if p[2] >= now - 8.0][-8:] or traj[-2:]
+            static_pts: list[tuple[float, float]] = [(px, py) for px, py, _ in tail[-2:]]
             ray_pts: list[tuple[float, float]] = []
             ray_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
 
             t0, t1 = tail[0][2], tail[-1][2]
             dt = t1 - t0
+            disp = 0.0
+            speed = 0.0
             if dt >= 0.15:
-                early_pts = [p for p in tail if abs(p[2] - t0) < 0.05] or [tail[0]]
-                late_pts = [p for p in tail if abs(p[2] - t1) < 0.05] or [tail[-1]]
-                fx = sum(p[0] for p in early_pts) / len(early_pts)
-                fy = sum(p[1] for p in early_pts) / len(early_pts)
-                lx = sum(p[0] for p in late_pts) / len(late_pts)
-                ly = sum(p[1] for p in late_pts) / len(late_pts)
+                fx, fy = tail[0][0], tail[0][1]
+                lx, ly = tail[-1][0], tail[-1][1]
                 disp = math.hypot(lx - fx, ly - fy)
                 vx = max(-0.6, min(0.6, (lx - fx) / dt))
                 vy = max(-0.6, min(0.6, (ly - fy) / dt))
                 speed = math.hypot(vx, vy)
                 if disp >= 0.05 and speed >= 0.04:
-                    for step in (0.35, 0.75, 1.2, 1.7):
+                    # Also check recent direction vs overall direction so desk-pacing doesn't spoof exit
+                    for step in (0.35, 0.70, 1.05):
                         ray_pts.append(
                             (max(0.0, min(1.0, lx + vx * step)), max(0.0, min(1.0, ly + vy * step)))
                         )
                     ray_end = (
-                        max(-0.05, min(1.05, lx + vx * 1.7)),
-                        max(-0.05, min(1.05, ly + vy * 1.7)),
+                        max(-0.05, min(1.05, lx + vx * 1.1)),
+                        max(-0.05, min(1.05, ly + vy * 1.1)),
                     )
                     ray_segments.append(((lx, ly), ray_end))
 
+            # Anti-Deepak seated-in-front-of-door guard:
+            # If the person had NO displacement (<0.04), they were standing/sitting stationary — NOT walking out!
+            # Only treat static door overlap as an exit if they moved >=0.04 OR entered from outside the door.
+            early_entry_d = (
+                _polygon_edge_distance((tail[0][0], tail[0][1]), entry_polys[0])
+                if len(entry_polys) == 1
+                else min((_polygon_edge_distance((tail[0][0], tail[0][1]), p) for p in entry_polys), default=float("inf"))
+            )
+            early_inner_d = min(
+                (_polygon_edge_distance((tail[0][0], tail[0][1]), p) for p in inner_polys),
+                default=float("inf"),
+            )
             d_entry_static = min(
                 (_polygon_edge_distance(pt, poly) for pt in static_pts for poly in entry_polys),
                 default=float("inf"),
@@ -2919,6 +2926,10 @@ class FaceAttendanceMatcher:
                 (_polygon_edge_distance(pt, poly) for pt in static_pts for poly in inner_polys),
                 default=float("inf"),
             )
+            # Only count stationary-inside-door if moving (disp>=0.04), walked from floor->door, OR top-edge doorway cropped track (e.g. Person 4)
+            door_cropped_exit = len(tail) >= 1 and tail[-1][1] <= 0.42 and d_entry_static == 0.0
+            moved_into_entry = (disp >= 0.04) or (early_entry_d > margin and d_entry_static <= margin) or door_cropped_exit
+            moved_into_inner = (disp >= 0.04) or (early_inner_d > margin and d_inner_static <= margin)
 
             d_entry_ray = (
                 0.0
@@ -2936,22 +2947,23 @@ class FaceAttendanceMatcher:
                     default=float("inf"),
                 )
             )
-
-            if d_inner_static <= margin and d_inner_static <= d_entry_static + 0.02:
+            # Prefer INNER_DOOR on explicit ties or moving directly into inner door
+            if moved_into_inner and d_inner_static <= margin and d_inner_static <= d_entry_static + 0.02:
                 self._inner_room_emps.add(eid)
                 self._departed_main_door_emps.discard(eid)
-            elif d_entry_static <= margin:
+            elif moved_into_entry and d_entry_static <= margin:
                 self._departed_main_door_emps.add(eid)
                 self._inner_room_emps.discard(eid)
-            elif d_inner_ray <= ray_margin and d_inner_ray < d_entry_ray - 0.01:
+            elif disp >= 0.05 and d_inner_ray <= ray_margin and d_inner_ray <= d_entry_ray:
                 self._inner_room_emps.add(eid)
                 self._departed_main_door_emps.discard(eid)
-            elif d_entry_ray <= ray_margin:
+            elif disp >= 0.05 and d_entry_ray <= ray_margin and (d_entry_ray < early_entry_d - 0.04):
                 self._departed_main_door_emps.add(eid)
                 self._inner_room_emps.discard(eid)
             else:
-                # Never fabricate an Inner Door hold when employee disappeared away from all doors
+                # Never fabricate an exit when employee disappeared stationary in front of door or mid-room!
                 self._inner_room_emps.discard(eid)
+                self._departed_main_door_emps.discard(eid)
 
     def update_departures_when_empty(
         self,

@@ -97,6 +97,10 @@ export interface SystemSettings {
   telegram_phone_alerts: boolean;
   shift_summary_enabled: boolean;
   shift_summary_absent_minutes: number;
+  main_door_away_alert_minutes?: number;
+  unknown_face_telegram_enabled?: boolean;
+  daily_report_enabled?: boolean;
+  daily_report_time?: string;
   pose_model_name: "yolo11n-pose" | "yolo11s-pose";
   enable_waiter_call_alerts?: boolean;
   auto_hardware_tune?: boolean;

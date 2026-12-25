@@ -105,6 +105,10 @@ class SystemSettingsBase(BaseModel):
     telegram_phone_alerts: bool = True
     shift_summary_enabled: bool = True
     shift_summary_absent_minutes: float = Field(default=10.0, ge=1.0, le=120.0)
+    main_door_away_alert_minutes: float = Field(default=20.0, ge=1.0, le=240.0)
+    unknown_face_telegram_enabled: bool = True
+    daily_report_enabled: bool = True
+    daily_report_time: str = Field(default="21:00", max_length=8)
     pose_model_name: str = Field(default="yolo11n-pose", pattern="^(yolo11n-pose|yolo11s-pose)$")
     enable_waiter_call_alerts: bool = False
     auto_hardware_tune: bool = True
@@ -208,6 +212,10 @@ class SystemSettingsUpdate(BaseModel):
     telegram_phone_alerts: Optional[bool] = None
     shift_summary_enabled: Optional[bool] = None
     shift_summary_absent_minutes: Optional[float] = Field(default=None, ge=1.0, le=120.0)
+    main_door_away_alert_minutes: Optional[float] = Field(default=None, ge=1.0, le=240.0)
+    unknown_face_telegram_enabled: Optional[bool] = None
+    daily_report_enabled: Optional[bool] = None
+    daily_report_time: Optional[str] = Field(default=None, max_length=8)
     pose_model_name: Optional[str] = Field(default=None, pattern="^(yolo11n-pose|yolo11s-pose)$")
     enable_waiter_call_alerts: Optional[bool] = None
     auto_hardware_tune: Optional[bool] = None

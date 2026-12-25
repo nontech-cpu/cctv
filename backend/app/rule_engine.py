@@ -742,6 +742,7 @@ def process_attendance_observations(
             else:
                 if not log.is_currently_present:
                     prev_dep_route = str(getattr(log, "last_departure_route", "") or "")
+                    prev_exit_notified = bool(getattr(log, "exit_alert_sent", False))
                     prev_out_dt = log.exit_at or log.last_seen_at
                     existing_sess_count = (
                         db.query(AttendanceSession.id)
@@ -779,6 +780,7 @@ def process_attendance_observations(
                     log.is_currently_present = True
                     log.active_session_start = now
                     log.exit_at = None
+                    log.exit_alert_sent = False
                     log.visit_count += 1
                     db.add(
                         AttendanceSession(
@@ -802,8 +804,9 @@ def process_attendance_observations(
                                 )
                         except Exception:
                             pass
-                    # 24/7 Main Door Return Alert (fires at ANY hour including past 19:00!)
-                    if emp.notify_owner_on_arrival and prev_dep_route == "MAIN_EXIT":
+                    # 24/7 Main Door Return Alert: fire only if the 20m exit alert was actually sent
+                    # (quick <20m phone/water breaks stay silent and continue the employee's work timer seamlessly!)
+                    if emp.notify_owner_on_arrival and prev_dep_route == "MAIN_EXIT" and prev_exit_notified:
                         ret_time_str = local_now.strftime("%H:%M")
                         away_sec = max(0.0, (now - prev_out_dt).total_seconds()) if prev_out_dt else 0.0
                         away_txt = _fmt_duration_compact(away_sec)
@@ -813,7 +816,7 @@ def process_attendance_observations(
                             camera_id=camera_id,
                             event_type="EMPLOYEE_RETURNED",
                             severity="info",
-                            message=f"{emp.name} returned via Main Door at {ret_time_str} (away {away_txt}).",
+                            message=f"{emp.name} returned via Main Door at {ret_time_str} (away {away_txt} — timer resumed).",
                             status="ACTIVE",
                             created_at=now,
                         )
@@ -863,17 +866,19 @@ def process_attendance_observations(
         if row.employee_id in seen_emp_ids:
             continue
         if effective_exit_gate:
-            if row.employee_id in main_door_set:
-                row.last_departure_route = "MAIN_EXIT"
-            elif row.employee_id in inner_door_set:
-                row.last_departure_route = "INNER_DOOR"
+            # Cross-camera isolation: only apply this camera's door tags to employees tracked on this camera
+            if row.camera_id == camera_id:
+                if row.employee_id in main_door_set:
+                    row.last_departure_route = "MAIN_EXIT"
+                elif row.employee_id in inner_door_set:
+                    row.last_departure_route = "INNER_DOOR"
             if row.last_departure_route == "MAIN_EXIT":
                 effective_grace: Optional[float] = min(exit_grace, 15.0)
             elif row.last_departure_route == "INNER_DOOR":
-                # Only confirmed Inner Door crossings hold IN until Main Exit Door crossing
+                # STRICT RULE: Inner Door employees NEVER clock OUT or alert until seen leaving via Main Door!
                 effective_grace = max(exit_grace, raw_inner_grace) if raw_inner_grace > 0.0 else None
             else:
-                # Unclassified departures use standard exit grace (plus desk-occupied check below)
+                # Unclassified absence: pause DB session only after exit_grace (NEVER sends Telegram exit!)
                 effective_grace = exit_grace
         else:
             effective_grace = exit_grace
@@ -919,27 +924,8 @@ def process_attendance_observations(
                         status="COMPLETED",
                     )
                 )
-            # 24/7 Main Door Exit Alert (fires at ANY hour including past 19:00; NEVER fires for Inner Door!)
-            if effective_exit_gate and row.last_departure_route == "MAIN_EXIT":
-                emp_ex = db.query(Employee).filter(Employee.id == row.employee_id).first()
-                if emp_ex is not None and emp_ex.notify_owner_on_arrival:
-                    exit_local_dt = local_now - (now - row.last_seen_at)
-                    exit_time_str = exit_local_dt.strftime("%H:%M")
-                    sess_dur_txt = _fmt_duration_compact(
-                        max(0.0, (row.last_seen_at - row.active_session_start).total_seconds())
-                    )
-                    dep_alert = AlertEvent(
-                        zone_id=None,
-                        zone_name="Main Door Exit",
-                        camera_id=camera_id,
-                        event_type="EMPLOYEE_DEPARTED",
-                        severity="info",
-                        message=f"{emp_ex.name} exited via Main Door at {exit_time_str} (session: {sess_dur_txt}).",
-                        status="ACTIVE",
-                        created_at=now,
-                    )
-                    db.add(dep_alert)
-                    created_alerts.append(dep_alert)
+            # NOTE: NO instant 15s Telegram exit spam! `dispatch_due_main_door_away_alerts()` fires
+            # EMPLOYEE_DEPARTED strictly once after confirmed MAIN_EXIT + absent >= main_door_away_alert_minutes (default 20m).
             changed = True
 
     if created_alerts or changed or seen_emp_ids:

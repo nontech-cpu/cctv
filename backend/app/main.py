@@ -101,6 +101,7 @@ from app.schemas import (
     ZoneUpdate,
 )
 from app.shift_summary_scheduler import (
+    build_daily_master_report,
     evaluate_shift_summaries,
     run_shift_summary_loop,
 )
@@ -354,7 +355,40 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
         await ws_manager.broadcast_dashboard({"type": "hardware_update", "hardware": hw_dict})
 
     if new_alerts:
-        dispatch_telegram_alerts_async(new_alerts, settings_row)
+        def _stamped_unknown_snapshot(cam_id: int) -> Optional[bytes]:
+            """In-RAM JPEG with 24h timestamp banner — attached ONLY for UNKNOWN_VISITOR_ALERT."""
+            raw_jpeg = ws_manager.get_latest_frame_for_telegram(cam_id, max_age_seconds=20.0)
+            if not raw_jpeg:
+                return None
+            try:
+                arr = np.frombuffer(raw_jpeg, dtype=np.uint8)
+                img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if img is None:
+                    return raw_jpeg
+                ts_label = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                cv2.rectangle(img, (0, 0), (img.shape[1], 34), (15, 23, 42), -1)
+                cv2.putText(
+                    img,
+                    f"UNKNOWN DETECTED  |  {ts_label}",
+                    (12, 23),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.65,
+                    (255, 255, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+                ok_enc, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                return buf.tobytes() if ok_enc else raw_jpeg
+            except Exception:
+                return raw_jpeg
+
+        dispatch_telegram_alerts_async(
+            new_alerts,
+            settings_row,
+            snapshot_lookup=_stamped_unknown_snapshot,
+            attach_photo=False,
+            attach_photo_types={"UNKNOWN_VISITOR_ALERT"},
+        )
 
     if changed_zones or new_alerts or attendance_changed or periodic_attendance_sync:
         kpis = compute_daily_kpis(db).model_dump(mode="json")
@@ -1541,6 +1575,13 @@ def save_vision_employee_daily_cache(
     emp.daily_reid_json = json.dumps(cache_obj)
     db.commit()
     return {"status": "saved", "employee_id": emp.id, "date_str": emp.daily_reid_date}
+
+
+@app.get("/api/attendance/daily-report-preview")
+def preview_daily_master_report(db: Session = Depends(get_db)):
+    """Preview the 21:00 (9 PM) consolidated Present + Absent Telegram report."""
+    text, data = build_daily_master_report(db)
+    return {"message": text, **data}
 
 
 @app.get("/api/attendance", response_model=list[AttendanceLogOut])

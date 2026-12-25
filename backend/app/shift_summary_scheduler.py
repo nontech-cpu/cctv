@@ -11,7 +11,7 @@ from typing import Any, Optional
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
-from app.models import AttendanceLog, Employee, PhoneUsageSession, SystemSettings, utcnow
+from app.models import AlertEvent, AttendanceLog, Employee, PhoneUsageSession, SystemSettings, Zone, utcnow
 from app.telegram_notifier import (
     format_shift_summary_message,
     resolve_telegram_config,
@@ -167,9 +167,22 @@ def evaluate_shift_summaries(
             overtime_minutes=overtime_mins,
         )
 
-        # Strict per-employee zero-false-alert state machine
+        # Strict per-employee zero-false-alert state machine:
+        # 1. If employee entered INNER_DOOR -> NEVER send exit/shift-end summary until seen leaving Main Door!
+        # 2. If camera has an entry_exit gate -> require confirmed MAIN_EXIT before sending shift-end summary!
+        dep_route = str(getattr(log, "last_departure_route", "") or "")
+        cam_has_gate = (
+            db.query(Zone.id)
+            .filter(Zone.camera_id == log.camera_id, Zone.zone_type == "entry_exit")
+            .first()
+            is not None
+        )
         if eid in sent_ids:
             status = "already_sent"
+        elif dep_route == "INNER_DOOR":
+            status = "in_inner_room"
+        elif cam_has_gate and dep_route != "MAIN_EXIT":
+            status = "awaiting_main_door_exit"
         elif ref_local < shift_end_dt:
             status = "waiting_shift_end"
         elif eid in live_visible_ids or absent_sec < absent_buffer_sec:
@@ -248,15 +261,204 @@ def dispatch_due_shift_summaries(
     return delivered
 
 
+def dispatch_due_main_door_away_alerts(
+    db: Session,
+    now_utc: Optional[datetime] = None,
+    local_now_override: Optional[datetime] = None,
+    send_telegram: bool = True,
+) -> list[AlertEvent]:
+    """Send EMPLOYEE_DEPARTED once after confirmed MAIN_EXIT + continuous absence >= main_door_away_alert_minutes (default 20m)."""
+    settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+    if not settings:
+        return []
+    now_utc = now_utc or utcnow()
+    local_now = local_now_override or now_utc.replace(tzinfo=timezone.utc).astimezone()
+    today_str = local_now.strftime("%Y-%m-%d")
+    away_thresh_min = max(1.0, float(getattr(settings, "main_door_away_alert_minutes", 20.0) or 20.0))
+    away_thresh_sec = away_thresh_min * 60.0
+
+    rows = (
+        db.query(AttendanceLog, Employee)
+        .join(Employee, AttendanceLog.employee_id == Employee.id)
+        .filter(
+            AttendanceLog.date_str == today_str,
+            AttendanceLog.is_currently_present.is_(False),
+            AttendanceLog.last_departure_route == "MAIN_EXIT",
+            AttendanceLog.exit_alert_sent.is_(False),
+            Employee.active.is_(True),
+        )
+        .all()
+    )
+    if not rows:
+        return []
+
+    enabled, token, chat_id, _ = resolve_telegram_config(settings)
+    created: list[AlertEvent] = []
+    for log, emp in rows:
+        exit_dt = log.exit_at or log.last_seen_at
+        away_sec = max(0.0, (now_utc - exit_dt).total_seconds())
+        if away_sec < away_thresh_sec:
+            continue
+        log.exit_alert_sent = True
+        exit_local = exit_dt.replace(tzinfo=timezone.utc).astimezone()
+        exit_time_str = _fmt_hhmm_24h(exit_local)
+        away_txt = _fmt_span(away_sec)
+        msg = (
+            f"{emp.name} exited via Main Door at {exit_time_str} "
+            f"(outside for {away_txt} — last seen {exit_time_str})."
+        )
+        alert = AlertEvent(
+            zone_id=None,
+            zone_name="Main Door Exit",
+            camera_id=log.camera_id,
+            event_type="EMPLOYEE_DEPARTED",
+            severity="info",
+            message=msg,
+            status="ACTIVE",
+            created_at=now_utc,
+        )
+        db.add(alert)
+        created.append(alert)
+        if send_telegram and emp.notify_owner_on_arrival and enabled and token and chat_id:
+            ok, info = send_telegram_message_sync(token, chat_id, f"🚪 Office Exit (Main Door)\n{msg}")
+            if not ok:
+                logger.warning("Main door 20m exit Telegram failed for %s: %s", emp.name, info)
+    if created:
+        db.commit()
+        for a in created:
+            db.refresh(a)
+    return created
+
+
+def build_daily_master_report(
+    db: Session,
+    now_utc: Optional[datetime] = None,
+    local_now_override: Optional[datetime] = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build the 21:00 (9 PM) daily master attendance report listing ALL present & absent employees."""
+    now_utc = now_utc or utcnow()
+    local_now = local_now_override or now_utc.replace(tzinfo=timezone.utc).astimezone()
+    today_str = local_now.strftime("%Y-%m-%d")
+
+    all_emps = (
+        db.query(Employee)
+        .filter(Employee.active.is_(True))
+        .order_by(Employee.name.asc())
+        .all()
+    )
+    logs_by_emp = {
+        int(l.employee_id): l
+        for l in db.query(AttendanceLog).filter(AttendanceLog.date_str == today_str).all()
+    }
+    phone_by_emp: dict[int, float] = {}
+    for pr in db.query(PhoneUsageSession).filter(PhoneUsageSession.date_str == today_str).all():
+        if pr.employee_id is not None:
+            phone_by_emp[int(pr.employee_id)] = phone_by_emp.get(int(pr.employee_id), 0.0) + max(0.0, float(pr.duration_seconds))
+
+    present_lines: list[str] = []
+    absent_lines: list[str] = []
+    present_items: list[dict[str, Any]] = []
+    absent_items: list[dict[str, Any]] = []
+
+    for emp in all_emps:
+        eid = int(emp.id)
+        log = logs_by_emp.get(eid)
+        if log is None:
+            absent_lines.append(f"• {emp.name} (Shift {emp.shift_start_time}–{emp.shift_end_time})")
+            absent_items.append({"employee_id": eid, "name": emp.name, "shift": f"{emp.shift_start_time}-{emp.shift_end_time}"})
+            continue
+        first_local = log.first_seen_at.replace(tzinfo=timezone.utc).astimezone()
+        last_local = log.last_seen_at.replace(tzinfo=timezone.utc).astimezone()
+        in_str = _fmt_hhmm_24h(first_local)
+        last_str = _fmt_hhmm_24h(last_local)
+        total_sec = float(log.accumulated_seconds)
+        if log.is_currently_present:
+            total_sec += max(0.0, (now_utc - log.active_session_start).total_seconds())
+        dep_route = str(getattr(log, "last_departure_route", "") or "")
+        if dep_route == "INNER_DOOR" and log.is_currently_present:
+            out_label = f"Inner Room (last {last_str})"
+        elif log.is_currently_present:
+            out_label = f"Still In (last {last_str})"
+        else:
+            out_label = f"OUT {last_str}"
+        st_label = f"LATE +{log.late_minutes}m" if log.status == "LATE" else log.status.replace("_", " ")
+        phone_sec = phone_by_emp.get(eid, 0.0)
+        phone_txt = f" · Phone {_fmt_span(phone_sec)}" if phone_sec >= 60.0 else ""
+        present_lines.append(f"• {emp.name}: IN {in_str} | {out_label} | {_fmt_span(total_sec)} | {st_label}{phone_txt}")
+        present_items.append(
+            {
+                "employee_id": eid,
+                "name": emp.name,
+                "in_time": in_str,
+                "last_seen": last_str,
+                "out_label": out_label,
+                "total_minutes": round(total_sec / 60.0, 1),
+                "status": log.status,
+                "phone_minutes": round(phone_sec / 60.0, 1),
+            }
+        )
+
+    lines = [
+        f"📊 Daily Attendance Report — {today_str} ({_fmt_hhmm_24h(local_now)})",
+        f"✅ Present ({len(present_items)}/{len(all_emps)}):",
+        *(present_lines or ["• None"]),
+        "",
+        f"❌ Absent ({len(absent_items)}):",
+        *(absent_lines or ["• None (Full Attendance!)"]),
+    ]
+    return "\n".join(lines), {
+        "date_str": today_str,
+        "generated_at": _fmt_hhmm_24h(local_now),
+        "total_employees": len(all_emps),
+        "present_count": len(present_items),
+        "absent_count": len(absent_items),
+        "present": present_items,
+        "absent": absent_items,
+    }
+
+
+def dispatch_due_daily_master_report(
+    db: Session,
+    now_utc: Optional[datetime] = None,
+    local_now_override: Optional[datetime] = None,
+) -> bool:
+    """Send the consolidated 9:00 PM (daily_report_time) Present + Absent report once per day."""
+    settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+    if not settings or not bool(getattr(settings, "daily_report_enabled", True)):
+        return False
+    now_utc = now_utc or utcnow()
+    local_now = local_now_override or now_utc.replace(tzinfo=timezone.utc).astimezone()
+    today_str = local_now.strftime("%Y-%m-%d")
+    if (getattr(settings, "daily_report_sent_date", "") or "") == today_str:
+        return False
+    report_dt = _parse_shift_dt(str(getattr(settings, "daily_report_time", "21:00") or "21:00"), local_now, fallback_hour=21)
+    if local_now < report_dt:
+        return False
+    enabled, token, chat_id, _ = resolve_telegram_config(settings)
+    if not enabled or not token or not chat_id:
+        return False
+    text, _ = build_daily_master_report(db, now_utc=now_utc, local_now_override=local_now)
+    ok, info = send_telegram_message_sync(token, chat_id, text)
+    if ok:
+        settings.daily_report_sent_date = today_str
+        db.commit()
+        logger.info("Daily 21:00 master attendance report delivered for %s", today_str)
+        return True
+    logger.warning("Daily master report delivery failed: %s", info)
+    return False
+
+
 async def run_shift_summary_loop(get_camera_monitors_fn) -> None:
-    """Periodic 30s background task evaluating per-employee shift_end_time departures."""
+    """Periodic 30s background task evaluating 20m Main Door exits, shift summaries, and 9PM daily report."""
     while True:
         try:
             await asyncio.sleep(30.0)
             db = SessionLocal()
             try:
                 monitors = get_camera_monitors_fn() if get_camera_monitors_fn else {}
+                await asyncio.to_thread(dispatch_due_main_door_away_alerts, db)
                 await asyncio.to_thread(dispatch_due_shift_summaries, db, monitors)
+                await asyncio.to_thread(dispatch_due_daily_master_report, db)
             finally:
                 db.close()
         except asyncio.CancelledError:

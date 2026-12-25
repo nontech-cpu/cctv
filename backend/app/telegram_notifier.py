@@ -19,6 +19,7 @@ ATTENDANCE_ALERT_TYPES: frozenset[str] = frozenset(
     {"EMPLOYEE_ARRIVED", "EMPLOYEE_DEPARTED", "EMPLOYEE_RETURNED"}
 )
 PHONE_ALERT_TYPES: frozenset[str] = frozenset({"PHONE_USAGE_ALERT"})
+UNKNOWN_VISITOR_ALERT_TYPES: frozenset[str] = frozenset({"UNKNOWN_VISITOR_ALERT"})
 
 
 def resolve_telegram_config(settings: Any) -> tuple[bool, str, str, bool]:
@@ -42,9 +43,12 @@ def should_dispatch_telegram(
     event_type: str,
     attendance_only: bool,
     phone_alerts_enabled: bool = True,
+    unknown_photo_enabled: bool = True,
 ) -> bool:
     """Return True if an alert event should be forwarded to Telegram."""
     et = (event_type or "").strip().upper()
+    if et in UNKNOWN_VISITOR_ALERT_TYPES:
+        return bool(unknown_photo_enabled)
     if et in PHONE_ALERT_TYPES:
         return bool(phone_alerts_enabled)
     if attendance_only:
@@ -70,6 +74,9 @@ def format_telegram_alert(alert: dict[str, Any]) -> str:
     elif et in PHONE_ALERT_TYPES:
         icon = "📱"
         header = "Phone Usage Alert (5+ min)"
+    elif et in UNKNOWN_VISITOR_ALERT_TYPES:
+        icon = "🕵️"
+        header = "Unknown Person Captured"
     else:
         icon = "🔔"
         header = f"Floor Alert ({zone_name})" if zone_name else "Floor Alert"
@@ -298,14 +305,17 @@ def dispatch_telegram_alerts_async(
     settings: Any,
     snapshot_lookup: Any = None,
     attach_photo: bool = False,
+    attach_photo_types: frozenset[str] | set[str] | None = None,
 ) -> int:
-    """Filter qualifying alerts and send clean text notifications to Telegram in a daemon thread."""
+    """Filter qualifying alerts and send Telegram notifications (photos ONLY for explicit attach_photo_types, e.g. UNKNOWN_VISITOR_ALERT)."""
     if not alerts:
         return 0
     enabled, token, chat_id, attendance_only = resolve_telegram_config(settings)
     if not enabled or not token or not chat_id:
         return 0
     phone_alerts_enabled = bool(getattr(settings, "telegram_phone_alerts", True))
+    unknown_photo_enabled = bool(getattr(settings, "unknown_face_telegram_enabled", True))
+    photo_types = {s.upper() for s in attach_photo_types} if attach_photo_types else set()
 
     selected = [
         a
@@ -314,6 +324,7 @@ def dispatch_telegram_alerts_async(
             str(a.get("event_type", "")),
             attendance_only,
             phone_alerts_enabled=phone_alerts_enabled,
+            unknown_photo_enabled=unknown_photo_enabled,
         )
     ]
     if not selected:
@@ -322,8 +333,10 @@ def dispatch_telegram_alerts_async(
     payloads: list[tuple[str, bytes | None]] = []
     for a in selected:
         text = format_telegram_alert(a)
+        et_u = str(a.get("event_type", "")).strip().upper()
+        want_photo = attach_photo or (et_u in photo_types)
         photo_bytes: bytes | None = None
-        if attach_photo and callable(snapshot_lookup) and a.get("camera_id") is not None:
+        if want_photo and callable(snapshot_lookup) and a.get("camera_id") is not None:
             try:
                 photo_bytes = snapshot_lookup(int(a["camera_id"]))
             except Exception:

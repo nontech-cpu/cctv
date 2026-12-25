@@ -192,6 +192,11 @@ def _ensure_settings_columns() -> None:
         "shift_summary_absent_minutes": "ALTER TABLE system_settings ADD COLUMN shift_summary_absent_minutes FLOAT NOT NULL DEFAULT 10.0",
         "shift_summary_sent_date": "ALTER TABLE system_settings ADD COLUMN shift_summary_sent_date VARCHAR(16) NOT NULL DEFAULT ''",
         "shift_summary_sent_emp_ids_json": "ALTER TABLE system_settings ADD COLUMN shift_summary_sent_emp_ids_json TEXT NOT NULL DEFAULT '[]'",
+        "main_door_away_alert_minutes": "ALTER TABLE system_settings ADD COLUMN main_door_away_alert_minutes FLOAT NOT NULL DEFAULT 20.0",
+        "unknown_face_telegram_enabled": "ALTER TABLE system_settings ADD COLUMN unknown_face_telegram_enabled BOOLEAN NOT NULL DEFAULT 1",
+        "daily_report_enabled": "ALTER TABLE system_settings ADD COLUMN daily_report_enabled BOOLEAN NOT NULL DEFAULT 1",
+        "daily_report_time": "ALTER TABLE system_settings ADD COLUMN daily_report_time VARCHAR(8) NOT NULL DEFAULT '21:00'",
+        "daily_report_sent_date": "ALTER TABLE system_settings ADD COLUMN daily_report_sent_date VARCHAR(16) NOT NULL DEFAULT ''",
         "pose_model_name": "ALTER TABLE system_settings ADD COLUMN pose_model_name VARCHAR(32) NOT NULL DEFAULT 'yolo11n-pose'",
         "enable_waiter_call_alerts": "ALTER TABLE system_settings ADD COLUMN enable_waiter_call_alerts BOOLEAN NOT NULL DEFAULT 0",
         "auto_hardware_tune": "ALTER TABLE system_settings ADD COLUMN auto_hardware_tune BOOLEAN NOT NULL DEFAULT 1",
@@ -332,6 +337,8 @@ def _ensure_settings_columns() -> None:
                 conn.execute(text("ALTER TABLE attendance_logs ADD COLUMN last_zone_id INTEGER"))
             if "current_activity" not in att_cols:
                 conn.execute(text("ALTER TABLE attendance_logs ADD COLUMN current_activity VARCHAR(64) NOT NULL DEFAULT ''"))
+            if "exit_alert_sent" not in att_cols:
+                conn.execute(text("ALTER TABLE attendance_logs ADD COLUMN exit_alert_sent BOOLEAN NOT NULL DEFAULT 0"))
 
         if "alert_events" in inspector.get_table_names():
             alert_cols_meta = {col["name"]: col for col in inspector.get_columns("alert_events")}

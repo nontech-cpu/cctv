@@ -489,3 +489,114 @@ def test_assign_track_endpoint_validation_and_queue():
         assert body["status"] == "queued"
         assert body["track_id"] == 4
         assert body["employee_name"] == "Sunil"
+
+
+def test_inner_door_blocks_shift_summary_and_9pm_master_report_lists_present_and_absent(monkeypatch):
+    from app.shift_summary_scheduler import (
+        build_daily_master_report,
+        dispatch_due_daily_master_report,
+        evaluate_shift_summaries,
+    )
+    import app.shift_summary_scheduler as ss_mod
+
+    db = SessionLocal()
+    try:
+        cam, emp_a, emp_b = _seed_camera_and_employees(db)
+        # Configure Main Door gate on camera
+        db.add(
+            Zone(
+                camera_id=cam.id,
+                name="Main Door",
+                zone_type="entry_exit",
+                points_json="[[0.4,0.05],[0.55,0.05],[0.55,0.4],[0.4,0.4]]",
+            )
+        )
+        settings = db.query(SystemSettings).first()
+        settings.telegram_enabled = True
+        settings.telegram_bot_token = "tok"
+        settings.telegram_chat_id = "123"
+        settings.daily_report_enabled = True
+        settings.daily_report_time = "21:00"
+        settings.daily_report_sent_date = ""
+        local_tz = datetime.now().astimezone().tzinfo
+        lt_in = datetime(2026, 12, 23, 10, 0, tzinfo=local_tz)
+        lt_last = datetime(2026, 12, 23, 18, 30, tzinfo=local_tz)
+        lt_2105 = datetime(2026, 12, 23, 21, 5, tzinfo=local_tz)
+        t_in = lt_in.astimezone(timezone.utc).replace(tzinfo=None)
+        t_last = lt_last.astimezone(timezone.utc).replace(tzinfo=None)
+        t_2105 = lt_2105.astimezone(timezone.utc).replace(tzinfo=None)
+
+        # Aarav went into INNER_DOOR at 18:30 (2.5h unseen); Meera never came (ABSENT!)
+        db.add(
+            AttendanceLog(
+                employee_id=emp_a.id,
+                camera_id=cam.id,
+                date_str="2026-12-23",
+                first_seen_at=t_in,
+                last_seen_at=t_last,
+                active_session_start=t_in,
+                exit_at=None,
+                accumulated_seconds=0.0,
+                is_currently_present=True,
+                last_departure_route="INNER_DOOR",
+                status="ON_TIME",
+            )
+        )
+        db.commit()
+
+        items, ready = evaluate_shift_summaries(db, settings, now_utc=t_2105, local_now_override=lt_2105)
+        assert ready == []
+        assert items[0]["status"] == "in_inner_room"
+
+        report_text, report_data = build_daily_master_report(db, now_utc=t_2105, local_now_override=lt_2105)
+        assert "Aarav" in report_text and "Inner Room" in report_text
+        assert "Meera" in report_text and "Absent (1)" in report_text
+        assert report_data["present_count"] == 1 and report_data["absent_count"] == 1
+
+        sent_msgs = []
+        monkeypatch.setattr(ss_mod, "send_telegram_message_sync", lambda tok, cid, txt: (sent_msgs.append(txt) or (True, "ok")))
+        assert dispatch_due_daily_master_report(db, now_utc=t_2105, local_now_override=lt_2105) is True
+        assert len(sent_msgs) == 1
+        # Must not send twice on same day
+        assert dispatch_due_daily_master_report(db, now_utc=t_2105 + timedelta(minutes=5), local_now_override=lt_2105 + timedelta(minutes=5)) is False
+    finally:
+        db.close()
+
+
+def test_unknown_visitor_sends_photo_only_while_attendance_stays_text_only(monkeypatch):
+    import app.telegram_notifier as tn
+
+    calls = []
+    monkeypatch.setattr(tn, "send_telegram_message_sync", lambda tok, cid, txt: (calls.append(("msg", txt)) or (True, "ok")))
+    monkeypatch.setattr(tn, "send_telegram_photo_sync", lambda tok, cid, jpg, cap: (calls.append(("photo", cap, len(jpg))) or (True, "ok")))
+
+    class _DummySettings:
+        telegram_enabled = True
+        telegram_bot_token = "tok"
+        telegram_chat_id = "123"
+        telegram_attendance_only = True
+        telegram_phone_alerts = True
+        unknown_face_telegram_enabled = True
+
+    class _InlineThread:
+        def __init__(self, target, **kwargs):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr(tn.threading, "Thread", _InlineThread)
+
+    tn.dispatch_telegram_alerts_async(
+        [
+            {"event_type": "EMPLOYEE_ARRIVED", "camera_id": 1, "message": "Aarav arrived at 10:00."},
+            {"event_type": "UNKNOWN_VISITOR_ALERT", "camera_id": 1, "message": "Unknown person detected at 14:22:10."},
+        ],
+        _DummySettings(),
+        snapshot_lookup=lambda cid: b"\xff\xd8\xff\xe0FAKEJPEG",
+        attach_photo=False,
+        attach_photo_types={"UNKNOWN_VISITOR_ALERT"},
+    )
+    assert len(calls) == 2
+    assert calls[0][0] == "msg" and "Aarav" in calls[0][1]
+    assert calls[1][0] == "photo" and "Unknown person" in calls[1][1] and calls[1][2] > 0

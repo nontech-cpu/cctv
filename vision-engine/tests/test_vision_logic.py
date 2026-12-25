@@ -3670,6 +3670,38 @@ def test_spatial_heatmap_delta_accumulates_and_resets():
     assert an.pop_heatmap_delta() is None
 
 
+def test_stationary_person_in_front_of_main_door_not_false_exit():
+    """Verify Deepak sitting stationary in front of Main Door (disp < 0.04) NEVER triggers false MAIN_EXIT."""
+    from app.face_attendance import FaceAttendanceMatcher, _EnrolledProfile, _TrackIdentityState
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=Path("vision-engine/models"))
+
+    class _EmptyDet:
+        def detect(self, *args, **kwargs):
+            return []
+
+    matcher._detector = _EmptyDet()
+    matcher._recognizer = object()
+    dummy_emb = np.ones((1, 512), dtype=np.float32) / np.sqrt(512.0)
+    matcher._profiles = {
+        7: _EnrolledProfile(employee_id=7, name="Deepak", role="employee", base_embeddings=dummy_emb, embeddings=dummy_emb, centroid=dummy_emb[0]),
+    }
+    matcher._face_verified_today = {7}
+    matcher._track_states[7] = _TrackIdentityState(
+        locked_emp_id=7, locked_name="Deepak", locked_role="employee", locked_conf=0.88,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    door_zones = [
+        {"zone_type": "entry_exit", "points": [[0.36, 0.05], [0.54, 0.05], [0.54, 0.48], [0.36, 0.48]]},
+    ]
+    blank = np.zeros((360, 640, 3), dtype=np.uint8)
+    for ts in (100.0, 100.5, 101.0):
+        matcher.identify_tracks(blank, tracked_norms=[(7, (0.37, 0.22, 0.48, 0.46))], now=ts, door_zones=door_zones)
+    matcher.update_departures_when_empty(now=103.0, door_zones=door_zones)
+    _, main_ids, inner_ids = matcher.get_departure_summary()
+    assert 7 not in main_ids and 7 not in inner_ids
+
+
 
 
 

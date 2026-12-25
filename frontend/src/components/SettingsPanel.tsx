@@ -181,6 +181,10 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
         telegram_phone_alerts: form.telegram_phone_alerts,
         shift_summary_enabled: form.shift_summary_enabled,
         shift_summary_absent_minutes: form.shift_summary_absent_minutes,
+        main_door_away_alert_minutes: form.main_door_away_alert_minutes,
+        unknown_face_telegram_enabled: form.unknown_face_telegram_enabled,
+        daily_report_enabled: form.daily_report_enabled,
+        daily_report_time: form.daily_report_time,
         pose_model_name: form.pose_model_name,
         auto_hardware_tune: form.auto_hardware_tune,
         max_stream_width: form.max_stream_width,
@@ -1429,6 +1433,50 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                     />
                     <span>Alert After Office Hours Only</span>
                   </label>
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={form.unknown_face_telegram_enabled ?? true}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, unknown_face_telegram_enabled: e.target.checked } : prev
+                        )
+                      }
+                      className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-emerald-500"
+                    />
+                    <span>Send Unknown Face Snapshot to Owner Telegram</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={form.daily_report_enabled ?? true}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, daily_report_enabled: e.target.checked } : prev
+                        )
+                      }
+                      className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-500"
+                    />
+                    <span>Daily Master Report (Present + Absent) on Telegram</span>
+                  </label>
+                </div>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  {numField("Main Gate Away (min)", "main_door_away_alert_minutes", "1", "Telegram alert after N min outside")}
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-300">
+                      Daily Report Time
+                    </label>
+                    <input
+                      type="time"
+                      value={form.daily_report_time || "21:00"}
+                      onChange={(e) =>
+                        setForm((prev) =>
+                          prev ? { ...prev, daily_report_time: e.target.value } : prev
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
                 </div>
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   {numField("Dwell (s)", "unknown_visitor_dwell_seconds", "1", "Seconds before alert")}

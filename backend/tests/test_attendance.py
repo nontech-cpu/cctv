@@ -854,8 +854,9 @@ def test_main_door_exit_return_and_unclassified_absence_never_stuck_in():
 
 
 def test_24h_main_door_exit_and_return_telegram_alerts_past_1900():
-    """Verify strict 24h HH:MM timestamps & Main Door OUT/IN alerts fire 24/7 including past 19:00, while Inner Door stays silent."""
+    """Verify 0 spam on <20m exits, 20m Main Door away alert with exact last_seen 24h HH:MM, Inner Door silent hold, and timer resume on return."""
     from app.models import Zone
+    from app.shift_summary_scheduler import dispatch_due_main_door_away_alerts
 
     db = SessionLocal()
     try:
@@ -865,6 +866,7 @@ def test_24h_main_door_exit_and_return_telegram_alerts_past_1900():
             id=1,
             attendance_exit_grace_seconds=45.0,
             inner_room_grace_seconds=0.0,
+            main_door_away_alert_minutes=20.0,
         )
         db.add(settings)
         emp_main = Employee(
@@ -910,7 +912,7 @@ def test_24h_main_door_exit_and_return_telegram_alerts_past_1900():
         assert len(arr_alerts) == 2
         assert all("10:05" in a.message and "AM" not in a.message for a in arr_alerts)
 
-        # Still seen at 19:20 (past 7 PM!) -> Parul enters Inner Door, Pari exits Main Door at 19:22
+        # Still seen at 19:20 -> Parul enters Inner Door, Pari exits Main Door
         t_1920, lt_1920 = _t(19, 20)
         process_attendance_observations(
             db, cam.id,
@@ -920,31 +922,48 @@ def test_24h_main_door_exit_and_return_telegram_alerts_past_1900():
             ],
             settings, now=t_1920, local_now_override=lt_1920, exit_gate_configured=True,
         )
+        # At 19:22 (only 2m outside): DB marks session paused at 19:20, ZERO premature Telegram spam!
         t_1922, lt_1922 = _t(19, 22)
-        _, dep_alerts = process_attendance_observations(
+        _, dep_alerts_early = process_attendance_observations(
             db, cam.id, [], settings,
             now=t_1922, local_now_override=lt_1922, exit_gate_configured=True,
             departed_via_main_door_emp_ids=[emp_main.id],
             inner_room_emp_ids=[emp_inner.id],
         )
-        # ONLY Pari (Main Door) fires EMPLOYEE_DEPARTED at 24h "19:20"; Parul (Inner Door) stays IN with 0 alert!
-        assert len(dep_alerts) == 1
-        assert dep_alerts[0].event_type == "EMPLOYEE_DEPARTED"
-        assert "Pari" in dep_alerts[0].message and "19:20" in dep_alerts[0].message and "PM" not in dep_alerts[0].message
+        assert dep_alerts_early == []
+        assert dispatch_due_main_door_away_alerts(db, now_utc=t_1922, local_now_override=lt_1922, send_telegram=False) == []
 
-        # Simulate shift summary already sent, then Pari returns at 19:28 -> EMPLOYEE_RETURNED fires & resets shift_summary_sent!
+        # At 19:41 (21m outside >= 20m threshold): ONLY Pari fires EMPLOYEE_DEPARTED with last seen "19:20"!
+        t_1941, lt_1941 = _t(19, 41)
+        dep_alerts_20m = dispatch_due_main_door_away_alerts(db, now_utc=t_1941, local_now_override=lt_1941, send_telegram=False)
+        assert len(dep_alerts_20m) == 1
+        assert dep_alerts_20m[0].event_type == "EMPLOYEE_DEPARTED"
+        assert "Pari" in dep_alerts_20m[0].message and "19:20" in dep_alerts_20m[0].message and "PM" not in dep_alerts_20m[0].message
+        # Second tick must NOT double-send
+        assert dispatch_due_main_door_away_alerts(db, now_utc=t_1941 + timedelta(minutes=1), local_now_override=lt_1941 + timedelta(minutes=1), send_telegram=False) == []
+
+        # Parul (INNER_DOOR) stays IN even 2+ hours later!
+        t_2130, lt_2130 = _t(21, 30)
+        process_attendance_observations(
+            db, cam.id, [], settings,
+            now=t_2130, local_now_override=lt_2130, exit_gate_configured=True,
+            inner_room_emp_ids=[emp_inner.id],
+        )
+        assert db.query(AttendanceLog).filter(AttendanceLog.employee_id == emp_inner.id).first().is_currently_present is True
+
+        # Simulate shift summary already sent, then Pari returns at 19:48 -> EMPLOYEE_RETURNED fires, timer resumes & resets shift_summary_sent!
         settings.shift_summary_sent_date = "2026-12-23"
         settings.shift_summary_sent_emp_ids_json = f"[{emp_main.id}]"
         db.commit()
-        t_1928, lt_1928 = _t(19, 28)
+        t_1948, lt_1948 = _t(19, 48)
         _, ret_alerts = process_attendance_observations(
             db, cam.id,
             [AttendanceObservation(employee_id=emp_main.id, track_id=9, confidence=0.91)],
-            settings, now=t_1928, local_now_override=lt_1928, exit_gate_configured=True,
+            settings, now=t_1948, local_now_override=lt_1948, exit_gate_configured=True,
         )
         assert len(ret_alerts) == 1
         assert ret_alerts[0].event_type == "EMPLOYEE_RETURNED"
-        assert "Pari" in ret_alerts[0].message and "19:28" in ret_alerts[0].message
+        assert "Pari" in ret_alerts[0].message and "19:48" in ret_alerts[0].message
         assert str(emp_main.id) not in settings.shift_summary_sent_emp_ids_json
     finally:
         db.close()

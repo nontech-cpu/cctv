@@ -31,6 +31,7 @@ from app.models import (
 _unknown_track_first_seen: dict[tuple[int, int], datetime] = {}
 _unknown_track_last_seen: dict[tuple[int, int], datetime] = {}
 _unknown_last_alert_at: dict[int, datetime] = {}
+_unknown_alerted_tracks: set[tuple[int, int]] = set()
 
 
 def reset_unknown_visitor_state() -> None:
@@ -38,6 +39,7 @@ def reset_unknown_visitor_state() -> None:
     _unknown_track_first_seen.clear()
     _unknown_track_last_seen.clear()
     _unknown_last_alert_at.clear()
+    _unknown_alerted_tracks.clear()
 
 
 def _parse_hhmm_minutes(hhmm: str, default_mins: int) -> int:
@@ -282,8 +284,10 @@ def evaluate_unknown_visitor_alerts(
     now: Optional[datetime] = None,
     local_now_override: Optional[datetime] = None,
 ) -> list[AlertEvent]:
-    """Alert when an un-enrolled person lingers >= dwell_seconds (respecting office hours & cooldown)."""
-    if not bool(getattr(settings, "unknown_visitor_alert_enabled", False)):
+    """Alert when an un-enrolled person lingers >= dwell_seconds (instant Telegram photo if unknown_face_telegram_enabled)."""
+    visitor_on = bool(getattr(settings, "unknown_visitor_alert_enabled", False))
+    tg_photo_on = bool(getattr(settings, "unknown_face_telegram_enabled", False))
+    if not visitor_on and not tg_photo_on:
         return []
     now = now or utcnow()
     local_now = local_now_override or now.replace(tzinfo=timezone.utc).astimezone()
@@ -295,7 +299,11 @@ def evaluate_unknown_visitor_alerts(
     if after_hours_only and in_office_hours:
         return []
 
-    dwell_req = max(3.0, float(getattr(settings, "unknown_visitor_dwell_seconds", 20.0) or 20.0))
+    dwell_req = (
+        max(3.0, min(8.0, float(getattr(settings, "unknown_visitor_dwell_seconds", 5.0) or 5.0)))
+        if (tg_photo_on and not visitor_on)
+        else max(3.0, float(getattr(settings, "unknown_visitor_dwell_seconds", 20.0) or 20.0))
+    )
     cooldown_sec = max(15.0, float(getattr(settings, "unknown_visitor_cooldown_seconds", 180.0) or 180.0))
 
     active_unknown_keys: set[tuple[int, int]] = set()
@@ -311,6 +319,8 @@ def evaluate_unknown_visitor_alerts(
         active_unknown_keys.add(key)
         first_dt = _unknown_track_first_seen.setdefault(key, now)
         _unknown_track_last_seen[key] = now
+        if key in _unknown_alerted_tracks:
+            continue
         dwell_s = max(0.0, (now - first_dt).total_seconds())
         if dwell_s >= dwell_req:
             qualifying.append((tid, pname, dwell_s))
@@ -321,6 +331,7 @@ def evaluate_unknown_visitor_alerts(
         if (now - last_dt).total_seconds() > 15.0:
             _unknown_track_first_seen.pop(k, None)
             _unknown_track_last_seen.pop(k, None)
+            _unknown_alerted_tracks.discard(k)
 
     if not qualifying:
         return []
@@ -331,15 +342,16 @@ def evaluate_unknown_visitor_alerts(
 
     tid, pname, dwell_s = max(qualifying, key=lambda item: item[2])
     _unknown_last_alert_at[camera_id] = now
-    hhmm = local_now.strftime("%H:%M")
-    mode_tag = "After-hours visitor" if not in_office_hours else "Unrecognized visitor"
+    _unknown_alerted_tracks.add((camera_id, tid))
+    hhmmss = local_now.strftime("%H:%M:%S")
+    mode_tag = "After-hours visitor" if not in_office_hours else "Unknown person"
     alert = AlertEvent(
         zone_id=None,
         zone_name=f"{camera_name} (Security)",
         camera_id=camera_id,
         event_type="UNKNOWN_VISITOR_ALERT",
         severity="critical" if not in_office_hours else "warning",
-        message=f"{mode_tag} ({pname}) detected at {hhmm} for {_fmt_dur(dwell_s)} on {camera_name}.",
+        message=f"{mode_tag} ({pname}) detected at {hhmmss} on {camera_name} (dwell {_fmt_dur(dwell_s)}).",
         status="ACTIVE",
         created_at=now,
     )
