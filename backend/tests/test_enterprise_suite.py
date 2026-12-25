@@ -600,3 +600,112 @@ def test_unknown_visitor_sends_photo_only_while_attendance_stays_text_only(monke
     assert len(calls) == 2
     assert calls[0][0] == "msg" and "Aarav" in calls[0][1]
     assert calls[1][0] == "photo" and "Unknown person" in calls[1][1] and calls[1][2] > 0
+
+
+def test_unknown_person_telegram_sent_only_once_per_cluster_all_day():
+    db = SessionLocal()
+    try:
+        cam, _, _ = _seed_camera_and_employees(db)
+        settings = db.query(SystemSettings).first()
+        settings.unknown_visitor_alert_enabled = False
+        settings.unknown_face_telegram_enabled = True
+        settings.unknown_visitor_dwell_seconds = 15.0
+        settings.unknown_visitor_cooldown_seconds = 60.0
+        db.commit()
+
+        t0 = utcnow()
+        lt0 = datetime(2026, 12, 25, 13, 58)
+        # First sight at t=0 -> not yet (dwell 0 < 15s)
+        assert (
+            evaluate_unknown_visitor_alerts(
+                db, cam.id, cam.name,
+                [{"employee_id": None, "track_id": 256, "name": "Person 256", "unknown_cluster_id": "unk_1"}],
+                settings, now=t0, local_now_override=lt0,
+            )
+            == []
+        )
+        # At +16s -> fires ONCE
+        a1 = evaluate_unknown_visitor_alerts(
+            db, cam.id, cam.name,
+            [{"employee_id": None, "track_id": 256, "name": "Person 256", "unknown_cluster_id": "unk_1"}],
+            settings, now=t0 + timedelta(seconds=16), local_now_override=lt0 + timedelta(seconds=16),
+        )
+        assert len(a1) == 1
+
+        # Later at +40m, track ID changed 256 -> 299 for same unk_1 -> MUST NOT send again!
+        assert (
+            evaluate_unknown_visitor_alerts(
+                db, cam.id, cam.name,
+                [{"employee_id": None, "track_id": 299, "name": "Person 299", "unknown_cluster_id": "unk_1"}],
+                settings, now=t0 + timedelta(minutes=40), local_now_override=lt0 + timedelta(minutes=40),
+            )
+            == []
+        )
+        assert (
+            evaluate_unknown_visitor_alerts(
+                db, cam.id, cam.name,
+                [{"employee_id": None, "track_id": 299, "name": "Person 299", "unknown_cluster_id": "unk_1"}],
+                settings, now=t0 + timedelta(minutes=41), local_now_override=lt0 + timedelta(minutes=41),
+            )
+            == []
+        )
+    finally:
+        db.close()
+
+
+def test_multi_chat_id_and_today_backfill_digest(monkeypatch):
+    import app.telegram_notifier as tn
+    from app.models import AlertEvent
+
+    assert tn.parse_telegram_chat_ids("111111, 1234828592; 111111") == ["111111", "1234828592"]
+
+    sent_batches = []
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def _fake_urlopen(req, timeout=6.0):
+        sent_batches.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    monkeypatch.setattr(tn.urllib.request, "urlopen", _fake_urlopen)
+    ok, _ = tn.send_telegram_message_sync("bot_tok", "111111,1234828592", "Hello both")
+    assert ok is True
+    assert [b["chat_id"] for b in sent_batches] == ["111111", "1234828592"]
+
+    db = SessionLocal()
+    try:
+        cam, _, _ = _seed_camera_and_employees(db)
+        settings = db.query(SystemSettings).first()
+        settings.telegram_enabled = True
+        settings.telegram_bot_token = "bot_tok"
+        settings.telegram_chat_id = "111111,1234828592"
+        db.add(
+            AlertEvent(
+                zone_id=None,
+                zone_name="Employee Arrival",
+                camera_id=cam.id,
+                event_type="EMPLOYEE_ARRIVED",
+                severity="info",
+                message="Parul has reached office at 11:50 (ON TIME).",
+                status="ACTIVE",
+                created_at=utcnow(),
+            )
+        )
+        db.commit()
+
+        sent_batches.clear()
+        ok_bf, _, cnt = tn.backfill_today_alerts_to_chat_sync(db, settings, "1234828592")
+        assert ok_bf is True and cnt == 1
+        assert len(sent_batches) == 1
+        assert sent_batches[0]["chat_id"] == "1234828592"
+        assert "Parul has reached office at 11:50" in sent_batches[0]["text"]
+    finally:
+        db.close()

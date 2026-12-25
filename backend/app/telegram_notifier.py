@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any
 
 from app.config import get_settings
@@ -195,56 +197,74 @@ def detect_telegram_chats_sync(bot_token: str, timeout: float = 6.0) -> tuple[bo
     }
 
 
+def parse_telegram_chat_ids(chat_id_str: str) -> list[str]:
+    """Parse one or more comma/semicolon/whitespace-separated Telegram chat IDs while preserving order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,;\s]+", (chat_id_str or "").strip()):
+        cid = part.strip()
+        if cid and cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    return out
+
+
 def send_telegram_message_sync(
     bot_token: str,
     chat_id: str,
     text: str,
     timeout: float = 6.0,
 ) -> tuple[bool, str]:
-    """Send a Telegram Bot API message synchronously with structured error handling."""
+    """Send a Telegram Bot API message synchronously to one or more comma-separated chat IDs."""
     token = (bot_token or "").strip()
-    cid = (chat_id or "").strip()
-    if not token or not cid:
+    chat_ids = parse_telegram_chat_ids(chat_id)
+    if not token or not chat_ids:
         return False, "Bot token and chat ID are required."
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    body = json.dumps({"chat_id": cid, "text": text}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            parsed = json.loads(raw) if raw else {}
-            if parsed.get("ok"):
-                return True, "Telegram message delivered."
-            return False, str(parsed.get("description") or "Telegram API rejected request.")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
+    delivered = 0
+    errors: list[str] = []
+    for cid in chat_ids:
+        body = json.dumps({"chat_id": cid, "text": text}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
         try:
-            detail_json = json.loads(detail)
-            detail = str(detail_json.get("description") or detail)
-        except Exception:
-            pass
-        if exc.code == 400 and "chat not found" in detail.lower():
-            bot_un = _fetch_bot_username(token, timeout=4.0)
-            if bot_un:
-                return (
-                    False,
-                    f"HTTP 400: chat not found. Open @{bot_un} in Telegram and tap Start (send /start) first — "
-                    f"or click 'Detect Chat ID' after messaging @{bot_un}.",
-                )
-            return (
-                False,
-                "HTTP 400: chat not found. Open your bot in Telegram and tap Start (/start) first, "
-                "or verify the Bot Token & Chat ID (group IDs start with '-' / '-100').",
-            )
-        return False, f"HTTP {exc.code}: {detail}"
-    except Exception as exc:
-        return False, str(exc)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw) if raw else {}
+                if parsed.get("ok"):
+                    delivered += 1
+                else:
+                    errors.append(f"{cid}: {parsed.get('description') or 'rejected'}")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            try:
+                detail_json = json.loads(detail)
+                detail = str(detail_json.get("description") or detail)
+            except Exception:
+                pass
+            if exc.code == 400 and "chat not found" in detail.lower():
+                bot_un = _fetch_bot_username(token, timeout=4.0)
+                if bot_un:
+                    errors.append(
+                        f"{cid}: chat not found (open @{bot_un} in Telegram and tap /start)"
+                    )
+                else:
+                    errors.append(f"{cid}: HTTP 400 chat not found (tap /start on bot)")
+            else:
+                errors.append(f"{cid}: HTTP {exc.code}: {detail}")
+        except Exception as exc:
+            errors.append(f"{cid}: {exc}")
+
+    if delivered > 0:
+        if errors:
+            return True, f"Delivered to {delivered}/{len(chat_ids)} chat(s); errors: {'; '.join(errors)}"
+        return True, f"Telegram message delivered ({delivered} chat)."
+    return False, "; ".join(errors) if errors else "Telegram delivery failed."
 
 
 def send_telegram_photo_sync(
@@ -254,50 +274,119 @@ def send_telegram_photo_sync(
     caption: str,
     timeout: float = 8.0,
 ) -> tuple[bool, str]:
-    """Send an in-RAM JPEG snapshot with caption via Telegram /sendPhoto (zero disk writes)."""
+    """Send an in-RAM JPEG snapshot with caption via Telegram /sendPhoto to all configured chat IDs."""
     token = (bot_token or "").strip()
-    cid = (chat_id or "").strip()
-    if not token or not cid or not jpeg_bytes:
-        return send_telegram_message_sync(token, cid, caption, timeout=timeout)
+    chat_ids = parse_telegram_chat_ids(chat_id)
+    if not token or not chat_ids or not jpeg_bytes:
+        return send_telegram_message_sync(token, chat_id, caption, timeout=timeout)
 
     boundary = "----VisionOpsTelegramPhotoBoundary987654"
-    parts: list[bytes] = []
-    for field_name, field_val in (("chat_id", cid), ("caption", caption[:1024])):
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    delivered = 0
+    errors: list[str] = []
+    for cid in chat_ids:
+        parts: list[bytes] = []
+        for field_name, field_val in (("chat_id", cid), ("caption", caption[:1024])):
+            parts.append(
+                (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="{field_name}"\r\n\r\n'
+                    f"{field_val}\r\n"
+                ).encode("utf-8")
+            )
         parts.append(
             (
                 f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="{field_name}"\r\n\r\n'
-                f"{field_val}\r\n"
+                'Content-Disposition: form-data; name="photo"; filename="snapshot.jpg"\r\n'
+                "Content-Type: image/jpeg\r\n\r\n"
             ).encode("utf-8")
+            + jpeg_bytes
+            + b"\r\n"
         )
-    parts.append(
-        (
-            f"--{boundary}\r\n"
-            'Content-Disposition: form-data; name="photo"; filename="snapshot.jpg"\r\n'
-            "Content-Type: image/jpeg\r\n\r\n"
-        ).encode("utf-8")
-        + jpeg_bytes
-        + b"\r\n"
-    )
-    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
-    body = b"".join(parts)
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(parts)
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw) if raw else {}
+                if parsed.get("ok"):
+                    delivered += 1
+                    continue
+        except Exception:
+            pass
+        ok_m, info_m = send_telegram_message_sync(token, cid, caption, timeout=timeout)
+        if ok_m:
+            delivered += 1
+        else:
+            errors.append(info_m)
 
-    url = f"https://api.telegram.org/bot{token}/sendPhoto"
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        method="POST",
+    if delivered > 0:
+        return True, f"Telegram photo delivered ({delivered} chat)."
+    return False, "; ".join(errors) if errors else "Telegram photo delivery failed."
+
+
+def backfill_today_alerts_to_chat_sync(
+    db: Any,
+    settings: Any,
+    target_chat_id: str,
+    local_now_override: datetime | None = None,
+) -> tuple[bool, str, int]:
+    """Send a clean chronological digest of all today's previous notifications to target_chat_id."""
+    from app.models import AlertEvent
+
+    enabled, token, _, _ = resolve_telegram_config(settings)
+    if not enabled or not token or not (target_chat_id or "").strip():
+        return False, "Telegram bot token or target chat ID missing.", 0
+
+    local_now = local_now_override or datetime.now().astimezone()
+    start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_utc = start_local.astimezone(timezone.utc).replace(tzinfo=None)
+    today_str = local_now.strftime("%Y-%m-%d")
+
+    relevant_types = sorted(ATTENDANCE_ALERT_TYPES | PHONE_ALERT_TYPES | UNKNOWN_VISITOR_ALERT_TYPES)
+    rows = (
+        db.query(AlertEvent)
+        .filter(
+            AlertEvent.created_at >= start_utc,
+            AlertEvent.event_type.in_(relevant_types),
+        )
+        .order_by(AlertEvent.created_at.asc())
+        .all()
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            parsed = json.loads(raw) if raw else {}
-            if parsed.get("ok"):
-                return True, "Telegram photo delivered."
-            return send_telegram_message_sync(token, cid, caption, timeout=timeout)
-    except Exception:
-        return send_telegram_message_sync(token, cid, caption, timeout=timeout)
+    if not rows:
+        return True, f"No earlier alerts recorded today ({today_str}).", 0
+
+    lines: list[str] = [f"📜 Previous Notifications Today ({today_str}) — {len(rows)} event(s):"]
+    for r in rows:
+        loc_t = r.created_at.replace(tzinfo=timezone.utc).astimezone().strftime("%H:%M")
+        lines.append(f"• [{loc_t}] {r.message}")
+
+    # Chunk safely within Telegram's 4096-character limit
+    chunks: list[str] = []
+    cur_buf: list[str] = []
+    cur_len = 0
+    for ln in lines:
+        if cur_len + len(ln) + 1 > 3600 and cur_buf:
+            chunks.append("\n".join(cur_buf))
+            cur_buf = [ln]
+            cur_len = len(ln)
+        else:
+            cur_buf.append(ln)
+            cur_len += len(ln) + 1
+    if cur_buf:
+        chunks.append("\n".join(cur_buf))
+
+    for ch in chunks:
+        ok, info = send_telegram_message_sync(token, target_chat_id, ch)
+        if not ok:
+            return False, info, 0
+    return True, f"Sent {len(rows)} previous today notification(s) to {target_chat_id}.", len(rows)
 
 
 def dispatch_telegram_alerts_async(

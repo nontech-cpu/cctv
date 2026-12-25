@@ -133,6 +133,7 @@ class VisionEngineService:
         self.face_matchers: dict[int, FaceAttendanceMatcher] = {}
         self._last_identities: dict[int, dict[int, dict[str, Any]]] = {}
         self._last_id_reasons: dict[int, dict[int, str]] = {}
+        self._last_unknown_clusters: dict[int, dict[int, str]] = {}
         self._face_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="face-rec")
         self._face_futures: dict[int, Future] = {}
         self._object_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="obj-det")
@@ -1552,7 +1553,7 @@ class VisionEngineService:
                 if pending_future is not None and pending_future.done():
                     self._face_futures.pop(cid, None)
                     try:
-                        f_identities, f_att_obs, f_dirty, f_cleared_tids, f_reasons = pending_future.result()
+                        f_identities, f_att_obs, f_dirty, f_cleared_tids, f_reasons, f_unk_clusters = pending_future.result()
                         act_by_tid = {
                             int(p["tid"]): str(p.get("activity_tag") or "")
                             for p in analyzer.last_overlay_persons
@@ -1583,6 +1584,7 @@ class VisionEngineService:
                             merged_ids = {k_m: v_m for k_m, v_m in merged_ids.items() if k_m in active_now_tids}
                             self._last_identities[cid] = merged_ids
                             self._last_id_reasons[cid] = dict(f_reasons or {})
+                            self._last_unknown_clusters[cid] = dict(f_unk_clusters or {})
                         for p in analyzer.last_overlay_persons:
                             ptid = int(p["tid"])
                             if ptid in merged_ids:
@@ -1591,13 +1593,16 @@ class VisionEngineService:
                                 p["employee_name"] = ident["name"]
                                 p["employee_role"] = ident["role"]
                                 p["id_reason"] = ""
+                                p["unknown_cluster_id"] = ""
                             elif ptid in f_cleared_tids or p.get("employee_name") is not None:
                                 p["employee_id"] = None
                                 p["employee_name"] = None
                                 p["employee_role"] = None
                                 p["id_reason"] = str((f_reasons or {}).get(ptid, ""))
+                                p["unknown_cluster_id"] = str((f_unk_clusters or {}).get(ptid, ""))
                             else:
                                 p["id_reason"] = str((f_reasons or {}).get(ptid, ""))
+                                p["unknown_cluster_id"] = str((f_unk_clusters or {}).get(ptid, ""))
                     except Exception as exc:
                         logger.debug("Async face job failed for cam %d: %s", cid, exc)
 
@@ -1665,7 +1670,7 @@ class VisionEngineService:
                         srt=m_stitch_thresh,
                         dz=door_zones_snapshot,
                         dm=m_door_margin,
-                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int], dict[int, str]]:
+                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int], dict[int, str], dict[int, str]]:
                         ids_out, att_out = fm.identify_tracks(
                             raw_frame_bgr=fr,
                             tracked_norms=tn,
@@ -1688,7 +1693,7 @@ class VisionEngineService:
                             door_zones=dz,
                             door_proximity_margin=dm,
                         )
-                        return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids(), fm.get_track_id_reasons()
+                        return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids(), fm.get_track_id_reasons(), fm.get_track_unknown_clusters()
 
                     self._face_futures[cid] = self._face_executor.submit(_run_face_job)
                 elif (

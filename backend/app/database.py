@@ -290,6 +290,20 @@ def _ensure_settings_columns() -> None:
             )
             conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v5_phone_merge_15s')"))
 
+        if "v6_add_tg_chat_1234828592" not in applied_migrations and not os.environ.get("PYTEST_CURRENT_TEST"):
+            # Ensure secondary owner Telegram chat ID 1234828592 receives all notifications alongside existing ID
+            rows_tg = conn.execute(text("SELECT id, telegram_chat_id FROM system_settings WHERE id = 1")).fetchall()
+            for r_id, r_cid in rows_tg:
+                existing_cid = (r_cid or "").strip()
+                parts = [p.strip() for p in existing_cid.replace(";", ",").split(",") if p.strip()]
+                if "1234828592" not in parts:
+                    parts.append("1234828592")
+                    conn.execute(
+                        text("UPDATE system_settings SET telegram_chat_id = :cid WHERE id = :id"),
+                        {"cid": ",".join(parts), "id": r_id},
+                    )
+            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v6_add_tg_chat_1234828592')"))
+
         # Clean up any stale restaurant alerts in Office CCTV mode (skip during pytest fixtures testing legacy modes)
         if not os.environ.get("PYTEST_CURRENT_TEST") and "alert_events" in inspector.get_table_names():
             conn.execute(

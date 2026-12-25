@@ -27,11 +27,12 @@ from app.models import (
     utcnow,
 )
 
-# In-memory dwell trackers for Unknown Visitor detection (per camera, per track_id)
+# In-memory dwell trackers for Unknown Visitor detection (per camera, per track_id / cluster)
 _unknown_track_first_seen: dict[tuple[int, int], datetime] = {}
 _unknown_track_last_seen: dict[tuple[int, int], datetime] = {}
 _unknown_last_alert_at: dict[int, datetime] = {}
 _unknown_alerted_tracks: set[tuple[int, int]] = set()
+_unknown_alerted_clusters_by_day: set[tuple[str, int, str]] = set()
 
 
 def reset_unknown_visitor_state() -> None:
@@ -40,6 +41,7 @@ def reset_unknown_visitor_state() -> None:
     _unknown_track_last_seen.clear()
     _unknown_last_alert_at.clear()
     _unknown_alerted_tracks.clear()
+    _unknown_alerted_clusters_by_day.clear()
 
 
 def _parse_hhmm_minutes(hhmm: str, default_mins: int) -> int:
@@ -300,32 +302,37 @@ def evaluate_unknown_visitor_alerts(
         return []
 
     dwell_req = (
-        max(3.0, min(8.0, float(getattr(settings, "unknown_visitor_dwell_seconds", 5.0) or 5.0)))
+        max(12.0, min(20.0, float(getattr(settings, "unknown_visitor_dwell_seconds", 15.0) or 15.0)))
         if (tg_photo_on and not visitor_on)
         else max(3.0, float(getattr(settings, "unknown_visitor_dwell_seconds", 20.0) or 20.0))
     )
     cooldown_sec = max(15.0, float(getattr(settings, "unknown_visitor_cooldown_seconds", 180.0) or 180.0))
+    date_str = local_now.strftime("%Y-%m-%d")
 
     active_unknown_keys: set[tuple[int, int]] = set()
-    qualifying: list[tuple[int, str, float]] = []
+    qualifying: list[tuple[int, str, float, str]] = []
 
     for p in persons:
         emp_id = _person_attr(p, "employee_id")
         if emp_id is not None:
             continue
+        id_reason = str(_person_attr(p, "id_reason", "") or "").strip().lower()
+        if id_reason == "verifying face...":
+            continue
         tid = int(_person_attr(p, "track_id", 0) or 0)
         pname = str(_person_attr(p, "name") or f"Person {tid}").strip()
+        cluster_id = str(_person_attr(p, "unknown_cluster_id", "") or "").strip() or f"tid:{tid}"
         key = (camera_id, tid)
         active_unknown_keys.add(key)
         first_dt = _unknown_track_first_seen.setdefault(key, now)
         _unknown_track_last_seen[key] = now
-        if key in _unknown_alerted_tracks:
+        if key in _unknown_alerted_tracks or (date_str, camera_id, cluster_id) in _unknown_alerted_clusters_by_day:
             continue
         dwell_s = max(0.0, (now - first_dt).total_seconds())
         if dwell_s >= dwell_req:
-            qualifying.append((tid, pname, dwell_s))
+            qualifying.append((tid, pname, dwell_s, cluster_id))
 
-    # Prune vanished unknown tracks (> 15s unseen)
+    # Prune vanished unknown tracks (> 15s unseen) — keep _unknown_alerted_clusters_by_day ALL DAY!
     for k in [k for k in list(_unknown_track_first_seen.keys()) if k[0] == camera_id and k not in active_unknown_keys]:
         last_dt = _unknown_track_last_seen.get(k, now)
         if (now - last_dt).total_seconds() > 15.0:
@@ -340,9 +347,10 @@ def evaluate_unknown_visitor_alerts(
     if last_alert is not None and (now - last_alert).total_seconds() < cooldown_sec:
         return []
 
-    tid, pname, dwell_s = max(qualifying, key=lambda item: item[2])
+    tid, pname, dwell_s, cluster_id = max(qualifying, key=lambda item: item[2])
     _unknown_last_alert_at[camera_id] = now
     _unknown_alerted_tracks.add((camera_id, tid))
+    _unknown_alerted_clusters_by_day.add((date_str, camera_id, cluster_id))
     hhmmss = local_now.strftime("%H:%M:%S")
     mode_tag = "After-hours visitor" if not in_office_hours else "Unknown person"
     alert = AlertEvent(

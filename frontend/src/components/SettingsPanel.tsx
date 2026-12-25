@@ -1240,7 +1240,7 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                               prev ? { ...prev, telegram_chat_id: e.target.value } : prev
                             )
                           }
-                          placeholder="1234828592"
+                          placeholder="1234828592 (comma-separated for multiple)"
                           className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
                         />
                       </div>

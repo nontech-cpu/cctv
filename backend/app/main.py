@@ -106,6 +106,7 @@ from app.shift_summary_scheduler import (
     run_shift_summary_loop,
 )
 from app.telegram_notifier import (
+    backfill_today_alerts_to_chat_sync,
     detect_telegram_chats_sync,
     dispatch_telegram_alerts_async,
     resolve_telegram_config,
@@ -473,10 +474,30 @@ async def lifespan(_: FastAPI):
     summary_task = None
     wal_task = None
     if not os.environ.get("PYTEST_CURRENT_TEST"):
+        # One-time startup backfill of today's previous alerts to 1234828592
+        def _run_startup_backfill() -> None:
+            db_bf = SessionLocal()
+            try:
+                done = db_bf.execute(
+                    text("SELECT 1 FROM schema_migrations WHERE key = 'v6_backfilled_1234828592'")
+                ).fetchone()
+                if done:
+                    return
+                s_bf = _get_or_create_settings(db_bf)
+                ok_bf, _, _ = backfill_today_alerts_to_chat_sync(db_bf, s_bf, "1234828592")
+                if ok_bf:
+                    db_bf.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v6_backfilled_1234828592')"))
+                    db_bf.commit()
+            except Exception:
+                pass
+            finally:
+                db_bf.close()
+
         summary_task = asyncio.create_task(
             run_shift_summary_loop(lambda: ws_manager.camera_monitors)
         )
         wal_task = asyncio.create_task(_sqlite_wal_checkpoint_loop())
+        asyncio.create_task(asyncio.to_thread(_run_startup_backfill))
     try:
         yield
     finally:

@@ -903,3 +903,83 @@ def test_assign_track_to_employee_and_id_reason_diagnostics(tmp_path):
     dirty = matcher.pop_dirty_daily_caches()
     assert len(dirty) == 1 and dirty[0]["employee_id"] == 51
     assert len(dirty[0]["daily_body_embeddings"]) == 1
+
+
+def test_hat_occluded_verified_employee_recovers_via_osnet_and_unknown_cluster_persists(tmp_path):
+    """Hat-occluded verified employee (Parul) recovers via OSNet despite face mismatch; stranger keeps 1 unknown_cluster_id across track IDs."""
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(2026)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    v_parul = _unit(rng.standard_normal(512))
+    v_mitali = _unit(rng.standard_normal(512))
+    matcher.reload_employees(
+        [
+            {"id": 61, "name": "Parul", "role": "employee", "active": True, "face_embeddings": [v_parul.tolist()]},
+            {"id": 62, "name": "Mitali", "role": "employee", "active": True, "face_embeddings": [v_mitali.tolist()]},
+        ]
+    )
+    b_parul = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_mitali = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_stranger = _unit(rng.standard_normal(BODY_REID_DIM))
+    matcher._face_verified_today.add(61)
+    matcher._profiles[61].body_embeddings = [b_parul]
+    matcher._profiles[62].body_embeddings = [b_mitali]
+
+    raw_o = rng.standard_normal(BODY_REID_DIM)
+    ortho = _unit(raw_o - float(np.dot(b_parul, raw_o)) * b_parul)
+    b_parul_hat = _unit(0.76 * b_parul + 0.65 * ortho)
+
+    class _MockReID:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            # Left person (<0.45) = Parul in Santa hat; Right person (>0.45) = Stranger
+            cx = (bbox_norm[0] + bbox_norm[2]) * 0.5
+            return [b_parul_hat] if cx < 0.45 else [b_stranger]
+
+    class _NoDet:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReID()
+    matcher._detector = _NoDet()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+
+    # Simulate Parul having had a face mismatch under Santa hat (had_face_mismatch=True)
+    matcher._track_states[276] = _TrackIdentityState(
+        had_face_mismatch=True, had_face_mismatch_at=100.0, first_seen_at=98.0, last_seen_at=100.0
+    )
+    out = {}
+    for t_s in (100.5, 101.0, 101.5):
+        out, _ = matcher.identify_tracks(
+            raw_frame_bgr=frame,
+            tracked_norms=[
+                (276, (0.18, 0.10, 0.34, 0.55)),
+                (256, (0.50, 0.15, 0.65, 0.50)),
+            ],
+            now=t_s,
+            enable_body_reid=True,
+            body_reid_threshold=0.62,
+        )
+    assert out.get(276, {}).get("name") == "Parul", f"Hat-occluded Parul stuck as Person 276: {out}"
+    assert 256 not in out
+    c1 = matcher.get_track_unknown_clusters().get(256)
+    assert c1 and c1.startswith("unk_")
+
+    # Stranger track ID jumps 256 -> 299: MUST keep the exact same unknown_cluster_id!
+    out2, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(299, (0.52, 0.16, 0.67, 0.51))],
+        now=105.0,
+        enable_body_reid=True,
+        body_reid_threshold=0.62,
+    )
+    assert 299 not in out2
+    assert matcher.get_track_unknown_clusters().get(299) == c1

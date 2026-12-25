@@ -4017,6 +4017,7 @@ class CameraZoneAnalyzer:
                     "phone_evidence": str(p.get("phone_evidence") or ""),
                     "activity_reason": str(p.get("activity_reason") or ""),
                     "id_reason": str(p.get("id_reason") or ""),
+                    "unknown_cluster_id": str(p.get("unknown_cluster_id") or ""),
                     "activity": str(p.get("activity_tag") or "Sitting"),
                     "zone_name": p.get("zone_name"),
                 }

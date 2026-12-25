@@ -844,6 +844,7 @@ class _TrackIdentityState:
     prev_anchor_xy: Optional[tuple[float, float]] = None
     no_face_streak: int = 0
     id_reason: str = ""
+    unknown_cluster_id: str = ""
 
 
 def _face_geometry(face: np.ndarray) -> tuple[float, float, float, float, float, float]:
@@ -1111,6 +1112,7 @@ class FaceAttendanceMatcher:
         self._negative_body_embs: list[np.ndarray] = []
         self._face_verified_today: set[int] = set()
         self._lost_verified_tracks: dict[int, dict[str, Any]] = {}
+        self._unknown_clusters: list[tuple[str, list[np.ndarray], Optional[np.ndarray]]] = []
         self._emp_trajectories: dict[int, list[tuple[float, float, float]]] = {}
         self._emp_last_tid: dict[int, int] = {}
         self._departed_main_door_emps: set[int] = set()
@@ -1362,6 +1364,7 @@ class FaceAttendanceMatcher:
             self._negative_body_embs.clear()
             self._face_verified_today.clear()
             self._lost_verified_tracks.clear()
+            self._unknown_clusters.clear()
             self._dirty_cache_emp_ids.clear()
             for prof in self._profiles.values():
                 prof.session_embeddings.clear()
@@ -1429,6 +1432,46 @@ class FaceAttendanceMatcher:
                 for tid, st in self._track_states.items()
                 if st.locked_emp_id is None and st.id_reason
             }
+
+    def get_track_unknown_clusters(self) -> dict[int, str]:
+        """Return persistent same-day unknown_cluster_id per unmatched track (prevents repeat Telegram alerts)."""
+        with self._lock:
+            return {
+                tid: st.unknown_cluster_id
+                for tid, st in self._track_states.items()
+                if st.locked_emp_id is None and st.unknown_cluster_id
+            }
+
+    def _assign_unknown_cluster(
+        self,
+        bvecs: list[np.ndarray],
+        tsig: Optional[np.ndarray],
+    ) -> str:
+        if not bvecs and tsig is None:
+            return ""
+        best_cid = ""
+        best_sim = 0.0
+        for cid_u, c_bvecs, c_tsig in self._unknown_clusters:
+            sim_u = 0.0
+            if bvecs and c_bvecs:
+                sim_u = max(float(bv @ cv) for bv in bvecs for cv in c_bvecs)
+            elif tsig is not None and c_tsig is not None:
+                sim_u = float(tsig @ c_tsig) * 0.85
+            if sim_u > best_sim:
+                best_sim = sim_u
+                best_cid = cid_u
+        thresh = 0.66 if bvecs else 0.72
+        if best_cid and best_sim >= thresh:
+            for cid_u, c_bvecs, _ in self._unknown_clusters:
+                if cid_u == best_cid and bvecs and len(c_bvecs) < 6:
+                    for bv in bvecs:
+                        if not c_bvecs or float(np.max(np.stack(c_bvecs, axis=0) @ bv)) < 0.90:
+                            c_bvecs.append(bv.copy())
+                    break
+            return best_cid
+        new_cid = f"unk_{len(self._unknown_clusters) + 1}"
+        self._unknown_clusters.append((new_cid, [bv.copy() for bv in bvecs[:3]], tsig.copy() if tsig is not None else None))
+        return new_cid
 
     def assign_track_to_employee(
         self,
@@ -2119,7 +2162,13 @@ class FaceAttendanceMatcher:
                                 self._record_negative_torso(neg_tsig)
                         if self._body_reid is not None and tid in bbox_map:
                             for nbv in self._body_reid.extract_dual(raw_frame_bgr, bbox_map[tid]):
-                                self._record_negative_body(nbv)
+                                matches_emp_body = any(
+                                    self._score_body_gallery(nbv, p.body_embeddings) >= 0.65
+                                    for p in profiles.values()
+                                    if p.employee_id in self._face_verified_today and p.body_embeddings
+                                )
+                                if not matches_emp_body:
+                                    self._record_negative_body(nbv)
                     continue
 
                 # Accumulate temporal face history across unlocked frames for small/downward CCTV SNR boost
@@ -2249,7 +2298,13 @@ class FaceAttendanceMatcher:
                                 self._record_negative_torso(neg_tsig)
                         if self._body_reid is not None and tid in bbox_map:
                             for nbv in self._body_reid.extract_dual(raw_frame_bgr, bbox_map[tid]):
-                                self._record_negative_body(nbv)
+                                matches_emp_body = any(
+                                    self._score_body_gallery(nbv, p.body_embeddings) >= 0.65
+                                    for p in profiles.values()
+                                    if p.employee_id in self._face_verified_today and p.body_embeddings
+                                )
+                                if not matches_emp_body:
+                                    self._record_negative_body(nbv)
                     st.candidate_misses += 1
                     if st.candidate_misses >= 3:
                         st.candidate_emp_id = None
@@ -2603,9 +2658,6 @@ class FaceAttendanceMatcher:
                     if st.candidate_emp_id is not None:
                         st.id_reason = "verifying face..."
                         continue
-                    if st.had_face_mismatch:
-                        st.id_reason = "face did not match"
-                        continue
                     if kps_norms is not None and not _has_valid_human_pose(
                         kps_map.get(tid), bbox_norm=bbox_norm, allow_doorway_cropped=is_door_tid
                     ):
@@ -2663,11 +2715,13 @@ class FaceAttendanceMatcher:
                         if single_gallery
                         else max(0.64 if is_no_face_reid else 0.72, float(body_reid_threshold))
                     )
+                    if st.had_face_mismatch:
+                        effective_reid_th = max(effective_reid_th, 0.72)
                     effective_reid_margin = max(0.08 if is_no_face_reid else 0.10, float(body_reid_margin))
                     margin_ok = single_gallery or (best_fused - second_fused) >= effective_reid_margin
                     neg_ok = (not self._negative_body_embs) or ((best_b - neg_b) >= effective_reid_margin)
                     if best_hsv >= 0.0:
-                        min_hsv = 0.58 if single_gallery else (0.38 if is_no_face_reid else 0.45)
+                        min_hsv = 0.58 if single_gallery else (0.48 if st.had_face_mismatch else (0.38 if is_no_face_reid else 0.45))
                         torso_ok = (best_hsv >= min_hsv) or ((not single_gallery) and is_no_face_reid and best_b >= 0.76 and best_hsv >= 0.35)
                     elif single_gallery:
                         torso_ok = best_b >= 0.78
@@ -2689,6 +2743,7 @@ class FaceAttendanceMatcher:
                             st.id_reason = f"ambiguous body ({best_fused - second_fused:.2f})"
                         elif not neg_ok:
                             st.id_reason = "matches un-enrolled body"
+                        st.unknown_cluster_id = self._assign_unknown_cluster(bvecs, track_tsig_reid)
 
                 reid_proposals.sort(key=lambda item: item[0], reverse=True)
                 assigned_reid_tids: set[int] = set()
@@ -2738,15 +2793,23 @@ class FaceAttendanceMatcher:
                             tid in doorway_cropped_tids,
                         )
             else:
-                for tid, _ in tracked_norms:
+                for tid, bbox_norm in tracked_norms:
                     st_nr = self._track_states.get(tid)
-                    if st_nr is not None and st_nr.locked_emp_id is None and not st_nr.id_reason:
-                        if tid in reid_blocked_tids:
-                            st_nr.id_reason = "overlap blocked"
-                        elif tid in back_turned_tids or st_nr.no_face_streak >= 2:
-                            st_nr.id_reason = "back view · link name once"
-                        else:
-                            st_nr.id_reason = "no body profile today"
+                    if st_nr is not None and st_nr.locked_emp_id is None:
+                        if not st_nr.id_reason:
+                            if tid in reid_blocked_tids:
+                                st_nr.id_reason = "overlap blocked"
+                            elif tid in back_turned_tids or st_nr.no_face_streak >= 2:
+                                st_nr.id_reason = "back view · link name once"
+                            else:
+                                st_nr.id_reason = "no body profile today"
+                        u_bvecs = (
+                            self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
+                            if self._body_reid is not None
+                            else []
+                        )
+                        u_tsig = _extract_bbox_clothing_sig(raw_frame_bgr, bbox_norm, kps_map.get(tid))
+                        st_nr.unknown_cluster_id = self._assign_unknown_cluster(u_bvecs, u_tsig)
 
         # Layer 4: Global 1-Employee-to-1-Track Mutual Exclusivity (no duplicate clones!)
         claims_by_emp: dict[int, list[tuple[int, _TrackIdentityState]]] = {}
