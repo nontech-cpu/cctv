@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     telegram_attendance_only: bool = True
+    gemini_api_key: str = ""
 
     # Optional Virtual Try-On & Serverless GPU Configuration (disabled unless ENABLE_TRYON_MODULE=true)
     backend_public_url: str = "http://localhost:8000"

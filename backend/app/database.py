@@ -12,6 +12,89 @@ class Base(DeclarativeBase):
     """Declarative base for ORM models."""
 
 
+def _read_gemini_api_key_from_env() -> str:
+    """Read GEMINI_API_KEY from process environment or root .env without failing if missing."""
+    env_val = (os.environ.get("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
+    if env_val:
+        return env_val
+    try:
+        from app.config import ROOT_ENV_PATH
+
+        if ROOT_ENV_PATH.is_file():
+            for raw_line in ROOT_ENV_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == "GEMINI_API_KEY":
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        return val
+    except Exception:
+        pass
+    return ""
+
+
+def _sync_gemini_env_to_settings(conn, gemini_key: str) -> bool:
+    """Upgrade deprecated Gemini 2.5 model IDs and auto-activate Gemini 3.1 Flash Lite when GEMINI_API_KEY is set."""
+    changed = False
+    res_dep = conn.execute(
+        text(
+            "UPDATE system_settings SET vlm_model_id = 'gemini-3.1-flash-lite' "
+            "WHERE LOWER(TRIM(COALESCE(vlm_model_id, ''))) IN ('gemini-2.5-flash', 'gemini-2.5-flash-lite')"
+        )
+    )
+    if getattr(res_dep, "rowcount", 0):
+        changed = True
+
+    key = (gemini_key or "").strip().strip('"').strip("'")
+    if not key:
+        return changed
+
+    rows = conn.execute(
+        text(
+            "SELECT id, enable_vlm_activity, vlm_backend, vlm_model_id, vlm_api_key, "
+            "vlm_interval_seconds, vlm_ttl_seconds FROM system_settings WHERE id = 1"
+        )
+    ).fetchall()
+    for row_id, en_vlm, backend, model_id, cur_key, interval_s, ttl_s in rows:
+        cur_key_s = (cur_key or "").strip()
+        backend_s = (backend or "").strip().lower()
+        model_s = (model_id or "").strip()
+
+        if backend_s == "off":
+            # Respect explicit admin opt-out; only backfill empty key for later re-enable
+            if not cur_key_s:
+                conn.execute(
+                    text("UPDATE system_settings SET vlm_api_key = :k WHERE id = :id"),
+                    {"k": key, "id": row_id},
+                )
+                changed = True
+            continue
+
+        # Auto-activate Gemini 3.1 Flash Lite when .env supplies a key and DB key wasn't set yet
+        # (or backend is already gemini_api with a missing key / non-gemini model).
+        if not cur_key_s or (backend_s == "gemini_api" and not model_s.lower().startswith("gemini-")):
+            new_model = (
+                model_s
+                if model_s.lower().startswith("gemini-")
+                and model_s.lower() not in ("gemini-2.5-flash", "gemini-2.5-flash-lite")
+                else "gemini-3.1-flash-lite"
+            )
+            new_interval = 3.0 if (interval_s is None or float(interval_s) <= 2.0 or float(interval_s) >= 10.0) else float(interval_s)
+            new_ttl = 18.0 if (ttl_s is None or float(ttl_s) < 15.0) else float(ttl_s)
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET enable_vlm_activity = 1, "
+                    "vlm_backend = 'gemini_api', vlm_model_id = :m, vlm_api_key = :k, "
+                    "vlm_interval_seconds = :iv, vlm_ttl_seconds = :ttl WHERE id = :id"
+                ),
+                {"m": new_model, "k": cur_key_s or key, "iv": new_interval, "ttl": new_ttl, "id": row_id},
+            )
+            changed = True
+    return changed
+
+
 def _migrate_legacy_sqlite_if_needed(repo_root, target_db) -> bool:
     """One-time safe copy from legacy backend/cctv_monitor.db so Office PC updates keep all employees & doors."""
     import shutil
@@ -303,6 +386,10 @@ def _ensure_settings_columns() -> None:
                         {"cid": ",".join(parts), "id": r_id},
                     )
             conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v6_add_tg_chat_1234828592')"))
+
+        # Keep deprecated Gemini 2.5 model IDs upgraded and auto-enable Gemini 3.1 Flash Lite from local .env
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            _sync_gemini_env_to_settings(conn, _read_gemini_api_key_from_env())
 
         # Clean up any stale restaurant alerts in Office CCTV mode (skip during pytest fixtures testing legacy modes)
         if not os.environ.get("PYTEST_CURRENT_TEST") and "alert_events" in inspector.get_table_names():

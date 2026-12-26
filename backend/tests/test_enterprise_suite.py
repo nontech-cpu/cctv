@@ -770,3 +770,76 @@ def test_unknown_visitor_alert_ignores_unverified_non_human_objects():
         assert alerts_real[0].event_type == "UNKNOWN_VISITOR_ALERT"
     finally:
         db.close()
+
+
+def test_gemini_env_sync_activates_31_flash_lite_and_respects_off(tmp_path):
+    """Office PC .env GEMINI_API_KEY must auto-activate gemini-3.1-flash-lite and upgrade legacy 2.5 rows."""
+    import importlib.util
+    from pathlib import Path
+    from sqlalchemy import text
+    from app.database import _sync_gemini_env_to_settings, engine
+
+    db = SessionLocal()
+    try:
+        _seed_camera_and_employees(db)
+        settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+        assert settings is not None
+        settings.vlm_backend = "clip_fast"
+        settings.vlm_model_id = "CLIP-ViT-B/32-OV"
+        settings.vlm_api_key = ""
+        settings.vlm_interval_seconds = 1.5
+        settings.vlm_ttl_seconds = 12.0
+        db.commit()
+
+        with engine.begin() as conn:
+            changed = _sync_gemini_env_to_settings(conn, "TEST_DUMMY_GEMINI_KEY_123")
+        assert changed is True
+
+        db.expire_all()
+        s2 = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+        assert s2.enable_vlm_activity is True
+        assert s2.vlm_backend == "gemini_api"
+        assert s2.vlm_model_id == "gemini-3.1-flash-lite"
+        assert s2.vlm_api_key == "TEST_DUMMY_GEMINI_KEY_123"
+        assert s2.vlm_interval_seconds == 3.0
+        assert s2.vlm_ttl_seconds == 18.0
+
+        # Legacy deprecated gemini-2.5-flash row must auto-upgrade even without a new env key
+        s2.vlm_model_id = "gemini-2.5-flash"
+        db.commit()
+        with engine.begin() as conn:
+            _sync_gemini_env_to_settings(conn, "")
+        db.expire_all()
+        s3 = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+        assert s3.vlm_model_id == "gemini-3.1-flash-lite"
+
+        # Explicit vlm_backend='off' must stay off while backfilling empty key
+        s3.vlm_backend = "off"
+        s3.enable_vlm_activity = False
+        s3.vlm_api_key = ""
+        db.commit()
+        with engine.begin() as conn:
+            _sync_gemini_env_to_settings(conn, "TEST_DUMMY_GEMINI_KEY_456")
+        db.expire_all()
+        s4 = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+        assert s4.vlm_backend == "off"
+        assert s4.enable_vlm_activity is False
+        assert s4.vlm_api_key == "TEST_DUMMY_GEMINI_KEY_456"
+    finally:
+        db.close()
+
+    # Verify configure_gemini_env.py preserves other .env keys cleanly
+    helper_path = Path(__file__).resolve().parents[2] / "vision-engine" / "scripts" / "configure_gemini_env.py"
+    spec = importlib.util.spec_from_file_location("configure_gemini_env", helper_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("DATABASE_URL=sqlite:///./cctv_monitor.db\nFORCE_DEVICE=auto\n", encoding="utf-8")
+    assert mod.read_env_key(env_file) == ""
+    mod.write_env_key(env_file, "GEMINI_API_KEY", "  \"TEST_DUMMY_KEY_789\"  ")
+    assert mod.read_env_key(env_file) == "TEST_DUMMY_KEY_789"
+    content = env_file.read_text(encoding="utf-8")
+    assert "DATABASE_URL=sqlite:///./cctv_monitor.db" in content
+    assert "GEMINI_API_KEY=TEST_DUMMY_KEY_789" in content

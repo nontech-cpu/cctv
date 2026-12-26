@@ -79,6 +79,9 @@ for /f "delims=" %%R in ('"%GIT_EXE%" rev-parse origin/main 2^>nul') do set "REM
 if defined BEFORE_REV if /I "%BEFORE_REV%"=="%REMOTE_REV%" (
     if exist "frontend\dist\index.html" if exist ".venv\Scripts\python.exe" (
         echo [OK] Already running latest GitHub code ^(%REMOTE_REV:~0,7%^). Restarting server...
+        if "%_SILENT%"=="0" if exist "vision-engine\scripts\configure_gemini_env.py" (
+            ".venv\Scripts\python.exe" "vision-engine\scripts\configure_gemini_env.py" --prompt-if-missing
+        )
         set "_START_FLAGS=--no-update"
         if "%_SILENT%"=="1" set "_START_FLAGS=--no-update --no-browser"
         endlocal & "%~dp0start_office_server.bat" %_START_FLAGS%
@@ -141,6 +144,9 @@ echo ^)
 echo if not exist "vision-engine\models\clip_fast_vitb32_ov\clip_visual.xml" ^(
 echo     echo [4b/5] Preparing Fast CLIP ViT-B/32 OpenVINO cache...
 echo     ".venv\Scripts\python.exe" "vision-engine\scripts\bootstrap_all_models.py" --write-env ^>^> "%_ROOT%\logs\update.log" 2^>^&1
+echo ^)
+echo if "%_SILENT%"=="0" if exist "vision-engine\scripts\configure_gemini_env.py" ^(
+echo     ".venv\Scripts\python.exe" "vision-engine\scripts\configure_gemini_env.py" --prompt-if-missing
 echo ^)
 echo echo [5/5] Restarting VisionOps Office Server...
 echo call "%_ROOT%\start_office_server.bat" %_START_FLAGS%

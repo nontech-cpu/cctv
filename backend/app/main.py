@@ -170,16 +170,26 @@ def _get_or_create_settings(db: Session) -> SystemSettings:
     row = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
     if not row:
         cfg = get_settings()
-        if not os.environ.get("PYTEST_CURRENT_TEST") and cfg.telegram_bot_token and cfg.telegram_chat_id:
-            row = SystemSettings(
-                id=1,
-                telegram_enabled=bool(cfg.telegram_enabled),
-                telegram_bot_token=cfg.telegram_bot_token.strip(),
-                telegram_chat_id=cfg.telegram_chat_id.strip(),
-                telegram_attendance_only=bool(cfg.telegram_attendance_only),
-            )
-        else:
-            row = SystemSettings(id=1)
+        init_kwargs: dict = {"id": 1}
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            if cfg.telegram_bot_token and cfg.telegram_chat_id:
+                init_kwargs.update(
+                    telegram_enabled=bool(cfg.telegram_enabled),
+                    telegram_bot_token=cfg.telegram_bot_token.strip(),
+                    telegram_chat_id=cfg.telegram_chat_id.strip(),
+                    telegram_attendance_only=bool(cfg.telegram_attendance_only),
+                )
+            gemini_key = (cfg.gemini_api_key or "").strip().strip('"').strip("'")
+            if gemini_key:
+                init_kwargs.update(
+                    enable_vlm_activity=True,
+                    vlm_backend="gemini_api",
+                    vlm_model_id="gemini-3.1-flash-lite",
+                    vlm_api_key=gemini_key,
+                    vlm_interval_seconds=3.0,
+                    vlm_ttl_seconds=18.0,
+                )
+        row = SystemSettings(**init_kwargs)
         db.add(row)
         db.commit()
         db.refresh(row)
