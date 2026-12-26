@@ -1,0 +1,252 @@
+"""V2 Hybrid Auto-Scaling Architecture Tests (TrackIdentityStore, 14:10 fixes, Multi-Cam Sharing, GPU Sync)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+
+VISION_DIR = Path(__file__).resolve().parents[1]
+if str(VISION_DIR) not in sys.path:
+    sys.path.insert(0, str(VISION_DIR))
+
+from app.face_attendance import (  # noqa: E402
+    BODY_REID_DIM,
+    FaceAttendanceMatcher,
+    _TrackIdentityState,
+)
+from app.hardware_detector import AdaptiveModelManager  # noqa: E402
+from app.track_identity_store import TrackIdentityStore  # noqa: E402
+
+
+def _unit(rng: np.random.Generator, dim: int) -> np.ndarray:
+    v = rng.standard_normal(dim).astype(np.float32)
+    return v / np.linalg.norm(v)
+
+
+def test_track_identity_store_occlusion_hold_exclusivity_and_atomic_clear():
+    """TrackIdentityStore retains occluded tracks <=60s, enforces 1-to-1 exclusivity, and clears hijacked locks atomically."""
+    store = TrackIdentityStore(occlusion_hold_seconds=60.0)
+
+    # 1. Track #8 locked as Parul, Track #20 locked as Meethanshu
+    merged, cleared = store.apply_face_cycle(
+        camera_id=1,
+        new_identities={
+            8: {"employee_id": 2, "name": "Parul", "role": "employee", "confidence": 0.48},
+            20: {"employee_id": 1, "name": "Meethanshu", "role": "employee", "confidence": 0.70},
+        },
+        cleared_tids=set(),
+        active_now_tids={8, 20},
+        now=100.0,
+    )
+    assert merged[8]["name"] == "Parul"
+    assert merged[20]["name"] == "Meethanshu"
+    assert cleared == []
+
+    # 2. Track #8 disappears behind coworker for 45s -> MUST STILL BE RETAINED (no 'Person 8' flicker!)
+    merged2, _ = store.apply_face_cycle(
+        camera_id=1,
+        new_identities={},
+        cleared_tids=set(),
+        active_now_tids={20},
+        now=145.0,
+    )
+    assert 8 in merged2 and merged2[8]["name"] == "Parul"
+
+    # 3. Real Meethanshu (#4) preempts Track #20 -> atomically evicts #20 and returns (20, 1) in cleared_pairs
+    merged3, cleared3 = store.apply_face_cycle(
+        camera_id=1,
+        new_identities={4: {"employee_id": 1, "name": "Meethanshu", "role": "employee", "confidence": 0.52}},
+        cleared_tids={20},
+        active_now_tids={4, 20},
+        now=150.0,
+    )
+    assert 4 in merged3 and 20 not in merged3
+    assert (20, 1) in cleared3
+
+    # 4. After >60s unseen (t=165), occluded Track #8 finally expires cleanly
+    merged4, _ = store.apply_face_cycle(
+        camera_id=1,
+        new_identities={},
+        cleared_tids=set(),
+        active_now_tids={4},
+        now=165.0,
+    )
+    assert 8 not in merged4
+
+    # 5. Manual 'Link name' atomically transfers identity and clears duplicate claim
+    cur = store.manual_assign(
+        camera_id=1, track_id=9, employee_id=1, name="Meethanshu", role="employee", confidence=0.90, now=170.0
+    )
+    assert 9 in cur and 4 not in cur
+
+
+def test_reload_employees_clears_mismatch_and_veto_state_for_newly_enrolled_person(tmp_path):
+    """Adding/updating an employee MUST clear stale 'face did not match' & veto state on unlocked tracks (Person 3)."""
+    rng = np.random.default_rng(1410)
+    v_meeth = _unit(rng, 512)
+    v_neha = _unit(rng, 512)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees(
+        [{"id": 1, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]}]
+    )
+    matcher._track_states[3] = _TrackIdentityState(
+        had_face_mismatch=True,
+        had_face_mismatch_at=100.0,
+        face_mismatch_count=5,
+        face_vetoed_emps={1: 4},
+        last_checked_at=100.0,
+        last_roi_at=100.0,
+        id_reason="face did not match",
+    )
+
+    # Now user registers Neha (Person 3) in Employees -> reload_employees MUST reset unlocked track #3 immediately!
+    matcher.reload_employees(
+        [
+            {"id": 1, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]},
+            {"id": 99, "name": "Neha", "role": "employee", "active": True, "face_embeddings": [v_neha.tolist()]},
+        ]
+    )
+    st3 = matcher._track_states[3]
+    assert st3.had_face_mismatch is False
+    assert st3.face_mismatch_count == 0
+    assert st3.face_vetoed_emps == {}
+    assert st3.last_checked_at == -999.0
+    assert st3.id_reason == ""
+
+
+def test_horizontal_non_overlapping_slice_recovers_standing_mitali_beside_pari(tmp_path):
+    """Standing Mitali (#101) overlapping seated Pari (#5) on the left recovers via clean right striped-sweater slice."""
+    rng = np.random.default_rng(1411)
+    v_mitali = _unit(rng, 512)
+    v_pari = _unit(rng, 512)
+    b_mitali = _unit(rng, BODY_REID_DIM)
+    b_pari = _unit(rng, BODY_REID_DIM)
+    b_mixed = _unit(rng, BODY_REID_DIM)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees(
+        [
+            {"id": 11, "name": "Mitali", "role": "employee", "active": True, "face_embeddings": [v_mitali.tolist()]},
+            {"id": 12, "name": "Pari", "role": "employee", "active": True, "face_embeddings": [v_pari.tolist()]},
+        ]
+    )
+    matcher._face_verified_today.update({11, 12})
+    matcher._profiles[11].body_embeddings = [b_mitali]
+    matcher._profiles[12].body_embeddings = [b_pari]
+
+    raw_o = _unit(rng, BODY_REID_DIM)
+    ortho = raw_o - float(np.dot(b_mitali, raw_o)) * b_mitali
+    ortho = ortho / np.linalg.norm(ortho)
+    b_mitali_slice = 0.80 * b_mitali + 0.60 * ortho
+    b_mitali_slice = b_mitali_slice / np.linalg.norm(b_mitali_slice)
+
+    class _MockReIDSlice:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            # Clean right slice (x1 >= 0.56) sees pure Mitali striped sweater; full overlapping box sees mixed Pari+Mitali!
+            if bbox_norm[0] >= 0.56:
+                return [b_mitali_slice]
+            return [b_mixed]
+
+    class _NoDetSlice:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReIDSlice()
+    matcher._detector = _NoDetSlice()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+
+    matcher._track_states[5] = _TrackIdentityState(
+        locked_emp_id=12, locked_name="Pari", locked_role="employee", locked_conf=0.85,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    out = {}
+    for t_s in (100.0, 100.5, 101.0):
+        out, _ = matcher.identify_tracks(
+            raw_frame_bgr=frame,
+            tracked_norms=[
+                (5, (0.47, 0.32, 0.59, 0.53)),
+                (101, (0.49, 0.39, 0.71, 0.61)),  # overlaps Pari on left, clean right slice [0.58..0.71]!
+            ],
+            now=t_s,
+            enable_body_reid=True,
+            body_reid_threshold=0.62,
+        )
+    assert out.get(101, {}).get("name") == "Mitali", f"Standing Mitali #101 failed horizontal-slice Re-ID: {out}"
+    assert out.get(5, {}).get("name") == "Pari"
+
+
+def test_multi_camera_peer_gallery_sharing_entrance_to_floor(tmp_path):
+    """Same-day face/body gallery learned on Camera 1 (Entrance) transfers in RAM to Camera 2 (Floor) immediately."""
+    rng = np.random.default_rng(1412)
+    v_neha = _unit(rng, 512)
+    v_other = _unit(rng, 512)
+    b_neha = _unit(rng, BODY_REID_DIM)
+    b_other = _unit(rng, BODY_REID_DIM)
+
+    emps = [
+        {"id": 99, "name": "Neha", "role": "employee", "active": True, "face_embeddings": [v_neha.tolist()]},
+        {"id": 98, "name": "Other", "role": "employee", "active": True, "face_embeddings": [v_other.tolist()]},
+    ]
+    cam1_entrance = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    cam2_floor = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    cam1_entrance.reload_employees(emps)
+    cam2_floor.reload_employees(emps)
+
+    # Cam 1 (Entrance) records Neha's clean body vector today
+    cam1_entrance._face_verified_today.add(99)
+    cam1_entrance._record_body_embedding(99, b_neha, view_bucket="front")
+    dirty = cam1_entrance.pop_dirty_daily_caches()
+    assert len(dirty) == 1
+
+    # Cam 2 (Floor) ingests peer cache immediately in RAM -> knows Neha before seeing her face on Floor Cam!
+    merged_n = cam2_floor.ingest_peer_daily_caches(dirty)
+    assert merged_n == 1
+    assert 99 in cam2_floor._face_verified_today
+    assert len(cam2_floor._profiles[99].body_embeddings) == 1
+
+    # Cam 2 also has Other's body profile so multi-gallery margin applies cleanly
+    cam2_floor._profiles[98].body_embeddings = [b_other]
+
+    class _MockReIDFloor:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_neha]
+
+    class _NoDetFloor:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    cam2_floor._body_reid = _MockReIDFloor()
+    cam2_floor._detector = _NoDetFloor()
+    cam2_floor._roi_detector = cam2_floor._detector
+    cam2_floor._recognizer = object()
+    cam2_floor._reid_init_attempted = True
+
+    kp_back = np.zeros((17, 3), dtype=np.float32)
+    kp_back[0] = [0.50, 0.30, 0.04]
+    kp_back[5:7] = [[0.45, 0.40, 0.92], [0.55, 0.40, 0.92]]
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    ids2, _ = cam2_floor.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(77, (0.42, 0.25, 0.58, 0.65))],
+        kps_norms={77: kp_back},
+        now=100.0,
+        enable_body_reid=True,
+    )
+    assert ids2.get(77, {}).get("name") == "Neha", f"Floor camera failed to use Entrance camera shared gallery: {ids2}"
+
+
+def test_gpu_preset_enables_sync_object_detect_while_cpu_stays_async():
+    gpu = AdaptiveModelManager.recommend_preset_for_specs(
+        backend="pytorch_cuda", total_ram_gb=32.0, cpu_logical_cores=16, vram_gb=12.0, available_ram_gb=22.0
+    )
+    cpu = AdaptiveModelManager.recommend_preset_for_specs(
+        backend="openvino", total_ram_gb=16.0, cpu_logical_cores=8, vram_gb=0.0, available_ram_gb=10.5
+    )
+    assert gpu.tier == "high_gpu" and gpu.sync_object_detect is True
+    assert cpu.tier == "balanced" and cpu.sync_object_detect is False

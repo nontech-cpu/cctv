@@ -60,6 +60,7 @@ class HardwareSpecPreset:
     available_ram_gb: float = 12.0
     object_detect_model: str = "rfdetr-small"
     pose_model_name: str = "yolo11n-pose"
+    sync_object_detect: bool = False
 
     @property
     def capture_res_label(self) -> str:
@@ -307,6 +308,7 @@ class AdaptiveModelManager:
             available_ram_gb=round(avail, 1),
             object_detect_model=obj_model,
             pose_model_name=pose_model,
+            sync_object_detect=(tier == "high_gpu"),
         )
 
     def recommend_runtime_preset(self, num_cameras: int = 1) -> HardwareSpecPreset:

@@ -1273,6 +1273,11 @@ class FaceAttendanceMatcher:
             )
 
         with self._lock:
+            prev_base_counts = {eid: len(p.base_embeddings) for eid, p in self._profiles.items()}
+            roster_changed = any(
+                (eid not in prev_base_counts) or (len(p.base_embeddings) != prev_base_counts[eid])
+                for eid, p in new_profiles.items()
+            )
             self._profiles = new_profiles
             for eid in list(self._employee_anchors.keys()):
                 if eid not in new_profiles:
@@ -1284,7 +1289,75 @@ class FaceAttendanceMatcher:
                     prof = new_profiles[st.locked_emp_id]
                     st.locked_name = prof.name
                     st.locked_role = prof.role
+                elif roster_changed and st.locked_emp_id is None:
+                    # Newly enrolled or updated employee photo: clear stale 'face did not match' / veto state
+                    # on unlocked tracks (e.g. Person 3) so they re-evaluate immediately on the very next frame!
+                    st.had_face_mismatch = False
+                    st.face_mismatch_count = 0
+                    st.face_vetoed_emps.clear()
+                    st.last_checked_at = -999.0
+                    st.last_roi_at = -999.0
+                    st.id_reason = ""
         return len(new_profiles)
+
+    def ingest_peer_daily_caches(self, caches: list[dict[str, Any]]) -> int:
+        """Merge freshly learned same-day face/torso/body vectors from a paired camera (e.g. Entrance -> Floor) in RAM."""
+        if not caches:
+            return 0
+        self._rollover_if_new_day()
+        merged_count = 0
+        with self._lock:
+            for item in caches:
+                eid = int(item.get("employee_id", 0))
+                prof = self._profiles.get(eid)
+                if prof is None:
+                    continue
+                prof_dim = prof.centroid.shape[0]
+                base_cent = _normalize_vec(prof.base_embeddings.mean(axis=0))
+                changed = False
+                for raw_df in (item.get("daily_face_embeddings") or []):
+                    arr = np.asarray(raw_df, dtype=np.float32).reshape(-1)
+                    if arr.shape[0] == prof_dim and np.linalg.norm(arr) > 1e-6:
+                        nv = _normalize_vec(arr)
+                        if float(base_cent @ nv) < 0.36:
+                            continue
+                        if len(prof.session_embeddings) < 10 and (
+                            not prof.session_embeddings
+                            or float(np.max(np.stack(prof.session_embeddings, axis=0) @ nv)) < 0.92
+                        ):
+                            prof.session_embeddings.append(nv)
+                            changed = True
+                if changed:
+                    all_vecs = np.vstack([prof.base_embeddings, np.stack(prof.session_embeddings, axis=0)])
+                    prof.embeddings = all_vecs
+                    prof.centroid = _normalize_vec(all_vecs.mean(axis=0))
+                for raw_dt in (item.get("daily_torso_signatures") or []):
+                    arr = np.asarray(raw_dt, dtype=np.float32).reshape(-1)
+                    if arr.shape[0] == 576 and np.linalg.norm(arr) > 1e-6:
+                        nv = _normalize_vec(arr)
+                        if len(prof.torso_signatures) < 6 and (
+                            not prof.torso_signatures
+                            or float(np.max(np.stack(prof.torso_signatures, axis=0) @ nv)) < 0.90
+                        ):
+                            prof.torso_signatures.append(nv)
+                            changed = True
+                for raw_db in (item.get("daily_body_embeddings") or []):
+                    arr = np.asarray(raw_db, dtype=np.float32).reshape(-1)
+                    if arr.shape[0] == BODY_REID_DIM and np.linalg.norm(arr) > 1e-6:
+                        nv = _normalize_vec(arr)
+                        if len(prof.body_view_buckets) != len(prof.body_embeddings):
+                            prof.body_view_buckets = ["front"] * len(prof.body_embeddings)
+                        if len(prof.body_embeddings) < 18 and (
+                            not prof.body_embeddings
+                            or float(np.max(np.stack(prof.body_embeddings, axis=0) @ nv)) < 0.88
+                        ):
+                            prof.body_embeddings.append(nv)
+                            prof.body_view_buckets.append("front")
+                            changed = True
+                if changed:
+                    self._face_verified_today.add(eid)
+                    merged_count += 1
+        return merged_count
 
     def _maybe_adapt_session_gallery(
         self,
@@ -1831,15 +1904,26 @@ class FaceAttendanceMatcher:
                 b_is_side_clean = (tid_b in side_profile_tids or (st_b_ov is not None and st_b_ov.is_steep_side_face)) and (ov_iou < 0.28 and torso_ov < 0.12)
                 a_fg_back = a_is_no_face and (box_a[3] > box_b[3] + 0.035)
                 b_fg_back = b_is_no_face and (box_b[3] > box_a[3] + 0.035)
+                # Horizontal side-by-side non-overlapping slice check (e.g. Mitali standing right of seated Pari):
+                # if >=48% of a person's width sits cleanly outside the neighbor (width >= 0.08), we can extract
+                # pure OSNet from that unoccluded side slice without mixing the neighbor's jacket!
+                bw_a = max(1e-4, box_a[2] - box_a[0])
+                bw_b = max(1e-4, box_b[2] - box_b[0])
+                a_clean_right = max(0.0, box_a[2] - max(box_a[0], box_b[2] - 0.01))
+                a_clean_left = max(0.0, min(box_a[2], box_b[0] + 0.01) - box_a[0])
+                b_clean_right = max(0.0, box_b[2] - max(box_b[0], box_a[2] - 0.01))
+                b_clean_left = max(0.0, min(box_b[2], box_a[0] + 0.01) - box_b[0])
+                a_horiz_slice_ok = (max(a_clean_right, a_clean_left) >= max(0.08, 0.48 * bw_a)) and (ov_iou < 0.45)
+                b_horiz_slice_ok = (max(b_clean_right, b_clean_left) >= max(0.08, 0.48 * bw_b)) and (ov_iou < 0.45)
                 if torso_ov >= 0.12 or (ov_iou >= 0.25):
                     if not a_fg_back:
                         torso_overlapping_tids.add(tid_a)
                     if not b_fg_back:
                         torso_overlapping_tids.add(tid_b)
                 if ov_iou >= 0.14:
-                    if not a_fg_back and not a_is_side_clean and (not a_is_no_face or ov_iou >= 0.34 or torso_ov >= 0.18):
+                    if not a_fg_back and not a_is_side_clean and not a_horiz_slice_ok and (not a_is_no_face or ov_iou >= 0.34 or torso_ov >= 0.18):
                         reid_blocked_tids.add(tid_a)
-                    if not b_fg_back and not b_is_side_clean and (not b_is_no_face or ov_iou >= 0.34 or torso_ov >= 0.18):
+                    if not b_fg_back and not b_is_side_clean and not b_horiz_slice_ok and (not b_is_no_face or ov_iou >= 0.34 or torso_ov >= 0.18):
                         reid_blocked_tids.add(tid_b)
         track_to_face_ctx: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
 
@@ -2690,6 +2774,30 @@ class FaceAttendanceMatcher:
                     clip_y2 = min(clip_y2, max(uy1 + 0.30 * ubh, ob_u[1] + 0.015))
             return (ux1 + 0.08 * ubw, uy1, ux2 - 0.08 * ubw, max(uy1 + 0.25 * ubh, min(uy2, clip_y2)))
 
+        def _unoccluded_horizontal_slice(tid_h: int, b_h: tuple[float, float, float, float]) -> Optional[tuple[float, float, float, float]]:
+            """When standing side-by-side next to a seated coworker (e.g. Mitali beside Pari), trim the overlapping side."""
+            hx1, hy1, hx2, hy2 = b_h
+            hbw = max(0.02, hx2 - hx1)
+            cx1, cx2 = hx1, hx2
+            trimmed = False
+            for otid_h, ob_h in tracked_norms:
+                if otid_h == tid_h:
+                    continue
+                if _bbox_norm_iou(b_h, ob_h) < 0.12:
+                    continue
+                # Neighbor on left -> keep clean right half; neighbor on right -> keep clean left half
+                if (ob_h[0] + ob_h[2]) * 0.5 < (hx1 + hx2) * 0.5:
+                    cand_x1 = max(cx1, ob_h[2] - 0.01)
+                    if (cx2 - cand_x1) >= max(0.06, 0.40 * hbw):
+                        cx1 = cand_x1
+                        trimmed = True
+                else:
+                    cand_x2 = min(cx2, ob_h[0] + 0.01)
+                    if (cand_x2 - cx1) >= max(0.06, 0.40 * hbw):
+                        cx2 = cand_x2
+                        trimmed = True
+            return (cx1, hy1, cx2, hy2) if trimmed and (cx2 - cx1) >= 0.06 else None
+
         # Learn today's clothing/torso & 360 OSNet appearance from ANY biometric face lock (including side-seated/spinning staff!)
         for tid, bbox_norm in tracked_norms:
             st = self._track_states.get(tid)
@@ -2940,14 +3048,18 @@ class FaceAttendanceMatcher:
                         continue
                     if tid in overlapping_tids and tid in torso_boxes and tid not in torso_overlapping_tids:
                         bvecs = self._body_reid.extract_dual(raw_frame_bgr, torso_boxes[tid], kps_norm=None)
+                        track_tsig_reid = _extract_bbox_clothing_sig(raw_frame_bgr, bbox_norm, kps_map.get(tid))
                     elif tid in overlapping_tids:
-                        bvecs = self._body_reid.extract_dual(raw_frame_bgr, _unoccluded_upper_box(tid, bbox_norm), kps_norm=None)
+                        h_slice = _unoccluded_horizontal_slice(tid, bbox_norm)
+                        reid_crop_box = h_slice if h_slice is not None else _unoccluded_upper_box(tid, bbox_norm)
+                        bvecs = self._body_reid.extract_dual(raw_frame_bgr, reid_crop_box, kps_norm=None)
+                        track_tsig_reid = _extract_bbox_clothing_sig(raw_frame_bgr, reid_crop_box, kps_map.get(tid))
                     else:
                         bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
+                        track_tsig_reid = _extract_bbox_clothing_sig(raw_frame_bgr, bbox_norm, kps_map.get(tid))
                     if not bvecs:
                         st.id_reason = "crop too small"
                         continue
-                    track_tsig_reid = _extract_bbox_clothing_sig(raw_frame_bgr, bbox_norm, kps_map.get(tid))
 
                     # Score against ALL face-verified employees (including currently seated ones!) so a single absent
                     # employee NEVER gets a free margin bypass when a different coworker walks in!

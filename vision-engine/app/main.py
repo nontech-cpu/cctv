@@ -37,6 +37,7 @@ from app.furniture_vision import (
     run_yoloe_furniture_boxes,
 )
 from app.hardware_detector import AdaptiveModelManager
+from app.track_identity_store import TrackIdentityStore
 from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds, ZoneConfig
 from app.vlm_activity import (
     DEFAULT_CLIP_FAST_MODEL,
@@ -131,11 +132,7 @@ class VisionEngineService:
         self.streams: dict[int, CameraStream] = {}
         self.analyzers: dict[int, CameraZoneAnalyzer] = {}
         self.face_matchers: dict[int, FaceAttendanceMatcher] = {}
-        self._last_identities: dict[int, dict[int, dict[str, Any]]] = {}
-        self._last_identity_seen_ts: dict[int, dict[int, float]] = {}
-        self._last_id_reasons: dict[int, dict[int, str]] = {}
-        self._last_unknown_clusters: dict[int, dict[int, str]] = {}
-        self._last_face_confirmed_tids: dict[int, set[int]] = {}
+        self.identity_store = TrackIdentityStore(occlusion_hold_seconds=60.0)
         self._face_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="face-rec")
         self._face_futures: dict[int, Future] = {}
         self._object_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="obj-det")
@@ -351,9 +348,7 @@ class VisionEngineService:
                     del self.streams[cid]
                     self.analyzers.pop(cid, None)
                     self.face_matchers.pop(cid, None)
-                    self._last_identities.pop(cid, None)
-                    self._last_identity_seen_ts.pop(cid, None)
-                    self._last_id_reasons.pop(cid, None)
+                    self.identity_store.drop_camera(cid)
 
             # Add or update enabled cameras
             for c in cameras:
@@ -749,6 +744,11 @@ class VisionEngineService:
                     self.model_manager.profile.device == "cpu"
                     and not det_model_key.startswith("rfdetr-")
                 )
+                sync_gpu_det = bool(
+                    self.model_manager.profile.backend == "pytorch_cuda"
+                    and self.model_manager.profile.tier == "high_gpu"
+                )
+                sync_det_mode = sync_cpu_det or sync_gpu_det
                 det_tick = det_tick_count.get(cid, 0)
                 det_tick_count[cid] = det_tick + 1
                 det_interval = max(
@@ -766,7 +766,10 @@ class VisionEngineService:
                         now, grace_seconds=thresholds.vacate_grace_seconds
                     )
                 )
-                if sync_cpu_det:
+                if sync_gpu_det:
+                    # Enterprise GPU mode: run detector synchronously on EVERY frame (0ms frame skew!)
+                    need_det = True
+                elif sync_cpu_det:
                     # Run lightweight YOLO11n synchronously on exact same frame every 2nd tick (~0.5s)
                     need_det = (cid not in last_det_run) or ((det_tick % 2) == 0) or immediate_check
                 else:
@@ -800,7 +803,7 @@ class VisionEngineService:
                         verbose=False,
                     )
 
-                if need_det and (sync_cpu_det or cid not in self._object_futures):
+                if need_det and (sync_det_mode or cid not in self._object_futures):
                     det_model_snap = self.model_manager.detect_model
                     if det_model_snap is not None:
                         det_in = _resize_for_inference(frame, int(thresholds.object_detect_imgsz))
@@ -902,15 +905,17 @@ class VisionEngineService:
                                         up_sc = 2.0 if min(cw_c, ch_c) < 220 else 1.0
                                         wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, True))
                                 else:
-                                    pad_b = max(24.0, 0.16 * max(bw_px, bh_px))
-                                    cx0 = max(0, int(bx0_p - pad_b))
-                                    cy0 = max(0, int(by0_p - pad_b))
-                                    cx1 = min(raw_w_f, int(bx1_p + pad_b))
-                                    cy1 = min(raw_h_f, int(by1_p + pad_b * 0.6))
+                                    # Pose-less seated desk worker (e.g. Person 3 / Pari when nano-pose drops wrists):
+                                    # zoom directly into chest-to-lap hand zone (1:1 pixels) instead of padded full body!
+                                    cx0 = max(0, int(bx0_p - 0.06 * bw_px))
+                                    cy0 = max(0, int(by0_p + 0.22 * bh_px))
+                                    cx1 = min(raw_w_f, int(bx1_p + 0.06 * bw_px))
+                                    cy1 = min(raw_h_f, int(by1_p + 0.08 * bh_px))
                                     cw_c, ch_c = cx1 - cx0, cy1 - cy0
                                     if cw_c >= 40 and ch_c >= 40:
                                         up_sc = 2.0 if min(cw_c, ch_c) < 220 else 1.0
-                                        wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, False))
+                                        is_rr_laptop = bool(op_p.get("laptop_attached", False)) and ((det_tick + ptid_m) % 2 == 0)
+                                        wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, is_rr_laptop))
                         raw_crops_data = []
                         for (cx0, cy0, cx1, cy1, up_sc, is_prio) in wrist_crops_spec:
                             c_raw = frame[cy0:cy1, cx0:cx1]
@@ -1063,7 +1068,7 @@ class VisionEngineService:
                                 (time.perf_counter() - tobj0) * 1000.0,
                             )
 
-                        if sync_cpu_det:
+                        if sync_det_mode:
                             det_res, det_frame_shape, extra_wrist_phones, obj_ms = _run_obj_job()
                             self._ema_obj_ms = obj_ms if self._ema_obj_ms == 0.0 else (0.75 * self._ema_obj_ms + 0.25 * obj_ms)
                         else:
@@ -1348,8 +1353,8 @@ class VisionEngineService:
                 with self._config_lock:
                     analyzer = self.analyzers.get(cid)
                     face_matcher = self.face_matchers.get(cid)
-                    prev_identities = self._last_identities.get(cid)
                     prev_vlm_acts = dict(self._last_vlm_activities.get(cid) or {})
+                prev_identities = self.identity_store.get_identities(cid)
                 if analyzer is None:
                     continue
                 # Harvest completed async VLM activity verdict before process_frame (zero FPS stall!)
@@ -1388,7 +1393,7 @@ class VisionEngineService:
                     vlm_activities=prev_vlm_acts,
                     frame_bgr=inf_frame,
                     vlm_avg_infer_seconds=self._ema_vlm_s,
-                    face_confirmed_tids=self._last_face_confirmed_tids.get(cid),
+                    face_confirmed_tids=self.identity_store.get_face_confirmed_tids(cid),
                 )
                 # Transparent activity-flip audit log for fast field debugging
                 for op_log in analyzer.last_overlay_persons:
@@ -1567,50 +1572,30 @@ class VisionEngineService:
                         attendance_observations = f_att_obs
                         if f_dirty:
                             self._sync_daily_caches_async(f_dirty)
-                        with self._config_lock:
-                            merged_ids = dict(self._last_identities.get(cid) or {})
-                            # ONLY drop tracks that face_attendance explicitly unlocked on verified mismatch —
-                            # never let a stale async job silently wipe a carried-over / newly locked employee name!
-                            for ctid in f_cleared_tids:
-                                if ctid not in f_identities:
-                                    removed_id = merged_ids.pop(ctid, None)
-                                    if removed_id and removed_id.get("employee_id") is not None:
-                                        r_eid = int(removed_id["employee_id"])
-                                        prev_rec = analyzer._recent_verified_identities.get(r_eid)
-                                        if prev_rec is not None and int(prev_rec.get("tid", -1)) == int(ctid):
-                                            analyzer._recent_verified_identities.pop(r_eid, None)
-                            for k_id, v_id in f_identities.items():
-                                new_emp = v_id.get("employee_id")
-                                if new_emp is not None:
-                                    for prev_k in [
-                                        pk
-                                        for pk, pv in list(merged_ids.items())
-                                        if pk != k_id and pv.get("employee_id") == new_emp
-                                    ]:
-                                        merged_ids.pop(prev_k, None)
-                                merged_ids[k_id] = v_id
-                            active_now_tids = {int(p["tid"]) for p in analyzer.last_overlay_persons}
-                            seen_ts_map = self._last_identity_seen_ts.setdefault(cid, {})
-                            for a_tid in active_now_tids:
-                                seen_ts_map[a_tid] = now_proc
-                            for k_id in f_identities.keys():
-                                seen_ts_map[int(k_id)] = now_proc
-                            for ctid in f_cleared_tids:
-                                if ctid not in f_identities:
-                                    seen_ts_map.pop(int(ctid), None)
-                            # Retain temporarily occluded track identities for up to 60s (matching BoT-SORT buffer)
-                            # so leaning behind a coworker for 1-5s NEVER flashes 'Person 8' on return!
-                            merged_ids = {
-                                k_m: v_m
-                                for k_m, v_m in merged_ids.items()
-                                if (k_m in active_now_tids) or ((now_proc - seen_ts_map.get(k_m, 0.0)) <= 60.0)
-                            }
-                            for old_st in [k for k, ts_v in list(seen_ts_map.items()) if (now_proc - ts_v) > 65.0]:
-                                seen_ts_map.pop(old_st, None)
-                            self._last_identities[cid] = merged_ids
-                            self._last_id_reasons[cid] = dict(f_reasons or {})
-                            self._last_unknown_clusters[cid] = dict(f_unk_clusters or {})
-                            self._last_face_confirmed_tids[cid] = set(f_face_ok or ())
+                            # Multi-Camera Gallery Sharing: push freshly learned same-day face/body embeddings
+                            # to all paired peer cameras (e.g. Entrance Eye-Level Cam -> Overhead Floor Cam) in RAM!
+                            with self._config_lock:
+                                peer_matchers = [fm_p for pcid, fm_p in self.face_matchers.items() if pcid != cid]
+                            for peer_fm in peer_matchers:
+                                try:
+                                    peer_fm.ingest_peer_daily_caches(f_dirty)
+                                except Exception:
+                                    pass
+                        active_now_tids = {int(p["tid"]) for p in analyzer.last_overlay_persons}
+                        merged_ids, cleared_pairs = self.identity_store.apply_face_cycle(
+                            camera_id=cid,
+                            new_identities=f_identities,
+                            cleared_tids=set(f_cleared_tids or ()),
+                            active_now_tids=active_now_tids,
+                            now=now_proc,
+                            id_reasons=f_reasons,
+                            unknown_clusters=f_unk_clusters,
+                            face_confirmed_tids=f_face_ok,
+                        )
+                        for ctid_c, r_eid_c in cleared_pairs:
+                            prev_rec = analyzer._recent_verified_identities.get(r_eid_c)
+                            if prev_rec is not None and int(prev_rec.get("tid", -1)) == ctid_c:
+                                analyzer._recent_verified_identities.pop(r_eid_c, None)
                         for p in analyzer.last_overlay_persons:
                             ptid = int(p["tid"])
                             if ptid in merged_ids:
@@ -2104,22 +2089,26 @@ class VisionEngineService:
                                         time.monotonic(),
                                     )
                                     if assigned is not None:
-                                        with self._config_lock:
-                                            cur_ids = dict(self._last_identities.get(a_cam_id) or {})
-                                            for pk in [
-                                                k for k, v in list(cur_ids.items())
-                                                if k != a_track_id and v.get("employee_id") == a_emp_id
-                                            ]:
-                                                cur_ids.pop(pk, None)
-                                            cur_ids[a_track_id] = {
-                                                "employee_id": assigned["employee_id"],
-                                                "name": assigned["name"],
-                                                "role": assigned["role"],
-                                                "confidence": assigned["confidence"],
-                                            }
-                                            self._last_identities[a_cam_id] = cur_ids
-                                            if a_cam_id in self._last_id_reasons:
-                                                self._last_id_reasons[a_cam_id].pop(a_track_id, None)
+                                        self.identity_store.manual_assign(
+                                            camera_id=a_cam_id,
+                                            track_id=a_track_id,
+                                            employee_id=assigned["employee_id"],
+                                            name=assigned["name"],
+                                            role=assigned["role"],
+                                            confidence=assigned["confidence"],
+                                            now=time.monotonic(),
+                                        )
+                                        # Share newly linked body/torso vectors immediately to all peer cameras!
+                                        manual_dirty = a_matcher.pop_dirty_daily_caches()
+                                        if manual_dirty:
+                                            self._sync_daily_caches_async(manual_dirty)
+                                            with self._config_lock:
+                                                peer_ms = [fm_p for pcid, fm_p in self.face_matchers.items() if pcid != a_cam_id]
+                                            for pfm in peer_ms:
+                                                try:
+                                                    pfm.ingest_peer_daily_caches(manual_dirty)
+                                                except Exception:
+                                                    pass
                                         if a_analyzer is not None:
                                             for p_item in a_analyzer.last_overlay_persons:
                                                 if int(p_item["tid"]) == a_track_id:
