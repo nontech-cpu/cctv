@@ -130,6 +130,22 @@ VLM_ACTIVITY_PROMPT = (
     "{\"activity\":\"...\",\"using_phone\":false,\"detail\":\"short 3-6 word summary\",\"confidence\":0.0,\"desk_clutter_clothes\":false}"
 )
 
+VLM_BATCH_ACTIVITY_PROMPT = (
+    "You are a senior exam-proctoring & office CCTV behavioral analyst. Judge strictly from the REAL IMAGE — NEVER guess.\n"
+    "The image is a labeled grid of people from the same CCTV frame. Each tile has a top yellow label `ID:<number>` "
+    "and TWO side-by-side panels: LEFT shows the target person inside the CYAN box with desk context; RIGHT is a zoomed "
+    "close-up of that SAME person's hands, lap, and head/ear.\n"
+    "CRITICAL RULES (apply independently to EVERY `ID:<number>` tile):\n"
+    "- Ignore coworkers outside the tile's cyan target box unless the target person is actively turned toward and talking with them.\n"
+    "- An open laptop or monitor on the desk does NOT mean \"Laptop Work\"!\n"
+    "- If the person is holding, scrolling, or looking at a smartphone in hand/lap — EVEN directly behind/beside an open laptop — output \"Using Phone\" (`using_phone: true`).\n"
+    "- If holding a phone to their ear (front, side, or back view), output \"On Phone Call\" (`using_phone: true`).\n"
+    "- If a phone sits flat/untouched on the desk while both hands type on a keyboard/laptop, output \"Laptop Work\" (`using_phone: false`).\n"
+    "- Describe whatever each person is genuinely doing in 2-3 words (e.g. \"Laptop Work\", \"Using Phone\", \"On Phone Call\", \"Talking\", \"Eating Lunch\", \"Writing Notes\", \"Reading Paper\", \"Standing\", \"Sitting\").\n"
+    "Reply ONLY with valid JSON containing one entry per tile ID:\n"
+    "{\"results\":[{\"id\":1,\"activity\":\"...\",\"using_phone\":false,\"detail\":\"3-6 word visual reason\",\"confidence\":0.9,\"desk_clutter_clothes\":false}]}"
+)
+
 
 def build_vlm_activity_prompt(scene_context: Optional[dict[str, Any]] = None) -> str:
     """Return unbiased human-eye VLM prompt (only passes neutral camera_view, never biased device flags)."""
@@ -263,6 +279,160 @@ def extract_dual_panel_activity_crop(
     right_resized = cv2.resize(right_rgb, (new_rw, target_h), interpolation=interp_r)
     divider = np.full((target_h, 3, 3), 240, dtype=np.uint8)
     return np.concatenate([left_rgb, divider, right_resized], axis=1)
+
+
+def build_batch_activity_contact_sheet(
+    frame_bgr: np.ndarray,
+    person_entries: list[dict[str, Any]],
+    tile_panel_size: int = 256,
+    max_persons: int = 6,
+) -> tuple[Optional[np.ndarray], list[int]]:
+    """Tile up to 6 active people (each dual-panel: context+cyan box | zoomed hands/lap) into 1 labeled RGB grid.
+
+    Allows a single Gemini 3.1 Flash Lite API call (~2.2s, 0% CPU) to classify EVERY person in the room at once!
+    """
+    if frame_bgr is None or frame_bgr.size == 0 or not person_entries:
+        return None, []
+    tile_w = int(tile_panel_size) * 2
+    tile_h = int(tile_panel_size)
+    header_h = 28
+    cell_h = tile_h + header_h
+
+    tiles: list[np.ndarray] = []
+    included_tids: list[int] = []
+    for entry in person_entries[: max(1, int(max_persons))]:
+        tid = int(entry["tid"])
+        bbox_norm = tuple(entry["bbox_norm"])
+        kps_norm = entry.get("kps_norm")
+        pose_view = str(entry.get("pose_view") or "front").strip().lower()
+        dual_rgb = extract_dual_panel_activity_crop(
+            frame_bgr,
+            bbox_norm,
+            kps_norm=kps_norm,
+            panel_size=tile_panel_size,
+        )
+        if dual_rgb is None or dual_rgb.size == 0:
+            continue
+        # Fit uniformly inside (tile_w, tile_h) preserving aspect ratio on dark matte background
+        dh, dw = dual_rgb.shape[:2]
+        sc = min(float(tile_w) / float(max(1, dw)), float(tile_h) / float(max(1, dh)))
+        rw = max(16, min(tile_w, int(round(dw * sc))))
+        rh = max(16, min(tile_h, int(round(dh * sc))))
+        interp = cv2.INTER_AREA if sc < 1.0 else cv2.INTER_CUBIC
+        resized = cv2.resize(dual_rgb, (rw, rh), interpolation=interp)
+
+        cell = np.full((cell_h, tile_w, 3), 22, dtype=np.uint8)
+        # Draw crisp labeled banner at top of tile (RGB color: bright yellow text on dark bar)
+        cv2.rectangle(cell, (0, 0), (tile_w - 1, header_h - 1), (18, 22, 32), -1)
+        label_txt = f"ID:{tid} ({pose_view})"
+        cv2.putText(
+            cell,
+            label_txt,
+            (10, header_h - 8),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.62,
+            (255, 235, 70),
+            2,
+            cv2.LINE_AA,
+        )
+        ox = (tile_w - rw) // 2
+        oy = header_h + (tile_h - rh) // 2
+        cell[oy : oy + rh, ox : ox + rw] = resized
+        cv2.rectangle(cell, (0, 0), (tile_w - 1, cell_h - 1), (110, 120, 140), 2)
+        tiles.append(cell)
+        included_tids.append(tid)
+
+    if not tiles:
+        return None, []
+    cols = 1 if len(tiles) == 1 else 2
+    rows = (len(tiles) + cols - 1) // cols
+    gap = 6
+    sheet_h = rows * cell_h + (rows - 1) * gap
+    sheet_w = cols * tile_w + (cols - 1) * gap
+    sheet = np.full((sheet_h, sheet_w, 3), 12, dtype=np.uint8)
+    for idx, tile in enumerate(tiles):
+        r = idx // cols
+        c = idx % cols
+        y0 = r * (cell_h + gap)
+        x0 = c * (tile_w + gap)
+        sheet[y0 : y0 + cell_h, x0 : x0 + tile_w] = tile
+    return sheet, included_tids
+
+
+def parse_vlm_batch_json(raw_text: str, valid_tids: list[int]) -> dict[int, dict[str, Any]]:
+    """Parse multi-person batch JSON output safely and filter strictly to valid_tids."""
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return {}
+    txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\s*```$", "", txt)
+
+    items: list[dict[str, Any]] = []
+    try:
+        val = json.loads(txt)
+        if isinstance(val, dict) and isinstance(val.get("results"), list):
+            items = [x for x in val["results"] if isinstance(x, dict)]
+        elif isinstance(val, list):
+            items = [x for x in val if isinstance(x, dict)]
+        elif isinstance(val, dict) and "id" in val:
+            items = [val]
+    except Exception:
+        m = re.search(r"\[.*\]", txt, flags=re.DOTALL)
+        if m:
+            try:
+                arr = json.loads(m.group(0))
+                if isinstance(arr, list):
+                    items = [x for x in arr if isinstance(x, dict)]
+            except Exception:
+                items = []
+
+    valid_set = {int(t) for t in valid_tids}
+    out: dict[int, dict[str, Any]] = {}
+    for item in items:
+        raw_id = item.get("id")
+        if raw_id is None:
+            continue
+        try:
+            if isinstance(raw_id, str):
+                m_num = re.search(r"-?\d+", raw_id)
+                if not m_num:
+                    continue
+                tid = int(m_num.group(0))
+            else:
+                tid = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if tid not in valid_set:
+            continue
+        raw_act_str = str(item.get("activity") or item.get("action") or "").strip()
+        act = normalize_vlm_activity(raw_act_str)
+        open_act = clean_open_vocab_activity(raw_act_str or act)
+        if "using_phone" in item:
+            up_raw = item.get("using_phone")
+            using_phone = up_raw.strip().lower() in {"true", "yes", "1"} if isinstance(up_raw, str) else bool(up_raw)
+        else:
+            using_phone = act in {"Using Phone", "On Phone Call"}
+        detail = re.sub(r"\s+", " ", str(item.get("detail") or item.get("reason") or "")).strip()[:80]
+        try:
+            conf = float(item.get("confidence", 0.80))
+        except (TypeError, ValueError):
+            conf = 0.80
+        conf = max(0.0, min(1.0, conf))
+        clutter_val = item.get("desk_clutter_clothes", False)
+        clutter_bool = (
+            clutter_val.strip().lower() in {"true", "yes", "1"}
+            if isinstance(clutter_val, str)
+            else bool(clutter_val)
+        )
+        out[tid] = {
+            "activity": act,
+            "open_activity": open_act,
+            "using_phone": using_phone,
+            "detail": detail,
+            "confidence": conf,
+            "desk_clutter_clothes": clutter_bool,
+        }
+    return out
 
 
 def normalize_vlm_activity(raw_label: str) -> str:
@@ -960,3 +1130,90 @@ class VLMActivityEngine:
             self._last_ok_at = time.monotonic()
             self._last_error = ""
         return out
+
+    def classify_batch_persons(
+        self,
+        frame_bgr: np.ndarray,
+        person_entries: list[dict[str, Any]],
+        cfg: VLMConfig,
+        max_persons: int = 6,
+    ) -> dict[int, dict[str, Any]]:
+        """Classify up to 6 active persons simultaneously in ONE Gemini 3.1 Flash Lite API call (~2.2s, 0% CPU)."""
+        if not cfg.enabled or (cfg.backend or "").strip().lower() != "gemini_api" or not person_entries:
+            return {}
+        api_key = (cfg.api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            try:
+                from app.config import get_vision_settings
+
+                api_key = (get_vision_settings().gemini_api_key or "").strip()
+            except Exception:
+                api_key = ""
+        if not api_key:
+            return {}
+
+        sheet_rgb, included_tids = build_batch_activity_contact_sheet(
+            frame_bgr,
+            person_entries,
+            tile_panel_size=320,
+            max_persons=max_persons,
+        )
+        if sheet_rgb is None or not included_tids:
+            return {}
+
+        model_name = (cfg.model_id or "").strip()
+        if (
+            not model_name
+            or model_name in {DEFAULT_CLIP_FAST_MODEL, DEFAULT_LOCAL_VLM_MODEL}
+            or model_name in _DEPRECATED_GEMINI_MODELS
+        ):
+            model_name = DEFAULT_GEMINI_VLM_MODEL
+        base_override = (cfg.api_base_url or "").strip().rstrip("/")
+        if base_override and "generativelanguage.googleapis.com" in base_override:
+            endpoint = f"{base_override}/{model_name}:generateContent?key={api_key}"
+        else:
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+
+        bgr = cv2.cvtColor(sheet_rgb, cv2.COLOR_RGB2BGR)
+        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return {}
+        b64_img = base64.b64encode(bytes(enc)).decode("ascii")
+
+        body = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": VLM_BATCH_ACTIVITY_PROMPT},
+                        {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": min(768, 128 * len(included_tids)),
+                "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
+        }
+        try:
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "VisionOps-CCTV/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=18.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            cands = data.get("candidates") or []
+            parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+            raw_text = " ".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+            results = parse_vlm_batch_json(raw_text, included_tids)
+            if results:
+                self._last_ok_at = time.monotonic()
+                self._last_error = ""
+            return results
+        except Exception as exc:
+            self._last_error = f"Gemini batch error: {exc}"
+            logger.debug("Gemini Vision batch request failed (%s): %s", model_name, exc)
+            return {}

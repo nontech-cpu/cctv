@@ -280,34 +280,42 @@ class VisionEngineService:
         ):
             self._auto_preset_pushed_sig = (hw_preset.tier, enabled_cams_count)
             self._last_auto_preset_push = now_m
-            # Override thresholds locally immediately & persist to backend settings without ping-pong
+            # Override compute thresholds locally immediately & persist to backend settings without ping-pong.
+            # CRITICAL: Never let hardware auto-tune overwrite Gemini / OpenAI / Local Qwen / explicit Off VLM!
+            cur_vlm_b = str(new_thresholds.vlm_backend or "").strip().lower()
+            preserve_vlm = cur_vlm_b in {"gemini_api", "openai_compatible", "openvino_local", "off"} or bool(
+                (new_thresholds.vlm_api_key or "").strip()
+            )
             new_thresholds.target_fps = hw_preset.target_fps
             new_thresholds.inference_imgsz = hw_preset.inference_imgsz
             new_thresholds.object_detect_model = hw_preset.object_detect_model
             new_thresholds.object_detect_imgsz = hw_preset.object_detect_imgsz
             new_thresholds.pose_model_name = hw_preset.pose_model_name
-            new_thresholds.vlm_backend = hw_preset.vlm_backend
-            new_thresholds.enable_vlm_activity = hw_preset.enable_vlm_activity
-            new_thresholds.vlm_interval_seconds = hw_preset.vlm_interval_seconds
+            if not preserve_vlm:
+                new_thresholds.vlm_backend = hw_preset.vlm_backend
+                new_thresholds.enable_vlm_activity = hw_preset.enable_vlm_activity
+                new_thresholds.vlm_interval_seconds = hw_preset.vlm_interval_seconds
             new_thresholds.max_stream_width = hw_preset.stream_max_width
             new_thresholds.live_stream_jpeg_quality = hw_preset.jpeg_quality
+            preset_payload: dict[str, Any] = {
+                "hardware_tier": hw_preset.tier,
+                "target_fps": hw_preset.target_fps,
+                "inference_imgsz": hw_preset.inference_imgsz,
+                "object_detect_model": hw_preset.object_detect_model,
+                "object_detect_imgsz": hw_preset.object_detect_imgsz,
+                "pose_model_name": hw_preset.pose_model_name,
+                "max_stream_width": hw_preset.stream_max_width,
+                "live_stream_jpeg_quality": hw_preset.jpeg_quality,
+            }
+            if not preserve_vlm:
+                preset_payload["vlm_backend"] = hw_preset.vlm_backend
+                preset_payload["enable_vlm_activity"] = hw_preset.enable_vlm_activity
+                preset_payload["vlm_interval_seconds"] = hw_preset.vlm_interval_seconds
             try:
                 requests.post(
                     f"{self.cfg.backend_url.rstrip('/')}/api/hardware/apply-preset",
                     headers=self.headers,
-                    json={
-                        "hardware_tier": hw_preset.tier,
-                        "target_fps": hw_preset.target_fps,
-                        "inference_imgsz": hw_preset.inference_imgsz,
-                        "object_detect_model": hw_preset.object_detect_model,
-                        "object_detect_imgsz": hw_preset.object_detect_imgsz,
-                        "pose_model_name": hw_preset.pose_model_name,
-                        "vlm_backend": hw_preset.vlm_backend,
-                        "enable_vlm_activity": hw_preset.enable_vlm_activity,
-                        "vlm_interval_seconds": hw_preset.vlm_interval_seconds,
-                        "max_stream_width": hw_preset.stream_max_width,
-                        "live_stream_jpeg_quality": hw_preset.jpeg_quality,
-                    },
+                    json=preset_payload,
                     timeout=3.0,
                 )
             except Exception as push_exc:
@@ -741,12 +749,12 @@ class VisionEngineService:
                     analyzer = self.analyzers.get(cid)
                 det_model_key = str(thresholds.object_detect_model or "yolo11n").strip().lower()
                 sync_cpu_det = bool(
-                    self.model_manager.profile.device == "cpu"
+                    self.model_manager.profile.backend in {"openvino", "pytorch_cpu"}
                     and not det_model_key.startswith("rfdetr-")
                 )
                 sync_gpu_det = bool(
-                    self.model_manager.profile.backend == "pytorch_cuda"
-                    and self.model_manager.profile.tier == "high_gpu"
+                    (self.model_manager.profile.backend == "pytorch_cuda" and self.model_manager.profile.tier == "high_gpu")
+                    or self.model_manager.profile.backend == "openvino_igpu"
                 )
                 sync_det_mode = sync_cpu_det or sync_gpu_det
                 det_tick = det_tick_count.get(cid, 0)
@@ -758,7 +766,7 @@ class VisionEngineService:
                         float(thresholds.dishware_interval_seconds),
                     ),
                 )
-                if det_model_key.startswith("rfdetr-") and self.model_manager.profile.device == "cpu":
+                if det_model_key.startswith("rfdetr-") and self.model_manager.profile.backend in {"openvino", "pytorch_cpu"}:
                     det_interval = max(1.5, det_interval)
                 immediate_check = bool(
                     analyzer is not None
@@ -766,11 +774,11 @@ class VisionEngineService:
                         now, grace_seconds=thresholds.vacate_grace_seconds
                     )
                 )
-                if sync_gpu_det:
-                    # Enterprise GPU mode: run detector synchronously on EVERY frame (0ms frame skew!)
+                if sync_gpu_det and self.model_manager.profile.backend == "pytorch_cuda":
+                    # Dedicated NVIDIA CUDA mode: run detector synchronously on EVERY frame (0ms frame skew!)
                     need_det = True
-                elif sync_cpu_det:
-                    # Run lightweight YOLO11n synchronously on exact same frame every 2nd tick (~0.5s)
+                elif sync_gpu_det or sync_cpu_det:
+                    # Intel Iris Xe iGPU / CPU sync mode: run detector synchronously on exact same frame every 2nd tick (~0.25s on iGPU -> 7-8 FPS!)
                     need_det = (cid not in last_det_run) or ((det_tick % 2) == 0) or immediate_check
                 else:
                     need_det = (
@@ -793,15 +801,32 @@ class VisionEngineService:
                         logger.debug("Async object detection failed for cam %d: %s", cid, exc)
 
                 t0 = time.perf_counter()
+                pose_dev = getattr(self.model_manager.profile, "infer_device", self.model_manager.profile.device)
                 with self._infer_lock:
-                    pose_results = self.model_manager.pose_model.predict(
-                        inf_frame,
-                        imgsz=thresholds.inference_imgsz,
-                        conf=thresholds.pose_confidence,
-                        device=self.model_manager.profile.device,
-                        half=self.model_manager.profile.use_fp16,
-                        verbose=False,
-                    )
+                    try:
+                        pose_results = self.model_manager.pose_model.predict(
+                            inf_frame,
+                            imgsz=thresholds.inference_imgsz,
+                            conf=thresholds.pose_confidence,
+                            device=pose_dev,
+                            half=self.model_manager.profile.use_fp16,
+                            verbose=False,
+                        )
+                    except Exception as pose_exc:
+                        if str(pose_dev).startswith("intel:"):
+                            logger.warning("Intel iGPU pose predict failed (%s); falling back to CPU", pose_exc)
+                            self.model_manager.profile.infer_device = "cpu"
+                            self.model_manager.profile.backend = "openvino"
+                            pose_results = self.model_manager.pose_model.predict(
+                                inf_frame,
+                                imgsz=thresholds.inference_imgsz,
+                                conf=thresholds.pose_confidence,
+                                device="cpu",
+                                half=False,
+                                verbose=False,
+                            )
+                        else:
+                            raise
 
                 if need_det and (sync_det_mode or cid not in self._object_futures):
                     det_model_snap = self.model_manager.detect_model
@@ -814,7 +839,7 @@ class VisionEngineService:
                             float(thresholds.object_confidence),
                             0.28,
                         )
-                        dev_snap = self.model_manager.profile.device
+                        dev_snap = getattr(self.model_manager.profile, "infer_device", self.model_manager.profile.device)
                         half_snap = self.model_manager.profile.use_fp16
                         # Priority-ordered + 160x90 motion-gated wrist-ROI crop spec (saves ~40-60% CPU!)
                         wrist_crops_spec: list[tuple[int, int, int, int, float]] = []
@@ -1177,7 +1202,7 @@ class VisionEngineService:
                                 in_crop,
                                 imgsz=crop_imgsz,
                                 conf=conf,
-                                device=self.model_manager.profile.device,
+                                device=getattr(self.model_manager.profile, "infer_device", self.model_manager.profile.device),
                                 half=self.model_manager.profile.use_fp16,
                                 verbose=False,
                             )
@@ -1328,7 +1353,7 @@ class VisionEngineService:
                                 imgsz=320,
                                 conf=max(0.24, float(thresholds.phone_confidence)),
                                 classes=[67],
-                                device=self.model_manager.profile.device,
+                                device=getattr(self.model_manager.profile, "infer_device", self.model_manager.profile.device),
                                 half=self.model_manager.profile.use_fp16,
                                 verbose=False,
                             )
@@ -1357,19 +1382,22 @@ class VisionEngineService:
                 prev_identities = self.identity_store.get_identities(cid)
                 if analyzer is None:
                     continue
-                # Harvest completed async VLM activity verdict before process_frame (zero FPS stall!)
+                # Harvest completed async VLM activity verdict(s) before process_frame (zero FPS stall!)
                 pending_vlm = self._vlm_futures.get(cid)
                 if pending_vlm is not None and pending_vlm.done():
                     self._vlm_futures.pop(cid, None)
                     try:
-                        v_tid, v_res, v_ts, v_dur_s = pending_vlm.result()
+                        v_map, v_ts, v_dur_s = pending_vlm.result()
                         if v_dur_s > 0.0:
                             self._ema_vlm_s = v_dur_s if self._ema_vlm_s == 0.0 else (0.7 * self._ema_vlm_s + 0.3 * v_dur_s)
-                        if v_res is not None:
-                            v_entry = dict(v_res)
-                            v_entry["updated_at"] = v_ts
-                            prev_vlm_acts[v_tid] = v_entry
-                            self._last_vlm_activities.setdefault(cid, {})[v_tid] = v_entry
+                        if isinstance(v_map, dict):
+                            cam_store = self._last_vlm_activities.setdefault(cid, {})
+                            for v_tid_k, v_res_k in v_map.items():
+                                if v_res_k is not None:
+                                    v_entry = dict(v_res_k)
+                                    v_entry["updated_at"] = v_ts
+                                    prev_vlm_acts[int(v_tid_k)] = v_entry
+                                    cam_store[int(v_tid_k)] = v_entry
                     except Exception as v_exc:
                         logger.debug("Async VLM job failed for cam %d: %s", cid, v_exc)
 
@@ -1434,12 +1462,80 @@ class VisionEngineService:
                         for old_t in [k for k in list(cam_vlm_cache.keys()) if k not in active_p_tids]:
                             cam_vlm_cache.pop(old_t, None)
 
-                    due_candidates = []
                     vlm_backend_low = str(thresholds.vlm_backend or "clip_fast").strip().lower()
                     is_clip_fast_mode = vlm_backend_low == "clip_fast"
                     is_open_vocab_mode = vlm_backend_low in OPEN_VOCAB_VLM_BACKENDS
-                    steady_api_cd = max(vlm_cd, 8.0) if vlm_backend_low in {"gemini_api", "openai_compatible"} else vlm_cd
-                    for p in analyzer.last_overlay_persons:
+
+                    # Fast Multi-Person Batch Tiling for Gemini 3.1 Flash Lite:
+                    # Classifies up to 6 active staff in ONE ~2.2s API call every ~3.5-4.0s (5x fewer API calls!)
+                    batch_dispatched = False
+                    if vlm_backend_low == "gemini_api" and len(analyzer.last_overlay_persons) >= 2:
+                        batch_cd = max(3.5, vlm_cd)
+                        batch_rows = []
+                        any_batch_due = False
+                        for p in analyzer.last_overlay_persons:
+                            p_tid = int(p["tid"])
+                            last_ts = cam_checked.get(p_tid, 0.0)
+                            p_view = str(p.get("pose_view") or "front")
+                            p_sig = (p_view, bool(p.get("phone_scan_priority", False)), bool(p.get("on_phone", False)))
+                            state_changed = self._vlm_last_state_sig.get((cid, p_tid)) != p_sig
+                            if (now_proc - last_ts) >= batch_cd or (state_changed and (now_proc - last_ts) >= 2.0):
+                                any_batch_due = True
+                            prio = 0 if (bool(p.get("phone_scan_priority", False)) or state_changed) else (
+                                1 if bool(p.get("on_phone", False)) else 2
+                            )
+                            batch_rows.append((prio, last_ts, p_tid, p, p_sig))
+                        if any_batch_due and batch_rows:
+                            batch_rows.sort(key=lambda item: (item[0], item[1]))
+                            chosen_batch = batch_rows[:6]
+                            batch_entries = [
+                                {
+                                    "tid": p_tid,
+                                    "bbox_norm": tuple(p["bbox_norm"]),
+                                    "kps_norm": p.get("kps_norm"),
+                                    "pose_view": str(p.get("pose_view") or "front"),
+                                }
+                                for _, _, p_tid, p, _ in chosen_batch
+                            ]
+                            for _, _, p_tid, _, p_sig in chosen_batch:
+                                cam_checked[p_tid] = now_proc
+                                self._vlm_last_state_sig[(cid, p_tid)] = p_sig
+                            frame_snap_b = frame.copy()
+                            vlm_cfg_b = VLMConfig(
+                                enabled=bool(thresholds.enable_vlm_activity),
+                                backend="gemini_api",
+                                model_id=str(thresholds.vlm_model_id or DEFAULT_CLIP_FAST_MODEL),
+                                api_base_url=str(thresholds.vlm_api_base_url or ""),
+                                api_key=str(thresholds.vlm_api_key or ""),
+                                interval_seconds=float(thresholds.vlm_interval_seconds),
+                                ttl_seconds=float(thresholds.vlm_ttl_seconds),
+                                min_confidence=float(thresholds.vlm_min_confidence),
+                            )
+
+                            def _run_vlm_batch_job(
+                                eng=self.vlm_engine,
+                                fr_b=frame_snap_b,
+                                ents_b=batch_entries,
+                                vc_b=vlm_cfg_b,
+                                cam_id_v=cid,
+                            ) -> tuple[dict[int, dict[str, Any]], float, float]:
+                                tv0 = time.perf_counter()
+                                res_map = eng.classify_batch_persons(fr_b, ents_b, vc_b, max_persons=6)
+                                v_dur = time.perf_counter() - tv0
+                                if res_map:
+                                    summary_txt = ", ".join(
+                                        f"tid={k}:{v.get('open_activity') or v.get('activity')}({float(v.get('confidence', 0.0)):.2f})"
+                                        for k, v in res_map.items()
+                                    )
+                                    logger.info("VLM-BATCH cam=%d [%s] (%.2fs)", cam_id_v, summary_txt, v_dur)
+                                return res_map, time.monotonic(), v_dur
+
+                            self._vlm_futures[cid] = self._vlm_executor.submit(_run_vlm_batch_job)
+                            batch_dispatched = True
+
+                    due_candidates = []
+                    steady_api_cd = max(vlm_cd, 6.0) if vlm_backend_low in {"gemini_api", "openai_compatible"} else vlm_cd
+                    for p in ([] if batch_dispatched else analyzer.last_overlay_persons):
                         p_tid = int(p["tid"])
                         last_ts = cam_checked.get(p_tid, 0.0)
                         p_view = str(p.get("pose_view") or "front")
@@ -1538,7 +1634,7 @@ class VisionEngineService:
                                 sc=scene_ctx_snap,
                                 t_id=target_tid,
                                 cam_id_v=cid,
-                            ) -> tuple[int, Optional[dict[str, Any]], float, float]:
+                            ) -> tuple[dict[int, dict[str, Any]], float, float]:
                                 tv0 = time.perf_counter()
                                 res_v = eng.classify_person_crop(cr, vc, scene_context=sc)
                                 v_dur = time.perf_counter() - tv0
@@ -1552,7 +1648,7 @@ class VisionEngineService:
                                         float(res_v.get("confidence", 0.0)),
                                         v_dur,
                                     )
-                                return t_id, res_v, time.monotonic(), v_dur
+                                return ({t_id: res_v} if res_v is not None else {}), time.monotonic(), v_dur
 
                             self._vlm_futures[cid] = self._vlm_executor.submit(_run_vlm_job)
 
@@ -1746,6 +1842,7 @@ class VisionEngineService:
                         backend=str(thresholds.vlm_backend or "clip_fast"),
                         model_id=str(thresholds.vlm_model_id or DEFAULT_CLIP_FAST_MODEL),
                         api_base_url=str(thresholds.vlm_api_base_url or ""),
+                        api_key=str(thresholds.vlm_api_key or ""),
                     )
                 )
                 hw["vlm_state"] = str(vlm_st.get("state") or "off")

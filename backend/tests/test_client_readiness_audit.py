@@ -161,7 +161,7 @@ def test_tryon_disabled_and_hardware_preset_endpoints():
     r_prof = client.get("/api/hardware/profile")
     assert r_prof.status_code == 200
     preset = r_prof.json()["preset"]
-    assert preset["hardware_tier"] in {"high_gpu", "balanced", "lite"}
+    assert preset["hardware_tier"] in {"high_gpu", "intel_igpu", "balanced", "lite"}
     assert preset["target_fps"] >= 1.5
 
     r_apply = client.post("/api/hardware/apply-preset", json={"force": True, "hardware_tier": "lite", "target_fps": 4.5, "inference_imgsz": 480, "max_stream_width": 768})

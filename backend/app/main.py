@@ -1759,7 +1759,7 @@ class HardwarePresetApplyBody(BaseModel):
     )
     object_detect_imgsz: Optional[int] = Field(default=None, ge=320, le=1280)
     pose_model_name: Optional[str] = Field(default=None, pattern="^(yolo11n-pose|yolo11s-pose)$")
-    vlm_backend: Optional[str] = Field(default=None, pattern="^(clip_fast|openvino_local|openai_compatible|off)$")
+    vlm_backend: Optional[str] = Field(default=None, pattern="^(clip_fast|gemini_api|openvino_local|openai_compatible|off)$")
     enable_vlm_activity: Optional[bool] = None
     vlm_interval_seconds: Optional[float] = Field(default=None, ge=1.5, le=30.0)
     max_stream_width: Optional[int] = Field(default=None, ge=480, le=1920)
@@ -1779,6 +1779,7 @@ def _probe_host_hardware_preset(active_cameras: int = 1) -> dict:
 
     vram_gb = 0.0
     gpu_name = ""
+    has_intel_igpu = False
     try:
         import torch
         if torch.cuda.is_available():
@@ -1787,15 +1788,33 @@ def _probe_host_hardware_preset(active_cameras: int = 1) -> dict:
             gpu_name = str(props.name or "")
     except Exception:
         pass
+    if vram_gb < 4.0 and ram_gb >= 12.0:
+        try:
+            import openvino as ov
+
+            core = ov.Core()
+            if "GPU" in [str(d).upper() for d in core.available_devices]:
+                has_intel_igpu = True
+                gpu_name = str(core.get_property("GPU", "FULL_DEVICE_NAME") or "Intel Integrated GPU")
+        except Exception:
+            pass
 
     cams = max(1, int(active_cameras or 1))
     if vram_gb >= 4.0 and ram_gb >= 12.0:
         tier = "high_gpu"
-        base_fps, base_inf, base_obj = 12.0, 640, 640
+        base_fps, base_inf, base_obj = 12.0, 640, 512
         cap_w, cap_h, cap_fps = 1280, 720, 15.0
-        obj_model, pose_model = "yolo11s", "yolo11s-pose"
+        obj_model, pose_model = "rfdetr-small", "yolo11s-pose"
         vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         stream_w, jpeg_q = 1024, 82
+    elif has_intel_igpu and ram_gb >= 12.0:
+        tier = "intel_igpu"
+        base_fps, base_inf, base_obj = 7.0, 640, (512 if cams == 1 else 640)
+        cap_w, cap_h, cap_fps = 1280, 720, 10.0
+        obj_model = "rfdetr-small" if cams == 1 else "yolo11s"
+        pose_model = "yolo11s-pose" if cams == 1 else "yolo11n-pose"
+        vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
+        stream_w, jpeg_q = 960, 78
     elif ram_gb >= 12.0 and cpu_cores >= 4:
         tier = "balanced"
         base_fps, base_inf, base_obj = 6.0, 640, 640
@@ -1878,13 +1897,21 @@ async def apply_hardware_preset(
     row.pose_model_name = str(
         payload.pose_model_name if payload and payload.pose_model_name else rec["pose_model_name"]
     )
-    row.vlm_backend = str(payload.vlm_backend if payload and payload.vlm_backend else rec["vlm_backend"])
-    row.enable_vlm_activity = bool(
-        payload.enable_vlm_activity if payload and payload.enable_vlm_activity is not None else rec["enable_vlm_activity"]
+    # Never let hardware auto-tune overwrite a user-configured cloud/open-vocab VLM or explicit opt-out!
+    cur_vlm_backend = str(getattr(row, "vlm_backend", "") or "").strip().lower()
+    cur_vlm_key = str(getattr(row, "vlm_api_key", "") or "").strip()
+    preserve_custom_vlm = (not force) and (
+        cur_vlm_backend in {"gemini_api", "openai_compatible", "openvino_local", "off"}
+        or bool(cur_vlm_key)
     )
-    row.vlm_interval_seconds = float(
-        payload.vlm_interval_seconds if payload and payload.vlm_interval_seconds is not None else rec["vlm_interval_seconds"]
-    )
+    if not preserve_custom_vlm:
+        row.vlm_backend = str(payload.vlm_backend if payload and payload.vlm_backend else rec["vlm_backend"])
+        row.enable_vlm_activity = bool(
+            payload.enable_vlm_activity if payload and payload.enable_vlm_activity is not None else rec["enable_vlm_activity"]
+        )
+        row.vlm_interval_seconds = float(
+            payload.vlm_interval_seconds if payload and payload.vlm_interval_seconds is not None else rec["vlm_interval_seconds"]
+        )
     row.max_stream_width = int(
         payload.max_stream_width if payload and payload.max_stream_width is not None else rec["max_stream_width"]
     )

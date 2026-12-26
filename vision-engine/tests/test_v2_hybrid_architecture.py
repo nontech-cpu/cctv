@@ -250,3 +250,63 @@ def test_gpu_preset_enables_sync_object_detect_while_cpu_stays_async():
     )
     assert gpu.tier == "high_gpu" and gpu.sync_object_detect is True
     assert cpu.tier == "balanced" and cpu.sync_object_detect is False
+
+
+def test_intel_igpu_preset_unlocks_sync_rfdetr_and_steps_down_on_tight_ram():
+    igpu = AdaptiveModelManager.recommend_preset_for_specs(
+        backend="openvino_igpu",
+        total_ram_gb=16.0,
+        cpu_logical_cores=12,
+        gpu_name="Intel(R) Iris(R) Xe Graphics",
+        available_ram_gb=5.5,
+        num_cameras=1,
+    )
+    assert igpu.tier == "intel_igpu"
+    assert igpu.sync_object_detect is True
+    assert igpu.pose_model_name == "yolo11s-pose"
+    assert igpu.object_detect_model == "rfdetr-small"
+    assert igpu.target_fps == 7.0
+
+    igpu_tight = AdaptiveModelManager.recommend_preset_for_specs(
+        backend="openvino_igpu",
+        total_ram_gb=16.0,
+        cpu_logical_cores=12,
+        gpu_name="Intel(R) Iris(R) Xe Graphics",
+        available_ram_gb=1.6,
+        num_cameras=1,
+    )
+    assert igpu_tight.tier == "intel_igpu"
+    assert igpu_tight.sync_object_detect is True
+    assert igpu_tight.pose_model_name == "yolo11n-pose"
+    assert igpu_tight.target_fps == 6.0
+
+
+def test_gemini_multi_person_batch_contact_sheet_and_json_parser():
+    from app.vlm_activity import build_batch_activity_contact_sheet, parse_vlm_batch_json
+
+    frame = np.full((720, 1280, 3), 90, dtype=np.uint8)
+    entries = [
+        {"tid": 3, "bbox_norm": (0.28, 0.25, 0.42, 0.45), "kps_norm": None, "pose_view": "front"},
+        {"tid": 5, "bbox_norm": (0.46, 0.30, 0.62, 0.56), "kps_norm": None, "pose_view": "side"},
+        {"tid": 101, "bbox_norm": (0.50, 0.35, 0.72, 0.62), "kps_norm": None, "pose_view": "back"},
+        {"tid": 1, "bbox_norm": (0.12, 0.48, 0.36, 0.85), "kps_norm": None, "pose_view": "side"},
+    ]
+    sheet, included = build_batch_activity_contact_sheet(frame, entries, tile_panel_size=256, max_persons=6)
+    assert sheet is not None
+    assert included == [3, 5, 101, 1]
+    assert sheet.shape[1] >= 1000 and sheet.shape[0] >= 540
+
+    raw_json = """```json
+    {"results": [
+        {"id": 3, "activity": "Using Phone", "using_phone": true, "detail": "holding phone behind laptop", "confidence": 0.94},
+        {"id": "ID:5", "activity": "Using Phone", "using_phone": true, "detail": "phone in hand", "confidence": 0.96},
+        {"id": 1, "activity": "Laptop Work", "using_phone": false, "detail": "typing on keyboard", "confidence": 0.95},
+        {"id": 999, "activity": "Sitting", "using_phone": false, "detail": "hallucinated id", "confidence": 0.80}
+    ]}
+    ```"""
+    parsed = parse_vlm_batch_json(raw_json, included)
+    assert set(parsed.keys()) == {3, 5, 1}
+    assert parsed[3]["using_phone"] is True and parsed[3]["open_activity"] == "On Phone"
+    assert parsed[5]["using_phone"] is True
+    assert parsed[1]["using_phone"] is False and parsed[1]["open_activity"] == "Laptop Work"
+    assert 999 not in parsed

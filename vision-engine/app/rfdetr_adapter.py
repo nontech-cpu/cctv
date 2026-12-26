@@ -153,11 +153,34 @@ class RFDETRDetector:
         raise FileNotFoundError(f"RF-DETR OpenVINO export did not produce an .xml file in {ov_dir}")
 
     def _load(self) -> None:
-        if self.backend == "openvino":
+        if self.backend in {"openvino", "openvino_igpu"}:
             try:
                 from rfdetr import RFDETRInference
 
                 xml_path = self._ensure_openvino_xml()
+                if self.backend == "openvino_igpu":
+                    ov_cache = self.model_cache_dir / "ov_gpu_cache"
+                    ov_cache.mkdir(parents=True, exist_ok=True)
+                    try:
+                        self._runner = RFDETRInference(
+                            str(xml_path),
+                            device="gpu",
+                            runtime_options={
+                                "config": {
+                                    "PERFORMANCE_HINT": "LATENCY",
+                                    "CACHE_DIR": str(ov_cache),
+                                },
+                            },
+                        )
+                        self._is_inference_engine = True
+                        logger.info("RF-DETR OpenVINO IR loaded on Intel iGPU: %s (cache=%s)", xml_path.name, ov_cache)
+                        return
+                    except Exception as igpu_exc:
+                        logger.warning(
+                            "RF-DETR OpenVINO iGPU load failed for %s (%s); falling back to OpenVINO CPU",
+                            self.variant,
+                            igpu_exc,
+                        )
                 self._runner = RFDETRInference(
                     str(xml_path),
                     device="cpu",
@@ -167,7 +190,7 @@ class RFDETRDetector:
                     },
                 )
                 self._is_inference_engine = True
-                logger.info("RF-DETR OpenVINO IR loaded: %s (threads=%d)", xml_path.name, self.threads)
+                logger.info("RF-DETR OpenVINO IR loaded on CPU: %s (threads=%d)", xml_path.name, self.threads)
                 return
             except Exception as exc:
                 logger.warning(

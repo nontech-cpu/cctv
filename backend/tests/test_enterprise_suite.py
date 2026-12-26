@@ -843,3 +843,45 @@ def test_gemini_env_sync_activates_31_flash_lite_and_respects_off(tmp_path):
     content = env_file.read_text(encoding="utf-8")
     assert "DATABASE_URL=sqlite:///./cctv_monitor.db" in content
     assert "GEMINI_API_KEY=TEST_DUMMY_KEY_789" in content
+
+
+def test_hardware_apply_preset_never_overwrites_gemini_vlm():
+    """auto_hardware_tune preset sync must NEVER reset gemini_api back to clip_fast!"""
+    with TestClient(app) as client:
+        r_set = client.put(
+            "/api/settings",
+            json={
+                "enable_vlm_activity": True,
+                "vlm_backend": "gemini_api",
+                "vlm_model_id": "gemini-3.1-flash-lite",
+                "vlm_api_key": "DUMMY_TEST_GEMINI_KEY",
+                "vlm_interval_seconds": 3.0,
+                "auto_hardware_tune": True,
+            },
+        )
+        assert r_set.status_code == 200
+        assert r_set.json()["vlm_backend"] == "gemini_api"
+
+        # Simulate vision-engine startup auto_hardware_tune posting clip_fast preset
+        r_pre = client.post(
+            "/api/hardware/apply-preset",
+            json={
+                "hardware_tier": "intel_igpu",
+                "target_fps": 7.0,
+                "inference_imgsz": 640,
+                "object_detect_model": "rfdetr-small",
+                "object_detect_imgsz": 512,
+                "pose_model_name": "yolo11s-pose",
+                "vlm_backend": "clip_fast",
+                "enable_vlm_activity": True,
+                "vlm_interval_seconds": 1.5,
+                "force": False,
+            },
+        )
+        assert r_pre.status_code == 200
+        body = r_pre.json()
+        assert body["detected_hardware_tier"] == "intel_igpu"
+        assert body["target_fps"] == 7.0
+        assert body["vlm_backend"] == "gemini_api"
+        assert body["vlm_model_id"] == "gemini-3.1-flash-lite"
+        assert body["vlm_interval_seconds"] == 3.0
