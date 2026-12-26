@@ -3783,6 +3783,60 @@ def test_universal_human_authenticity_rejects_chair_tree_backpack_and_chair_behi
     assert len(an5.last_overlay_persons) == 0, f"Static 0.65 ghost survived Layer 2 eviction: {an5.last_overlay_persons}"
 
 
+def test_poseless_static_backpack_never_flashes_frame1_while_distinct_head_rear_person_preserved():
+    """Motionless pose-less backpack (Person 42) never renders even on Frame 1; rear Parul under stretched Meethanshu pose IS preserved."""
+    fw, fh = 640, 360
+    th = DynamicThresholds()
+    empty_pose = Results(
+        orig_img=np.zeros((fh, fw, 3), dtype=np.uint8),
+        path="ram://frame",
+        names={0: "person"},
+        boxes=torch.empty((0, 6), dtype=torch.float32),
+    )
+
+    # 1. Motionless black backpack on beanbag (kps=None, RF-DETR spikes 0.56, pixel motion=0.0) -> 0 persons on EVERY frame!
+    an_bg = CameraZoneAnalyzer(camera_id=911)
+    gray_static = np.full((fh, fw), 100, dtype=np.uint8)
+    det_bag = _make_det_result([[185, 65, 232, 152]], [0], [0.56])
+    # Prime previous gray frame first (as live RTSP camera does)
+    an_bg.process_frame((fh, fw), empty_pose, None, th, now=99.5, frame_gray=gray_static)
+    for t_s in (100.0, 100.25, 100.5, 100.75, 101.0):
+        an_bg.process_frame((fh, fw), empty_pose, det_bag, th, now=t_s, frame_gray=gray_static)
+        assert len(an_bg.last_overlay_persons) == 0, f"Motionless backpack flashed at t={t_s}: {an_bg.last_overlay_persons}"
+
+    # 2. Stretched foreground Meethanshu pose [0.16, 0.33, 0.39, 0.97] (head at y=0.62) + real moving RF-DETR Parul
+    #    [0.21, 0.33, 0.38, 0.50] (conf=0.669, containment=1.00 inside stretched pose) -> BOTH preserved!
+    an_rear = CameraZoneAnalyzer(camera_id=912)
+    kp_meeth = np.zeros((17, 3), dtype=np.float32)
+    kp_meeth[0] = [0.27 * fw, 0.62 * fh, 0.92]
+    kp_meeth[3] = [0.25 * fw, 0.62 * fh, 0.90]
+    kp_meeth[4] = [0.29 * fw, 0.62 * fh, 0.90]
+    kp_meeth[5] = [0.22 * fw, 0.70 * fh, 0.95]
+    kp_meeth[6] = [0.33 * fw, 0.70 * fh, 0.95]
+    kp_meeth[11] = [0.23 * fw, 0.88 * fh, 0.92]
+    kp_meeth[12] = [0.32 * fw, 0.88 * fh, 0.92]
+    pose_stretched = _make_pose_result(
+        [[0.16 * fw, 0.33 * fh, 0.39 * fw, 0.97 * fh]],
+        [kp_meeth],
+        [0.78],
+    )
+    det_both = _make_det_result(
+        [
+            [0.16 * fw, 0.56 * fh, 0.38 * fw, 0.97 * fh],  # Real Meethanshu
+            [0.21 * fw, 0.33 * fh, 0.38 * fw, 0.50 * fh],  # Real Parul (0.669, containment=1.00 inside stretched pose!)
+        ],
+        [0, 0],
+        [0.88, 0.669],
+    )
+    g1 = np.full((fh, fw), 90, dtype=np.uint8)
+    g2 = g1.copy()
+    g2[int(0.33 * fh):int(0.50 * fh), int(0.21 * fw):int(0.38 * fw)] = 135  # Parul moving on stool (m_peak > 2.5!)
+    an_rear.process_frame((fh, fw), pose_stretched, det_both, th, now=200.0, frame_gray=g1)
+    for step, g_cur in enumerate((g2, g1, g2), start=1):
+        an_rear.process_frame((fh, fw), pose_stretched, det_both, th, now=200.0 + step * 0.25, frame_gray=g_cur)
+    assert len(an_rear.last_overlay_persons) == 2, f"Rear Parul under stretched pose was dropped: {an_rear.last_overlay_persons}"
+
+
 
 
 

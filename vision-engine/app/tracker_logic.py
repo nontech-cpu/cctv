@@ -2319,24 +2319,46 @@ class CameraZoneAnalyzer:
             pose_sv = sv_pose_all[mask]
             filtered_pose_boxes = raw_boxes[mask]
 
-        # Fuse unmatched yolo11n person detections (partially occluded by table/laptop)
+        # Fuse unmatched 80-class person detections (partially occluded by table/laptop or behind foreground coworker)
         extra_xyxy: list[np.ndarray] = []
         extra_conf: list[float] = []
         extra_cls: list[int] = []
         if len(obj_person_sv) > 0:
             for idx, o_box in enumerate(obj_person_sv.xyxy):
+                c_val = float(obj_person_sv.confidence[idx]) if obj_person_sv.confidence is not None else thresholds.object_confidence
                 max_iou = 0.0
                 max_contain = 0.0
-                for p_box in pose_sv.xyxy:
+                best_contain_p_idx = -1
+                for p_idx, p_box in enumerate(pose_sv.xyxy):
                     iou_val = _bbox_iou(o_box, p_box)
                     if iou_val > max_iou:
                         max_iou = iou_val
                     cont_val = _bbox_containment(o_box, p_box)
                     if cont_val > max_contain:
                         max_contain = cont_val
-                if max_iou < 0.35 and max_contain < 0.55:
+                        best_contain_p_idx = p_idx
+                distinct_rear_head = False
+                if max_iou < 0.35 and max_contain >= 0.55 and c_val >= 0.52 and best_contain_p_idx >= 0:
+                    # Distinct-Head Rescue: when foreground Meethanshu's pose box stretches upward over rear Parul
+                    # (containment=1.0, IoU~0.22), preserve RF-DETR's strong rear person box if heads are >=0.10 apart!
+                    if filtered_pose_kps is not None and best_contain_p_idx < len(filtered_pose_kps):
+                        pkp = filtered_pose_kps[best_contain_p_idx]
+                        ph_pts = [
+                            (float(pkp[hi, 0]) / max(1, frame_w), float(pkp[hi, 1]) / max(1, frame_h))
+                            for hi in range(min(5, len(pkp)))
+                            if float(pkp[hi, 2]) >= 0.30
+                        ]
+                        if ph_pts:
+                            phx = sum(p[0] for p in ph_pts) / len(ph_pts)
+                            phy = sum(p[1] for p in ph_pts) / len(ph_pts)
+                            ocx = ((float(o_box[0]) + float(o_box[2])) * 0.5) / max(1, frame_w)
+                            ohy = (float(o_box[1]) + 0.18 * max(1.0, float(o_box[3]) - float(o_box[1]))) / max(1, frame_h)
+                            # Strictly ABOVE foreground pose head (phy - ohy >= 0.08) so lap/leg fragments below
+                            # a seated person's head are NEVER rescued, while rear seated staff (Parul behind Meethanshu) ARE!
+                            if (phy - ohy) >= 0.08 and math.hypot(ocx - phx, ohy - phy) >= 0.10:
+                                distinct_rear_head = True
+                if (max_iou < 0.35 and max_contain < 0.55) or distinct_rear_head:
                     extra_xyxy.append(o_box)
-                    c_val = float(obj_person_sv.confidence[idx]) if obj_person_sv.confidence is not None else thresholds.object_confidence
                     extra_conf.append(c_val)
                     extra_cls.append(0)
 
@@ -2424,6 +2446,14 @@ class CameraZoneAnalyzer:
                     )
                     break
 
+        # Compute frame-to-frame pixel liveness BEFORE Track Maturity Gate so motionless pose-less backpacks
+        # (e.g. Person 42 on beanbag) are blocked BEFORE Frame 1 ever renders on screen!
+        diff_gray_frame: Optional[np.ndarray] = None
+        if frame_gray is not None and frame_gray.size > 0:
+            if self._prev_frame_gray is not None and self._prev_frame_gray.shape == frame_gray.shape:
+                diff_gray_frame = cv2.absdiff(frame_gray, self._prev_frame_gray)
+            self._prev_frame_gray = frame_gray.copy()
+
         tracked_persons: list[tuple[int, np.ndarray, Optional[np.ndarray]]] = []
         person_det_conf: dict[int, float] = {}
         if len(fused_sv) > 0:
@@ -2437,6 +2467,7 @@ class CameraZoneAnalyzer:
                         continue
                     tid_int = int(tid)
                     t_box = tracked.xyxy[idx]
+                    t_kps = matched_kps[idx]
                     d_conf = (
                         float(tracked.confidence[idx])
                         if tracked.confidence is not None and idx < len(tracked.confidence)
@@ -2444,43 +2475,62 @@ class CameraZoneAnalyzer:
                     )
                     seen_cnt = self._track_seen_frames.get(tid_int, 0) + 1
                     self._track_seen_frames[tid_int] = seen_cnt
-                    # Signal D: Track Maturity Gate — high-conf, YOLO11m-corroborated, or seat-zone-accepted tracks
-                    # confirm immediately; borderline uncorroborated 1-frame flickers (< 0.45) wait for >= 2 frames
+                    t_norm = (
+                        max(0.0, min(1.0, float(t_box[0]) / max(1, frame_w))),
+                        max(0.0, min(1.0, float(t_box[1]) / max(1, frame_h))),
+                        max(0.0, min(1.0, float(t_box[2]) / max(1, frame_w))),
+                        max(0.0, min(1.0, float(t_box[3]) / max(1, frame_h))),
+                    )
+                    if diff_gray_frame is not None:
+                        gh_f, gw_f = diff_gray_frame.shape[:2]
+                        mx1 = max(0, int(t_norm[0] * gw_f))
+                        my1 = max(0, int(t_norm[1] * gh_f))
+                        mx2 = min(gw_f, int(t_norm[2] * gw_f))
+                        my2 = min(gh_f, int(t_norm[3] * gh_f))
+                        if (mx2 - mx1) >= 6 and (my2 - my1) >= 6:
+                            m_val = float(np.mean(diff_gray_frame[my1:my2, mx1:mx2]))
+                            if m_val > self._track_motion_peak.get(tid_int, 0.0):
+                                self._track_motion_peak[tid_int] = m_val
+
+                    # Signal D: Track Maturity Gate — blocks 1-frame pose-less motionless backpack/chair flickers
+                    # (Person 42) BEFORE they ever render on screen!
                     if tid_int not in self._track_confirmed:
-                        t_norm = (
-                            float(t_box[0]) / max(1, frame_w),
-                            float(t_box[1]) / max(1, frame_h),
-                            float(t_box[2]) / max(1, frame_w),
-                            float(t_box[3]) / max(1, frame_h),
-                        )
-                        obj_corr = (
-                            not has_fresh_obj_scan
-                            or any(
-                                self._norm_box_iou(t_norm, op["bbox_norm"]) >= 0.28
-                                or self._norm_box_containment(t_norm, op["bbox_norm"]) >= 0.52
-                                for op in obj_persons_live
-                            )
-                            or any(
-                                _bbox_iou(t_box, ob) >= 0.45
-                                for ob in obj_person_sv.xyxy
-                            )
-                        )
-                        if d_conf >= 0.45 or obj_corr or seen_cnt >= 2:
-                            self._track_confirmed.add(tid_int)
+                        m_peak_pre = self._track_motion_peak.get(tid_int, 0.0)
+                        if t_kps is None:
+                            # Pose-less solo obj_person: require real pixel motion (>=2.5) OR very high conf (>=0.72)
+                            # OR >=3 consecutive frames when no gray frame is provided.
+                            if diff_gray_frame is not None:
+                                in_seat_moving = bool(m_peak_pre >= 2.5 and seat_zones)
+                                poseless_ok = (d_conf >= 0.72) or in_seat_moving or (seen_cnt >= 3 and m_peak_pre >= 2.5)
+                            else:
+                                poseless_ok = (d_conf >= 0.52) or (seen_cnt >= 2)
+                            if poseless_ok:
+                                self._track_confirmed.add(tid_int)
+                            else:
+                                continue
                         else:
-                            continue
-                    tracked_persons.append((tid_int, t_box, matched_kps[idx]))
+                            obj_corr = (
+                                not has_fresh_obj_scan
+                                or any(
+                                    self._norm_box_iou(t_norm, op["bbox_norm"]) >= 0.28
+                                    or self._norm_box_containment(t_norm, op["bbox_norm"]) >= 0.52
+                                    for op in obj_persons_live
+                                )
+                                or any(
+                                    _bbox_iou(t_box, ob) >= 0.45
+                                    for ob in obj_person_sv.xyxy
+                                )
+                            )
+                            if d_conf >= 0.45 or obj_corr or seen_cnt >= 2:
+                                self._track_confirmed.add(tid_int)
+                            else:
+                                continue
+                    tracked_persons.append((tid_int, t_box, t_kps))
                     person_det_conf[tid_int] = d_conf
 
         # Layer 2: Class-Agnostic Pixel Liveness & Multi-Scan 80-Class Consensus Eviction
         # Suppresses ANY static non-human background ghost (chair, Christmas tree, backpack, jacket, handle)
         # that survives pose or solo obj_person thresholding!
-        diff_gray_frame: Optional[np.ndarray] = None
-        if frame_gray is not None and frame_gray.size > 0:
-            if self._prev_frame_gray is not None and self._prev_frame_gray.shape == frame_gray.shape:
-                diff_gray_frame = cv2.absdiff(frame_gray, self._prev_frame_gray)
-            self._prev_frame_gray = frame_gray.copy()
-
         face_ok_set = set(face_confirmed_tids or ())
         id_map_pre = dict(track_identities or {})
         active_tids_pre = {t for t, _, _ in tracked_persons}
@@ -2506,16 +2556,6 @@ class CameraZoneAnalyzer:
                     max(0.0, min(1.0, float(box_l[2]) / max(1, frame_w))),
                     max(0.0, min(1.0, float(box_l[3]) / max(1, frame_h))),
                 )
-                if diff_gray_frame is not None:
-                    gh_f, gw_f = diff_gray_frame.shape[:2]
-                    mx1 = max(0, int(b_norm_l[0] * gw_f))
-                    my1 = max(0, int(b_norm_l[1] * gh_f))
-                    mx2 = min(gw_f, int(b_norm_l[2] * gw_f))
-                    my2 = min(gh_f, int(b_norm_l[3] * gh_f))
-                    if (mx2 - mx1) >= 6 and (my2 - my1) >= 6:
-                        m_val = float(np.mean(diff_gray_frame[my1:my2, mx1:mx2]))
-                        if m_val > self._track_motion_peak.get(tid_l, 0.0):
-                            self._track_motion_peak[tid_l] = m_val
 
                 if has_fresh_obj_scan and self._cached_objects_at > self._track_last_obj_scan_ts.get(tid_l, -999.0):
                     self._track_last_obj_scan_ts[tid_l] = self._cached_objects_at
@@ -2567,11 +2607,11 @@ class CameraZoneAnalyzer:
                         and (kps_l is None or d_cf < 0.78)
                     ):
                         continue
-                    # Pose-less low-conf static object (e.g. backpack on floor/seat) -> drop!
+                    # Pose-less static object (e.g. backpack on floor/beanbag/seat) -> drop fast!
                     if (
                         kps_l is None
-                        and d_cf < 0.55
-                        and age_l >= 2.0
+                        and d_cf < 0.72
+                        and age_l >= 1.5
                         and diff_gray_frame is not None
                         and m_peak < 2.2
                     ):
@@ -4027,7 +4067,7 @@ class CameraZoneAnalyzer:
                     "upper_hsv_desc": upper_hsv_v,
                     "last_ts": now,
                 }
-        for eid_old in [k for k, v in self._recent_verified_identities.items() if (now - float(v.get("last_ts", 0.0))) > 5.0]:
+        for eid_old in [k for k, v in self._recent_verified_identities.items() if (now - float(v.get("last_ts", 0.0))) > 12.0]:
             self._recent_verified_identities.pop(eid_old, None)
 
         claimed_carryover_emps: set[int] = set(active_emp_ids_now)
@@ -4087,11 +4127,11 @@ class CameraZoneAnalyzer:
                     # continuity + upper-head/shoulders HSV so downward box stretch does not drop Parul!
                     if overlaps_other_track:
                         head_carry_ok = (
-                            hdist_c <= 0.065
+                            hdist_c <= 0.12
                             and (
                                 cand_upper_hsv is None
                                 or prev_uhsv is None
-                                or float(np.dot(cand_upper_hsv, prev_uhsv)) >= 0.70
+                                or float(np.dot(cand_upper_hsv, prev_uhsv)) >= 0.72
                             )
                         )
                         full_carry_ok = (

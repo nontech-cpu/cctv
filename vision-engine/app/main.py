@@ -132,6 +132,7 @@ class VisionEngineService:
         self.analyzers: dict[int, CameraZoneAnalyzer] = {}
         self.face_matchers: dict[int, FaceAttendanceMatcher] = {}
         self._last_identities: dict[int, dict[int, dict[str, Any]]] = {}
+        self._last_identity_seen_ts: dict[int, dict[int, float]] = {}
         self._last_id_reasons: dict[int, dict[int, str]] = {}
         self._last_unknown_clusters: dict[int, dict[int, str]] = {}
         self._last_face_confirmed_tids: dict[int, set[int]] = {}
@@ -351,6 +352,7 @@ class VisionEngineService:
                     self.analyzers.pop(cid, None)
                     self.face_matchers.pop(cid, None)
                     self._last_identities.pop(cid, None)
+                    self._last_identity_seen_ts.pop(cid, None)
                     self._last_id_reasons.pop(cid, None)
 
             # Add or update enabled cameras
@@ -1588,7 +1590,23 @@ class VisionEngineService:
                                         merged_ids.pop(prev_k, None)
                                 merged_ids[k_id] = v_id
                             active_now_tids = {int(p["tid"]) for p in analyzer.last_overlay_persons}
-                            merged_ids = {k_m: v_m for k_m, v_m in merged_ids.items() if k_m in active_now_tids}
+                            seen_ts_map = self._last_identity_seen_ts.setdefault(cid, {})
+                            for a_tid in active_now_tids:
+                                seen_ts_map[a_tid] = now_proc
+                            for k_id in f_identities.keys():
+                                seen_ts_map[int(k_id)] = now_proc
+                            for ctid in f_cleared_tids:
+                                if ctid not in f_identities:
+                                    seen_ts_map.pop(int(ctid), None)
+                            # Retain temporarily occluded track identities for up to 60s (matching BoT-SORT buffer)
+                            # so leaning behind a coworker for 1-5s NEVER flashes 'Person 8' on return!
+                            merged_ids = {
+                                k_m: v_m
+                                for k_m, v_m in merged_ids.items()
+                                if (k_m in active_now_tids) or ((now_proc - seen_ts_map.get(k_m, 0.0)) <= 60.0)
+                            }
+                            for old_st in [k for k, ts_v in list(seen_ts_map.items()) if (now_proc - ts_v) > 65.0]:
+                                seen_ts_map.pop(old_st, None)
                             self._last_identities[cid] = merged_ids
                             self._last_id_reasons[cid] = dict(f_reasons or {})
                             self._last_unknown_clusters[cid] = dict(f_unk_clusters or {})

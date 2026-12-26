@@ -1869,25 +1869,28 @@ class FaceAttendanceMatcher:
                 st.candidate_emp_id = None
                 st.candidate_hits = 0
                 st.candidate_misses = 0
-            # Keep continuous body_reid locks alive while OSNet keeps confirming (never wipe at 12s while turned away!);
-            # expire only on 3 low-OSNet strikes, >20s stale when body_reid is disabled, or >90s without any refresh.
+            # Production Persistence Rule: a continuous BIOMETRIC FACE lock (not body_reid/torso/anchor)
+            # NEVER expires on a 45s wall-clock timer while the track stays alive (prevents Parul <-> Person 8 amnesia!).
+            # Only tentative non-face locks expire: body_reid on 3 low-OSNet strikes (or when disabled),
+            # and legacy torso/anchor locks after 45s without face confirmation.
+            is_tentative_non_face = st.locked_by_body_reid or st.locked_by_torso or st.locked_by_anchor
             if (
                 st.locked_emp_id is not None
                 and not st.strong_face_verified
+                and is_tentative_non_face
                 and (
                     (
                         st.locked_by_body_reid
                         and (
                             st.reid_low_strikes >= 3
                             or (not enable_body_reid and (now - st.last_verified_at) > 20.0)
-                            or (now - st.last_verified_at) > 90.0
                         )
                     )
                     or (not st.locked_by_body_reid and (now - st.last_verified_at) > 45.0)
                 )
             ):
                 logger.info(
-                    "Expiring unverified identity lock on track #%d (%s) after failed verification",
+                    "Expiring unverified non-face identity lock on track #%d (%s) after failed verification",
                     tid,
                     st.locked_name,
                 )
@@ -1907,7 +1910,7 @@ class FaceAttendanceMatcher:
                 tracks_needing_check.append((tid, bbox_norm, st))
 
         # Capture any newly dropped verified tracks into occlusion-safe stitch cache before ByteTrack gaps break identity
-        stitch_win = max(5.0, min(15.0, float(track_stitch_window_seconds)))
+        stitch_win = max(10.0, min(30.0, max(float(track_stitch_window_seconds), 25.0)))
         for prev_tid, prev_st in self._track_states.items():
             prev_is_face_lock = not (
                 prev_st.locked_by_body_reid or prev_st.locked_by_torso or prev_st.locked_by_anchor
@@ -2687,7 +2690,7 @@ class FaceAttendanceMatcher:
                     clip_y2 = min(clip_y2, max(uy1 + 0.30 * ubh, ob_u[1] + 0.015))
             return (ux1 + 0.08 * ubw, uy1, ux2 - 0.08 * ubw, max(uy1 + 0.25 * ubh, min(uy2, clip_y2)))
 
-        # Learn today's clothing/torso & 360 OSNet appearance from biometric face locks (including side-seated staff!)
+        # Learn today's clothing/torso & 360 OSNet appearance from ANY biometric face lock (including side-seated/spinning staff!)
         for tid, bbox_norm in tracked_norms:
             st = self._track_states.get(tid)
             is_bio_face_gallery_ok = (
@@ -2696,7 +2699,7 @@ class FaceAttendanceMatcher:
                 and not st.locked_by_torso
                 and not st.locked_by_anchor
                 and not st.locked_by_body_reid
-                and (st.strong_face_verified or st.face_verify_hits >= 2)
+                and (st.strong_face_verified or st.face_verify_hits >= 1)
             )
             if is_bio_face_gallery_ok:
                 if tid not in torso_overlapping_tids:
@@ -2717,7 +2720,7 @@ class FaceAttendanceMatcher:
                     not st.locked_by_torso
                     and not st.locked_by_anchor
                     and not st.locked_by_body_reid
-                    and (st.strong_face_verified or st.face_verify_hits >= 2)
+                    and (st.strong_face_verified or st.face_verify_hits >= 1)
                 )
                 if tid in overlapping_tids and not is_bio_face_ok:
                     continue
@@ -2794,6 +2797,12 @@ class FaceAttendanceMatcher:
                     if is_ov_stitch:
                         # Extract STRICTLY from unoccluded upper head+shoulders above any foreground coworker!
                         bvecs = self._body_reid.extract_dual(raw_frame_bgr, _unoccluded_upper_box(tid, bbox_norm), kps_norm=None)
+                    elif tid in overlapping_tids:
+                        # Minor overlap (0.05..0.14) with a foreground coworker: include unoccluded upper-body crop too!
+                        bvecs = (
+                            (self._body_reid.extract_dual(raw_frame_bgr, _unoccluded_upper_box(tid, bbox_norm), kps_norm=None) or [])
+                            + (self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid)) or [])
+                        )
                     else:
                         bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
                     if not bvecs:
@@ -2831,12 +2840,13 @@ class FaceAttendanceMatcher:
                             else 999.0
                         )
                         if is_ov_stitch:
-                            # Overlapping rear-seat stitch requires tight head continuity at the exact same chair!
-                            if hdist > 0.10 and iou < 0.28:
+                            # Overlapping rear-seat/stool stitch allows rolling/leaning left-right up to 0.18 head dist
+                            # (still strictly gated by OSNet upper-body >= 0.60 + zero face veto!)
+                            if hdist > 0.18 and iou < 0.22:
                                 continue
                         else:
-                            max_step = max(0.16, 1.05 * max(bw, bh))
-                            if iou < 0.16 and dist > max_step and hdist > 0.10:
+                            max_step = max(0.20, 1.15 * max(bw, bh))
+                            if iou < 0.14 and dist > max_step and hdist > 0.16:
                                 continue
                         ref_vecs = (
                             list(info.get("upper_body_vecs") or [])
@@ -3155,8 +3165,10 @@ class FaceAttendanceMatcher:
                             "confidence": round(st.locked_conf, 3),
                         }
 
+        # Match BoT-SORT's ~80s lost-track buffer (320 frames @ 4 FPS) so a track restored after an occlusion
+        # NEVER wakes up amnesic as 'Person X'!
         stale = [
-            tid for tid, st in self._track_states.items() if tid not in active_tids and (now - st.last_seen_at) > 30.0
+            tid for tid, st in self._track_states.items() if tid not in active_tids and (now - st.last_seen_at) > 90.0
         ]
         for tid in stale:
             self._track_states.pop(tid, None)

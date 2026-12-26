@@ -1470,3 +1470,140 @@ def test_side_seated_parul_builds_upper_gallery_and_recovers_behind_foreground_m
     )
     assert out2.get(13, {}).get("name") == "Parul", f"Parul -> Person 13 failed upper-body stitch recovery: {out2}"
     assert out2.get(4, {}).get("name") == "Meethanshu"
+
+
+def test_biometric_face_lock_never_expires_after_45s_side_stool_movement(tmp_path):
+    """Side-seated biometric face lock (strong_face_verified=False) MUST NEVER auto-wipe after 45s or a 45s occlusion."""
+    from app.face_attendance import FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(910)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_parul = _unit(rng.standard_normal(512))
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees(
+        [{"id": 95, "name": "Parul", "role": "employee", "active": True, "face_embeddings": [v_parul.tolist()]}]
+    )
+
+    class _NoDetStool:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._detector = _NoDetStool()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._body_reid = None
+    matcher._reid_init_attempted = True
+
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    # Track #8 locked by biometric face (side-angle -> strong_face_verified=False)
+    matcher._track_states[8] = _TrackIdentityState(
+        locked_emp_id=95,
+        locked_name="Parul",
+        locked_role="employee",
+        locked_conf=0.45,
+        strong_face_verified=False,
+        locked_by_body_reid=False,
+        face_verify_hits=1,
+        last_verified_at=100.0,
+        last_seen_at=100.0,
+    )
+    # 1. 150 seconds later (> old 45s amnesia timer!) with zero visible face -> MUST STILL BE Parul!
+    ids1, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(8, (0.28, 0.25, 0.39, 0.48))],
+        head_norms={8: (0.33, 0.31)},
+        now=250.0,
+        enable_body_reid=False,
+    )
+    assert ids1.get(8, {}).get("name") == "Parul", f"45s amnesia wiped Parul on unbroken track #8: {ids1}"
+
+    # 2. Occluded behind foreground coworker for 45 seconds (> old 30s stale prune!), then BoT-SORT restores #8!
+    matcher.identify_tracks(raw_frame_bgr=frame, tracked_norms=[], now=285.0, enable_body_reid=False)
+    ids2, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(8, (0.29, 0.26, 0.40, 0.49))],
+        head_norms={8: (0.34, 0.32)},
+        now=295.0,
+        enable_body_reid=False,
+    )
+    assert ids2.get(8, {}).get("name") == "Parul", f"45s occlusion erased Parul from track #8: {ids2}"
+
+
+def test_stool_rolling_left_right_recovers_via_wider_upper_body_stitch(tmp_path):
+    """Side-seated Parul rolling 0.14 left/right on a stool across a 12s track drop recovers cleanly via upper-body stitch."""
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(911)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_parul = _unit(rng.standard_normal(512))
+    v_meeth = _unit(rng.standard_normal(512))
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees(
+        [
+            {"id": 95, "name": "Parul", "role": "employee", "active": True, "face_embeddings": [v_parul.tolist()]},
+            {"id": 91, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]},
+        ]
+    )
+    b_parul_upper = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_meeth_black = _unit(rng.standard_normal(BODY_REID_DIM))
+
+    class _MockReIDStool:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            if bbox_norm[3] <= 0.46 and bbox_norm[1] < 0.35:
+                return [b_parul_upper]
+            return [b_meeth_black]
+
+    class _NoDetStool2:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReIDStool()
+    matcher._detector = _NoDetStool2()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    matcher._track_states[4] = _TrackIdentityState(
+        locked_emp_id=91, locked_name="Meethanshu", locked_role="employee", locked_conf=0.82,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    # Single biometric face hit (face_verify_hits=1) immediately learns upper-body OSNet vectors!
+    matcher._track_states[8] = _TrackIdentityState(
+        locked_emp_id=95, locked_name="Parul", locked_role="employee", locked_conf=0.44,
+        strong_face_verified=False, face_verify_hits=1, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(4, (0.23, 0.39, 0.40, 0.69)), (8, (0.24, 0.25, 0.36, 0.48))],
+        head_norms={4: (0.31, 0.45), 8: (0.29, 0.31)},
+        now=100.0,
+        enable_body_reid=True,
+    )
+    assert len(matcher._profiles[95].body_embeddings) >= 1
+
+    # Parul rolls 0.14 right on her stool during a 12s occlusion gap and reappears as Track #19 overlapping Meethanshu!
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(4, (0.23, 0.39, 0.40, 0.69))],
+        head_norms={4: (0.31, 0.45)},
+        now=102.0,
+        enable_body_reid=True,
+    )
+    out_roll, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(4, (0.23, 0.39, 0.40, 0.69)), (19, (0.34, 0.25, 0.46, 0.50))],
+        head_norms={4: (0.31, 0.45), 19: (0.42, 0.32)},
+        now=112.0,
+        enable_body_reid=True,
+    )
+    assert out_roll.get(19, {}).get("name") == "Parul", f"Stool rolling Parul #19 failed to recover: {out_roll}"
+    assert out_roll.get(4, {}).get("name") == "Meethanshu"
