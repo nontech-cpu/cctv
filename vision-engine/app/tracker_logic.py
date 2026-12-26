@@ -892,10 +892,17 @@ class CameraZoneAnalyzer:
             "dishware": [],
             "eating_props": [],
             "furniture": [],
+            "non_person": [],
             "obj_persons": [],
         }
         self._cached_objects_at: float = -999.0
         self._cached_objects_has_scan: bool = False
+        self._prev_frame_gray: Optional[np.ndarray] = None
+        self._track_obj_verified_scans: dict[int, int] = {}
+        self._track_obj_missed_scans: dict[int, int] = {}
+        self._track_last_obj_scan_ts: dict[int, float] = {}
+        self._track_motion_peak: dict[int, float] = {}
+        self._track_first_seen_ts: dict[int, float] = {}
         self._phone_stationary_prev: list[tuple[float, float, float, int]] = []
         self._stationary_desk_phones: list[tuple[float, float, float, float, int]] = []
         self._track_seen_frames: dict[int, int] = {}
@@ -1780,6 +1787,7 @@ class CameraZoneAnalyzer:
         vlm_activities: Optional[dict[int, dict[str, Any]]] = None,
         frame_bgr: Optional[np.ndarray] = None,
         vlm_avg_infer_seconds: float = 0.0,
+        face_confirmed_tids: Optional[set[int]] = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Run tracking, anti-false-positive rules, object intelligence, and dishware counts for all zones."""
         now = now if now is not None else time.monotonic()
@@ -2008,6 +2016,36 @@ class CameraZoneAnalyzer:
                 iou_thresh=0.35,
                 contain_thresh=0.70,
             )
+            # Class-agnostic ALL non-person detections (cls != 0, conf >= 0.22, bounded area <= 0.32 so giant
+            # dining tables or monitor borders never mask real seated humans) — zero object hardcoding!
+            raw_non_person_objs: list[dict[str, Any]] = []
+            for idx_np in range(len(sv_det)):
+                cid_np = int(sv_det.class_id[idx_np])
+                if cid_np == 0:
+                    continue
+                cf_np = float(sv_det.confidence[idx_np]) if sv_det.confidence is not None else 0.0
+                if cf_np < 0.22:
+                    continue
+                bx_np = sv_det.xyxy[idx_np]
+                nb_np = (
+                    max(0.0, min(1.0, float(bx_np[0]) / max(1, frame_w))),
+                    max(0.0, min(1.0, float(bx_np[1]) / max(1, frame_h))),
+                    max(0.0, min(1.0, float(bx_np[2]) / max(1, frame_w))),
+                    max(0.0, min(1.0, float(bx_np[3]) / max(1, frame_h))),
+                )
+                area_np = (nb_np[2] - nb_np[0]) * (nb_np[3] - nb_np[1])
+                if area_np < 0.002 or area_np > 0.32:
+                    continue
+                raw_non_person_objs.append(
+                    {
+                        "category": "non_person",
+                        "label": str(cid_np),
+                        "cls_id": cid_np,
+                        "conf": round(cf_np, 3),
+                        "bbox_norm": nb_np,
+                    }
+                )
+            non_person_objs = self._dedup_object_list(raw_non_person_objs, iou_thresh=0.45, contain_thresh=0.75)
             obj_person_objs = self._dedup_object_list(
                 _extract_objs((0,), 0.30, "person"),
                 iou_thresh=0.45,
@@ -2031,6 +2069,7 @@ class CameraZoneAnalyzer:
                 "dishware": dishware_objs,
                 "eating_props": eating_prop_objs,
                 "furniture": furniture_objs,
+                "non_person": non_person_objs,
                 "obj_persons": obj_person_objs,
             }
             self._cached_objects_at = now
@@ -2046,10 +2085,11 @@ class CameraZoneAnalyzer:
                     )
                 )
 
-            # Accept stronger object_confidence outside zones (blocks empty beanbag/chair ghosts),
-            # while allowing low-conf >= 0.18 strictly inside calibrated seat zones
+            # Accept stronger object_confidence outside zones (blocks empty beanbag/backpack/chair ghosts),
+            # while keeping edge-cropped seated recovery inside calibrated seat zones (static inanimate objects
+            # inside seats are still vetoed by non_person overlap + Layer 2 static pixel-liveness eviction!)
             roi_min_conf = min(0.18, thresholds.object_confidence)
-            global_person_min_conf = max(0.48, thresholds.object_confidence + 0.13)
+            global_person_min_conf = max(0.52, thresholds.object_confidence + 0.17)
             person_keep_idx: list[int] = []
             for idx in range(len(sv_det)):
                 if int(sv_det.class_id[idx]) != 0:
@@ -2067,14 +2107,21 @@ class CameraZoneAnalyzer:
                     float(o_box[2]) / max(1, frame_w),
                     float(o_box[3]) / max(1, frame_h),
                 )
-                # Reject weak obj_person overlapping a higher-conf chair/couch/bag without human support
-                if conf_v < 0.55 and any(
-                    fo["conf"] > conf_v + 0.05
+                o_area = max(1e-6, (o_norm[2] - o_norm[0]) * (o_norm[3] - o_norm[1]))
+                # Reject weak solo obj_person overlapping ANY higher-conf non-person object of similar scale
+                # (0.45x..2.4x area guard ensures small handheld phones/cups/laptops inside a person never veto them!)
+                if conf_v < 0.62 and any(
+                    np_o["conf"] > conf_v + 0.04
                     and (
-                        self._norm_box_iou(o_norm, fo["bbox_norm"]) >= 0.42
-                        or self._norm_box_containment(o_norm, fo["bbox_norm"]) >= 0.65
+                        self._norm_box_iou(o_norm, np_o["bbox_norm"]) >= 0.35
+                        or (
+                            self._norm_box_containment(o_norm, np_o["bbox_norm"]) >= 0.58
+                            and (0.45 * o_area)
+                            <= ((np_o["bbox_norm"][2] - np_o["bbox_norm"][0]) * (np_o["bbox_norm"][3] - np_o["bbox_norm"][1]))
+                            <= (2.4 * o_area)
+                        )
                     )
-                    for fo in furniture_objs
+                    for np_o in non_person_objs
                 ):
                     continue
                 if conf_v >= global_person_min_conf:
@@ -2110,6 +2157,7 @@ class CameraZoneAnalyzer:
         bottle_objs_live = list(self._cached_objects.get("bottle", []))
         bag_objs_live = list(self._cached_objects.get("bag", []))
         furniture_objs_live = list(self._cached_objects.get("furniture", []))
+        non_person_objs_live = list(self._cached_objects.get("non_person", [])) or furniture_objs_live
         obj_persons_live = list(self._cached_objects.get("obj_persons", []))
         laptop_boxes_norm = [o["bbox_norm"] for o in laptop_objs_live]
         monitor_boxes_norm = [o["bbox_norm"] for o in monitor_objs_live]
@@ -2145,9 +2193,17 @@ class CameraZoneAnalyzer:
                     if sv_pose_all.confidence is not None
                     else np.ones(len(raw_boxes), dtype=np.float32)
                 )
-                for idx in range(len(raw_boxes)):
-                    if not keep_pose_mask[idx]:
-                        continue
+                # 1-to-1 Greedy Bipartite Matching between pose boxes (highest conf first) and 80-class obj_persons!
+                # Ensures a chair backrest flickering behind a seated employee (e.g. Person 246 behind Meethanshu)
+                # can NEVER piggyback on the real employee's RF-DETR person box!
+                pose_order_by_conf = sorted(
+                    [i for i in range(len(raw_boxes)) if keep_pose_mask[i]],
+                    key=lambda i: float(p_confs_raw[i]),
+                    reverse=True,
+                )
+                claimed_obj_persons: set[int] = set()
+                pose_is_corroborated: dict[int, bool] = {}
+                for idx in pose_order_by_conf:
                     kp = raw_kps[idx]
                     pb = raw_boxes[idx]
                     p_conf_i = float(p_confs_raw[idx])
@@ -2159,8 +2215,9 @@ class CameraZoneAnalyzer:
                     )
                     bw_p = pb_norm[2] - pb_norm[0]
                     bh_p = pb_norm[3] - pb_norm[1]
+                    p_area_n = max(1e-6, bw_p * bh_p)
                     # Signal A: Scale & box-area sanity
-                    if bw_p < 0.018 or bh_p < 0.035 or (bw_p * bh_p) > 0.85:
+                    if bw_p < 0.018 or bh_p < 0.035 or p_area_n > 0.85:
                         keep_pose_mask[idx] = False
                         continue
                     head_max = float(np.max(kp[0:5, 2])) if len(kp) >= 5 else 0.0
@@ -2177,33 +2234,48 @@ class CameraZoneAnalyzer:
                     ):
                         keep_pose_mask[idx] = False
                         continue
-                    # Signal C: Dual-Model Chair / Couch / Bag Veto using fresh YOLO11m semantic detections
+                    # Signal C: Universal 1-to-1 Cross-Model Semantic Consensus (Zero Object Hardcoding!)
                     if has_fresh_obj_scan:
-                        max_op_iou = max(
-                            (self._norm_box_iou(pb_norm, op["bbox_norm"]) for op in obj_persons_live),
-                            default=0.0,
-                        )
-                        max_op_cont = max(
-                            (self._norm_box_containment(pb_norm, op["bbox_norm"]) for op in obj_persons_live),
-                            default=0.0,
-                        )
-                        corroborated_by_obj = (max_op_iou >= 0.25) or (max_op_cont >= 0.45)
-                        if not corroborated_by_obj and p_conf_i < 0.62 and furniture_objs_live:
-                            max_furn_iou = max(
-                                (self._norm_box_iou(pb_norm, fo["bbox_norm"]) for fo in furniture_objs_live),
-                                default=0.0,
-                            )
-                            max_furn_cont = max(
-                                (self._norm_box_containment(pb_norm, fo["bbox_norm"]) for fo in furniture_objs_live),
-                                default=0.0,
-                            )
-                            if max_furn_iou >= 0.38 or max_furn_cont >= 0.62:
+                        best_op_idx = -1
+                        best_op_score = 0.0
+                        for op_i, op in enumerate(obj_persons_live):
+                            if op_i in claimed_obj_persons:
+                                continue
+                            ov_i = self._norm_box_iou(pb_norm, op["bbox_norm"])
+                            ct_i = self._norm_box_containment(pb_norm, op["bbox_norm"])
+                            if ov_i >= 0.22 or ct_i >= 0.45:
+                                sc_i = ov_i + 0.5 * ct_i
+                                if sc_i > best_op_score:
+                                    best_op_score = sc_i
+                                    best_op_idx = op_i
+                        corroborated_by_obj = best_op_idx >= 0
+                        if corroborated_by_obj:
+                            claimed_obj_persons.add(best_op_idx)
+                        pose_is_corroborated[idx] = corroborated_by_obj
+                        if not corroborated_by_obj:
+                            # Sub-rule 1a: ANY non-person 80-class semantic detection (chair, bag, plant, tv,
+                            # suitcase, monitor, etc.) overlapping an uncorroborated pose immediately vetoes it!
+                            if p_conf_i < 0.78 and non_person_objs_live:
+                                veto_by_non_person = False
+                                for np_o in non_person_objs_live:
+                                    np_b = np_o["bbox_norm"]
+                                    np_area = max(1e-6, (np_b[2] - np_b[0]) * (np_b[3] - np_b[1]))
+                                    ov_np = self._norm_box_iou(pb_norm, np_b)
+                                    ct_np = self._norm_box_containment(pb_norm, np_b)
+                                    if ov_np >= 0.32 or (ct_np >= 0.58 and (0.45 * p_area_n) <= np_area <= (2.4 * p_area_n)):
+                                        veto_by_non_person = True
+                                        break
+                                if veto_by_non_person:
+                                    keep_pose_mask[idx] = False
+                                    continue
+                            # Sub-rule 1b: Uncorroborated nano-pose ghost (e.g. Christmas tree 0.467, empty chair,
+                            # chair backrest behind seated person) below 0.58 is rejected on Frame 1!
+                            if p_conf_i < 0.58:
                                 keep_pose_mask[idx] = False
                                 continue
-                        # Weak uncorroborated pose hallucination with sparse skeleton
-                        if not corroborated_by_obj and p_conf_i < 0.38 and n_kp35 < 5:
-                            keep_pose_mask[idx] = False
-                            continue
+                            if p_conf_i < 0.68 and n_kp35 < 5:
+                                keep_pose_mask[idx] = False
+                                continue
                 # Suppress split duplicate lower-body fragment overlapping a higher-conf full-body pose
                 valid_indices = [i for i in range(len(raw_boxes)) if keep_pose_mask[i]]
                 p_confs = sv_pose_all.confidence if sv_pose_all.confidence is not None else np.ones(len(raw_boxes))
@@ -2399,6 +2471,123 @@ class CameraZoneAnalyzer:
                             continue
                     tracked_persons.append((tid_int, t_box, matched_kps[idx]))
                     person_det_conf[tid_int] = d_conf
+
+        # Layer 2: Class-Agnostic Pixel Liveness & Multi-Scan 80-Class Consensus Eviction
+        # Suppresses ANY static non-human background ghost (chair, Christmas tree, backpack, jacket, handle)
+        # that survives pose or solo obj_person thresholding!
+        diff_gray_frame: Optional[np.ndarray] = None
+        if frame_gray is not None and frame_gray.size > 0:
+            if self._prev_frame_gray is not None and self._prev_frame_gray.shape == frame_gray.shape:
+                diff_gray_frame = cv2.absdiff(frame_gray, self._prev_frame_gray)
+            self._prev_frame_gray = frame_gray.copy()
+
+        face_ok_set = set(face_confirmed_tids or ())
+        id_map_pre = dict(track_identities or {})
+        active_tids_pre = {t for t, _, _ in tracked_persons}
+        if tracked_persons:
+            # 1-to-1 greedy matching across active tracks whenever a NEW 80-class object scan arrived
+            order_tracks = sorted(
+                range(len(tracked_persons)),
+                key=lambda i: (
+                    1 if (id_map_pre.get(tracked_persons[i][0]) or {}).get("employee_id") is not None else 0,
+                    float(person_det_conf.get(tracked_persons[i][0], 0.0)),
+                ),
+                reverse=True,
+            )
+            claimed_live_ops: set[int] = set()
+            live_filtered_tracks: list[tuple[int, np.ndarray, Optional[np.ndarray]]] = []
+            for ti in order_tracks:
+                tid_l, box_l, kps_l = tracked_persons[ti]
+                first_t = self._track_first_seen_ts.setdefault(tid_l, now)
+                age_l = max(0.0, now - first_t)
+                b_norm_l = (
+                    max(0.0, min(1.0, float(box_l[0]) / max(1, frame_w))),
+                    max(0.0, min(1.0, float(box_l[1]) / max(1, frame_h))),
+                    max(0.0, min(1.0, float(box_l[2]) / max(1, frame_w))),
+                    max(0.0, min(1.0, float(box_l[3]) / max(1, frame_h))),
+                )
+                if diff_gray_frame is not None:
+                    gh_f, gw_f = diff_gray_frame.shape[:2]
+                    mx1 = max(0, int(b_norm_l[0] * gw_f))
+                    my1 = max(0, int(b_norm_l[1] * gh_f))
+                    mx2 = min(gw_f, int(b_norm_l[2] * gw_f))
+                    my2 = min(gh_f, int(b_norm_l[3] * gh_f))
+                    if (mx2 - mx1) >= 6 and (my2 - my1) >= 6:
+                        m_val = float(np.mean(diff_gray_frame[my1:my2, mx1:mx2]))
+                        if m_val > self._track_motion_peak.get(tid_l, 0.0):
+                            self._track_motion_peak[tid_l] = m_val
+
+                if has_fresh_obj_scan and self._cached_objects_at > self._track_last_obj_scan_ts.get(tid_l, -999.0):
+                    self._track_last_obj_scan_ts[tid_l] = self._cached_objects_at
+                    best_op_l = -1
+                    best_sc_l = 0.0
+                    for op_i, op in enumerate(obj_persons_live):
+                        if op_i in claimed_live_ops:
+                            continue
+                        ov_l = self._norm_box_iou(b_norm_l, op["bbox_norm"])
+                        ct_l = self._norm_box_containment(b_norm_l, op["bbox_norm"])
+                        if ov_l >= 0.22 or ct_l >= 0.45:
+                            sc_l = ov_l + 0.5 * ct_l
+                            if sc_l > best_sc_l:
+                                best_sc_l = sc_l
+                                best_op_l = op_i
+                    if best_op_l >= 0:
+                        claimed_live_ops.add(best_op_l)
+                        self._track_obj_verified_scans[tid_l] = self._track_obj_verified_scans.get(tid_l, 0) + 1
+                        self._track_obj_missed_scans[tid_l] = 0
+                    elif (
+                        kps_l is None
+                        and len(obj_person_sv) > 0
+                        and any(_bbox_iou(box_l, ob) >= 0.45 for ob in obj_person_sv.xyxy)
+                    ):
+                        # Track originated from an accepted calibrated-seat obj_person box (not a pose ghost);
+                        # do not count it as an 80-class miss — static backpacks are still caught by pixel-liveness below!
+                        self._track_obj_missed_scans[tid_l] = 0
+                    else:
+                        self._track_obj_missed_scans[tid_l] = self._track_obj_missed_scans.get(tid_l, 0) + 1
+
+                is_known_emp = (id_map_pre.get(tid_l) or {}).get("employee_id") is not None
+                is_face_ok = tid_l in face_ok_set
+                obj_ver = self._track_obj_verified_scans.get(tid_l, 0)
+                obj_miss = self._track_obj_missed_scans.get(tid_l, 0)
+                m_peak = self._track_motion_peak.get(tid_l, 0.0)
+                d_cf = float(person_det_conf.get(tid_l, 0.80))
+
+                if not is_known_emp and not is_face_ok:
+                    # High-conf (>=0.78) full-body human poses are protected from momentary 2-scan RF-DETR misses
+                    # (every non-human chair/tree/backrest/backpack hallucination scores 0.25-0.65 < 0.78!).
+                    if obj_ver == 0 and obj_miss >= 2 and (kps_l is None or d_cf < 0.78):
+                        continue
+                    # Static 0-motion ghost with zero 80-class person verification after 2.5s -> drop!
+                    if (
+                        obj_ver == 0
+                        and age_l >= 2.5
+                        and diff_gray_frame is not None
+                        and m_peak < 2.2
+                        and (kps_l is None or d_cf < 0.78)
+                    ):
+                        continue
+                    # Pose-less low-conf static object (e.g. backpack on floor/seat) -> drop!
+                    if (
+                        kps_l is None
+                        and d_cf < 0.55
+                        and age_l >= 2.0
+                        and diff_gray_frame is not None
+                        and m_peak < 2.2
+                    ):
+                        continue
+                live_filtered_tracks.append((tid_l, box_l, kps_l))
+            # Restore original track ordering for deterministic downstream behavior
+            keep_tids_live = {t for t, _, _ in live_filtered_tracks}
+            tracked_persons = [tp for tp in tracked_persons if tp[0] in keep_tids_live]
+
+        # Prune stale per-track consensus counters for vanished tracks
+        for stale_t in [k for k in list(self._track_first_seen_ts.keys()) if k not in active_tids_pre and (now - self._track_first_seen_ts[k]) > 30.0]:
+            self._track_first_seen_ts.pop(stale_t, None)
+            self._track_obj_verified_scans.pop(stale_t, None)
+            self._track_obj_missed_scans.pop(stale_t, None)
+            self._track_last_obj_scan_ts.pop(stale_t, None)
+            self._track_motion_peak.pop(stale_t, None)
 
         # Universal Pose ROI Recovery: if any OCCUPIED seat holds a tracked guest whose skeleton dropped
         # (kps is None -> 'Sitting (Occluded)'), run pose inference on that seat's padded crop so overhead/corner
@@ -3892,6 +4081,18 @@ class CameraZoneAnalyzer:
                     )
             in_zids = person_zones_inside.get(tid) or []
             z_name_p = zone_name_by_id.get(in_zids[0]) if in_zids else None
+            emp_id_ov = int(ident["employee_id"]) if (ident and ident.get("employee_id") is not None) else None
+            det_cf_ov = float(person_det_conf.get(tid, 0.80))
+            human_ver_ov = bool(
+                emp_id_ov is not None
+                or tid in face_ok_set
+                or self._track_obj_verified_scans.get(tid, 0) >= 1
+                or (
+                    not self._cached_objects_has_scan
+                    and det_cf_ov >= 0.65
+                    and (diff_gray_frame is None or self._track_motion_peak.get(tid, 0.0) >= 3.0)
+                )
+            )
             overlay_persons.append(
                 {
                     "tid": tid,
@@ -3901,12 +4102,13 @@ class CameraZoneAnalyzer:
                         float(bbox[2]) / frame_w,
                         float(bbox[3]) / frame_h,
                     ],
-                    "det_conf": round(float(person_det_conf.get(tid, 0.80)), 2),
+                    "det_conf": round(det_cf_ov, 2),
+                    "human_verified": human_ver_ov,
                     "hip_norm": person_hip_norm.get(tid),
                     "torso_norm": person_torso_norm.get(tid),
                     "head_norm": head_norm,
                     "is_staff": bool(hist and hist.is_staff),
-                    "employee_id": int(ident["employee_id"]) if (ident and ident.get("employee_id") is not None) else None,
+                    "employee_id": emp_id_ov,
                     "employee_name": ident.get("name") if ident else None,
                     "employee_role": ident.get("role") if ident else None,
                     "action_label": person_action_label.get(tid, "Sitting"),
@@ -4018,6 +4220,7 @@ class CameraZoneAnalyzer:
                     "activity_reason": str(p.get("activity_reason") or ""),
                     "id_reason": str(p.get("id_reason") or ""),
                     "unknown_cluster_id": str(p.get("unknown_cluster_id") or ""),
+                    "human_verified": bool(p.get("human_verified", True)),
                     "activity": str(p.get("activity_tag") or "Sitting"),
                     "zone_name": p.get("zone_name"),
                 }

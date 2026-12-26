@@ -134,6 +134,7 @@ class VisionEngineService:
         self._last_identities: dict[int, dict[int, dict[str, Any]]] = {}
         self._last_id_reasons: dict[int, dict[int, str]] = {}
         self._last_unknown_clusters: dict[int, dict[int, str]] = {}
+        self._last_face_confirmed_tids: dict[int, set[int]] = {}
         self._face_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="face-rec")
         self._face_futures: dict[int, Future] = {}
         self._object_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="obj-det")
@@ -1385,6 +1386,7 @@ class VisionEngineService:
                     vlm_activities=prev_vlm_acts,
                     frame_bgr=inf_frame,
                     vlm_avg_infer_seconds=self._ema_vlm_s,
+                    face_confirmed_tids=self._last_face_confirmed_tids.get(cid),
                 )
                 # Transparent activity-flip audit log for fast field debugging
                 for op_log in analyzer.last_overlay_persons:
@@ -1553,7 +1555,7 @@ class VisionEngineService:
                 if pending_future is not None and pending_future.done():
                     self._face_futures.pop(cid, None)
                     try:
-                        f_identities, f_att_obs, f_dirty, f_cleared_tids, f_reasons, f_unk_clusters = pending_future.result()
+                        f_identities, f_att_obs, f_dirty, f_cleared_tids, f_reasons, f_unk_clusters, f_face_ok = pending_future.result()
                         act_by_tid = {
                             int(p["tid"]): str(p.get("activity_tag") or "")
                             for p in analyzer.last_overlay_persons
@@ -1585,6 +1587,7 @@ class VisionEngineService:
                             self._last_identities[cid] = merged_ids
                             self._last_id_reasons[cid] = dict(f_reasons or {})
                             self._last_unknown_clusters[cid] = dict(f_unk_clusters or {})
+                            self._last_face_confirmed_tids[cid] = set(f_face_ok or ())
                         for p in analyzer.last_overlay_persons:
                             ptid = int(p["tid"])
                             if ptid in merged_ids:
@@ -1670,7 +1673,7 @@ class VisionEngineService:
                         srt=m_stitch_thresh,
                         dz=door_zones_snapshot,
                         dm=m_door_margin,
-                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int], dict[int, str], dict[int, str]]:
+                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int], dict[int, str], dict[int, str], set[int]]:
                         ids_out, att_out = fm.identify_tracks(
                             raw_frame_bgr=fr,
                             tracked_norms=tn,
@@ -1693,7 +1696,7 @@ class VisionEngineService:
                             door_zones=dz,
                             door_proximity_margin=dm,
                         )
-                        return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids(), fm.get_track_id_reasons(), fm.get_track_unknown_clusters()
+                        return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids(), fm.get_track_id_reasons(), fm.get_track_unknown_clusters(), fm.get_face_confirmed_tids()
 
                     self._face_futures[cid] = self._face_executor.submit(_run_face_job)
                 elif (

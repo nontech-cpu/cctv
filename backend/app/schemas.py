@@ -469,6 +469,7 @@ class PersonMonitorStatus(BaseModel):
     activity_reason: str = ""
     id_reason: str = ""
     unknown_cluster_id: str = ""
+    human_verified: bool = True
     current_phone_started_at: Optional[datetime] = None
     current_phone_session_seconds: float = 0.0
     recent_phone_sessions: list[PhoneSessionSummaryOut] = Field(default_factory=list)

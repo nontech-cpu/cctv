@@ -555,6 +555,28 @@ def _is_back_turned_pose(kps_norm: Any) -> bool:
     return max_ear <= 0.50 or min_ear >= 0.25
 
 
+def _classify_pose_view_bucket(kps_norm: Any) -> str:
+    """Classify person orientation into 'front', 'side', or 'back' for balanced 360° Re-ID gallery slots."""
+    if _is_back_turned_pose(kps_norm):
+        return "back"
+    if kps_norm is None or len(kps_norm) < 7:
+        return "front"
+    nose_vis = float(kps_norm[0][2])
+    l_eye, r_eye = float(kps_norm[1][2]), float(kps_norm[2][2])
+    l_ear, r_ear = float(kps_norm[3][2]), float(kps_norm[4][2])
+    # Single-eye or single-ear visibility asymmetry strongly indicates 55°-90° side view
+    eye_asym = (max(l_eye, r_eye) >= 0.30 and min(l_eye, r_eye) < 0.18)
+    ear_asym = (max(l_ear, r_ear) >= 0.35 and min(l_ear, r_ear) < 0.18)
+    if nose_vis < 0.25 or eye_asym or ear_asym:
+        return "side"
+    if float(kps_norm[5][2]) >= 0.25 and float(kps_norm[6][2]) >= 0.25:
+        sh_w = abs(float(kps_norm[6][0]) - float(kps_norm[5][0]))
+        sh_mid_x = 0.5 * (float(kps_norm[5][0]) + float(kps_norm[6][0]))
+        if sh_w > 0.015 and abs(float(kps_norm[0][0]) - sh_mid_x) > 0.38 * sh_w:
+            return "side"
+    return "front"
+
+
 def _has_valid_human_pose(
     kps_norm: Any,
     bbox_norm: Optional[tuple[float, float, float, float]] = None,
@@ -807,6 +829,7 @@ class _EnrolledProfile:
     session_embeddings: list[np.ndarray] = field(default_factory=list)
     torso_signatures: list[np.ndarray] = field(default_factory=list)
     body_embeddings: list[np.ndarray] = field(default_factory=list)
+    body_view_buckets: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -845,6 +868,8 @@ class _TrackIdentityState:
     no_face_streak: int = 0
     id_reason: str = ""
     unknown_cluster_id: str = ""
+    is_steep_side_face: bool = False
+    face_detected_ever: bool = False
 
 
 def _face_geometry(face: np.ndarray) -> tuple[float, float, float, float, float, float]:
@@ -1194,7 +1219,7 @@ class FaceAttendanceMatcher:
                     if float(base_cent @ nv) < 0.36:
                         continue
                     if not preserved_session or float(np.max(np.stack(preserved_session, axis=0) @ nv)) < 0.95:
-                        if len(preserved_session) < 6:
+                        if len(preserved_session) < 10:
                             preserved_session.append(nv)
             for raw_dt in (item.get("daily_torso_signatures") or []):
                 arr = np.asarray(raw_dt, dtype=np.float32).reshape(-1)
@@ -1239,6 +1264,7 @@ class FaceAttendanceMatcher:
                 session_embeddings=preserved_session,
                 torso_signatures=preserved_torsos,
                 body_embeddings=preserved_bodies,
+                body_view_buckets=["front"] * len(preserved_bodies),
             )
 
         with self._lock:
@@ -1262,27 +1288,48 @@ class FaceAttendanceMatcher:
         face: np.ndarray,
         profiles: dict[int, _EnrolledProfile],
         threshold: float,
+        allow_side_angle: bool = False,
     ) -> None:
-        """Safely cache up to 8 diverse base-verified CCTV front & 3/4 side-view angles (zero drift)."""
-        if len(prof.session_embeddings) >= 8:
+        """Safely cache up to 10 diverse CCTV front & continuous-track 60-85° side-view angles (zero drift)."""
+        if len(prof.session_embeddings) >= 10:
             return
         fw, _, det_score, eye_span, yaw_ratio, pitch_ratio = _face_geometry(face)
-        if fw < 20.0 or det_score < 0.65 or eye_span < 0.14 or yaw_ratio > 1.25 or not (0.20 <= pitch_ratio <= 0.84):
-            return
-        base_max = float(np.max(prof.base_embeddings @ emb))
-        base_cent = float(_normalize_vec(prof.base_embeddings.mean(axis=0)) @ emb)
-        if base_max < max(0.50, threshold + 0.08) or base_cent < max(0.36, threshold - 0.03):
-            return
-        for other_id, other_prof in profiles.items():
-            if other_id == prof.employee_id:
-                continue
-            if (base_max - float(np.max(other_prof.base_embeddings @ emb))) < 0.10:
+        if allow_side_angle:
+            if fw < 16.0 or det_score < 0.50 or eye_span < 0.06 or yaw_ratio > 2.4 or not (0.10 <= pitch_ratio <= 0.92):
                 return
-        if float(np.max(prof.embeddings @ emb)) >= 0.92:
+            self_sim = float(np.max(prof.embeddings @ emb))
+            base_max = float(np.max(prof.base_embeddings @ emb))
+            if self_sim < max(0.30, threshold - 0.05) and base_max < max(0.30, threshold - 0.05):
+                return
+            best_other = 0.0
+            for other_id, other_prof in profiles.items():
+                if other_id == prof.employee_id:
+                    continue
+                if other_prof.centroid.shape[0] != emb.shape[0]:
+                    continue
+                o_sim = float(np.max(other_prof.embeddings @ emb))
+                if o_sim > best_other:
+                    best_other = o_sim
+            # Strict zero-swap margin: never store a side angle that even weakly resembles another employee!
+            if best_other >= 0.30 or (max(self_sim, base_max) - best_other) < 0.10:
+                return
+        else:
+            if fw < 20.0 or det_score < 0.65 or eye_span < 0.14 or yaw_ratio > 1.25 or not (0.20 <= pitch_ratio <= 0.84):
+                return
+            base_max = float(np.max(prof.base_embeddings @ emb))
+            base_cent = float(_normalize_vec(prof.base_embeddings.mean(axis=0)) @ emb)
+            if base_max < max(0.50, threshold + 0.08) or base_cent < max(0.36, threshold - 0.03):
+                return
+            for other_id, other_prof in profiles.items():
+                if other_id == prof.employee_id:
+                    continue
+                if (base_max - float(np.max(other_prof.base_embeddings @ emb))) < 0.10:
+                    return
+        if float(np.max(prof.embeddings @ emb)) >= 0.90:
             return
         with self._lock:
             live_prof = self._profiles.get(prof.employee_id)
-            if live_prof is None or len(live_prof.session_embeddings) >= 8:
+            if live_prof is None or len(live_prof.session_embeddings) >= 10:
                 return
             live_prof.session_embeddings.append(emb.copy())
             all_vecs = np.vstack([live_prof.base_embeddings, np.stack(live_prof.session_embeddings, axis=0)])
@@ -1305,20 +1352,42 @@ class FaceAttendanceMatcher:
             live_prof.torso_signatures.append(tsig.copy())
             self._dirty_cache_emp_ids.add(emp_id)
 
-    def _record_body_embedding(self, emp_id: int, bvec: Optional[np.ndarray]) -> None:
-        """Store up to 18 diverse same-day OSNet 360 embeddings (front/left/right/back/seated/standing)."""
+    def _record_body_embedding(
+        self,
+        emp_id: int,
+        bvec: Optional[np.ndarray],
+        view_bucket: str = "front",
+    ) -> None:
+        """Store up to 18 view-balanced same-day OSNet 360 embeddings (front/side/back never starve each other)."""
         if bvec is None or bvec.shape[0] != BODY_REID_DIM:
             return
+        vb = view_bucket if view_bucket in {"front", "side", "back"} else "front"
         with self._lock:
             live_prof = self._profiles.get(emp_id)
-            if live_prof is None or len(live_prof.body_embeddings) >= 18:
+            if live_prof is None:
                 return
+            # Sync legacy/test profiles where body_embeddings was assigned directly
+            if len(live_prof.body_view_buckets) != len(live_prof.body_embeddings):
+                live_prof.body_view_buckets = ["front"] * len(live_prof.body_embeddings)
             if live_prof.body_embeddings:
                 sim_existing = float(np.max(np.stack(live_prof.body_embeddings, axis=0) @ bvec))
-                # Reject near-duplicates (>=0.92) while accepting dissimilar dark-back/bright-front turns (>=0.22)
-                if sim_existing >= 0.92 or sim_existing < 0.22:
+                # Reject near-duplicates (>=0.88) while accepting dissimilar dark-back/bright-front turns (>=0.22)
+                if sim_existing >= 0.88 or sim_existing < 0.22:
                     return
+            if len(live_prof.body_embeddings) >= 18:
+                vb_count = sum(1 for b in live_prof.body_view_buckets if b == vb)
+                if vb_count >= 6:
+                    return
+                # Evict oldest vector from the most over-represented bucket (>6) so side/back views ALWAYS fit!
+                counts = {k: sum(1 for b in live_prof.body_view_buckets if b == k) for k in ("front", "side", "back")}
+                donor = max(counts, key=lambda k: counts[k])
+                if counts[donor] <= 6:
+                    return
+                evict_idx = next(i for i, b in enumerate(live_prof.body_view_buckets) if b == donor)
+                live_prof.body_embeddings.pop(evict_idx)
+                live_prof.body_view_buckets.pop(evict_idx)
             live_prof.body_embeddings.append(bvec.copy())
+            live_prof.body_view_buckets.append(vb)
             self._dirty_cache_emp_ids.add(emp_id)
 
     def _record_negative_body(self, bvec: Optional[np.ndarray]) -> None:
@@ -1370,6 +1439,7 @@ class FaceAttendanceMatcher:
                 prof.session_embeddings.clear()
                 prof.torso_signatures.clear()
                 prof.body_embeddings.clear()
+                prof.body_view_buckets.clear()
                 prof.embeddings = prof.base_embeddings
                 prof.centroid = _normalize_vec(prof.base_embeddings.mean(axis=0))
 
@@ -1382,7 +1452,7 @@ class FaceAttendanceMatcher:
             return {
                 "employee_id": emp_id,
                 "date_str": self._cache_date_str,
-                "daily_face_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.session_embeddings[-8:]],
+                "daily_face_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.session_embeddings[-10:]],
                 "daily_torso_signatures": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.torso_signatures[-6:]],
                 "daily_body_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.body_embeddings[-24:]],
             }
@@ -1440,6 +1510,15 @@ class FaceAttendanceMatcher:
                 tid: st.unknown_cluster_id
                 for tid, st in self._track_states.items()
                 if st.locked_emp_id is None and st.unknown_cluster_id
+            }
+
+    def get_face_confirmed_tids(self) -> set[int]:
+        """Return track IDs where SCRFD has confirmed a real human face (feeds human_verified authenticity gate)."""
+        with self._lock:
+            return {
+                tid
+                for tid, st in self._track_states.items()
+                if st.face_detected_ever or st.locked_emp_id is not None
             }
 
     def _assign_unknown_cluster(
@@ -1528,16 +1607,21 @@ class FaceAttendanceMatcher:
                 bvecs = self._body_reid.extract_dual(raw_frame_bgr, inner_box, kps_norm=kps_norm) or []
                 if not bvecs:
                     bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_norm) or []
+            vb_manual = _classify_pose_view_bucket(kps_norm)
             for bv in bvecs:
                 with self._lock:
                     live_p = self._profiles.get(eid_out)
                     if live_p is None:
                         break
+                    if len(live_p.body_view_buckets) != len(live_p.body_embeddings):
+                        live_p.body_view_buckets = ["front"] * len(live_p.body_embeddings)
                     if live_p.body_embeddings and float(np.max(np.stack(live_p.body_embeddings, axis=0) @ bv)) >= 0.92:
                         continue
                     if len(live_p.body_embeddings) >= 18:
                         live_p.body_embeddings.pop(0)
+                        live_p.body_view_buckets.pop(0)
                     live_p.body_embeddings.append(bv.copy())
+                    live_p.body_view_buckets.append(vb_manual)
                     self._dirty_cache_emp_ids.add(eid_out)
                     vectors_added += 1
             if bvecs:
@@ -1678,6 +1762,11 @@ class FaceAttendanceMatcher:
         head_map = head_norms or {}
         bbox_map = {tid: bbox_norm for tid, bbox_norm in tracked_norms}
         back_turned_tids = {tid for tid, kp in kps_map.items() if _is_back_turned_pose(kp)}
+        side_profile_tids = {
+            tid
+            for tid, kp in kps_map.items()
+            if _classify_pose_view_bucket(kp) == "side"
+        }
         door_polys_all = [
             dz.get("points", [])
             for dz in (door_zones or [])
@@ -1724,8 +1813,16 @@ class FaceAttendanceMatcher:
                 # AND even if YOLO hallucinated noisy ear keypoints on their hair!
                 st_a_ov = self._track_states.get(tid_a)
                 st_b_ov = self._track_states.get(tid_b)
-                a_is_no_face = (tid_a in back_turned_tids) or (st_a_ov is not None and st_a_ov.no_face_streak >= 2)
-                b_is_no_face = (tid_b in back_turned_tids) or (st_b_ov is not None and st_b_ov.no_face_streak >= 2)
+                a_is_no_face = (
+                    (tid_a in back_turned_tids)
+                    or (st_a_ov is not None and (st_a_ov.no_face_streak >= 2 or st_a_ov.is_steep_side_face))
+                )
+                b_is_no_face = (
+                    (tid_b in back_turned_tids)
+                    or (st_b_ov is not None and (st_b_ov.no_face_streak >= 2 or st_b_ov.is_steep_side_face))
+                )
+                a_is_side_clean = (tid_a in side_profile_tids or (st_a_ov is not None and st_a_ov.is_steep_side_face)) and (ov_iou < 0.28 and torso_ov < 0.12)
+                b_is_side_clean = (tid_b in side_profile_tids or (st_b_ov is not None and st_b_ov.is_steep_side_face)) and (ov_iou < 0.28 and torso_ov < 0.12)
                 a_fg_back = a_is_no_face and (box_a[3] > box_b[3] + 0.035)
                 b_fg_back = b_is_no_face and (box_b[3] > box_a[3] + 0.035)
                 if torso_ov >= 0.12 or (ov_iou >= 0.25):
@@ -1734,9 +1831,9 @@ class FaceAttendanceMatcher:
                     if not b_fg_back:
                         torso_overlapping_tids.add(tid_b)
                 if ov_iou >= 0.14:
-                    if not a_fg_back and (not a_is_no_face or ov_iou >= 0.34 or torso_ov >= 0.18):
+                    if not a_fg_back and not a_is_side_clean and (not a_is_no_face or ov_iou >= 0.34 or torso_ov >= 0.18):
                         reid_blocked_tids.add(tid_a)
-                    if not b_fg_back and (not b_is_no_face or ov_iou >= 0.34 or torso_ov >= 0.18):
+                    if not b_fg_back and not b_is_side_clean and (not b_is_no_face or ov_iou >= 0.34 or torso_ov >= 0.18):
                         reid_blocked_tids.add(tid_b)
         track_to_face_ctx: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
 
@@ -2003,10 +2100,21 @@ class FaceAttendanceMatcher:
                     if st.locked_emp_id is None:
                         st.no_face_streak = min(30, st.no_face_streak + 1)
                         if not st.id_reason:
-                            st.id_reason = "back view · no face" if tid in back_turned_tids else "no usable face"
+                            st.id_reason = (
+                                "back view · no face"
+                                if tid in back_turned_tids
+                                else ("side view · no face" if tid in side_profile_tids else "no usable face")
+                            )
                     continue
-                st.no_face_streak = 0
                 face_img, best_face, up_scale = ctx
+                st.face_detected_ever = True
+                _, _, _, eye_chk, yaw_chk, _ = _face_geometry(best_face)
+                steep_side_now = bool(yaw_chk > 1.05 or eye_chk < 0.14)
+                st.is_steep_side_face = steep_side_now
+                if not steep_side_now:
+                    st.no_face_streak = 0
+                elif st.locked_emp_id is None:
+                    st.no_face_streak = min(30, st.no_face_streak + 1)
                 aligned = self._recognizer.align_crop(face_img, best_face)
                 emb = self._recognizer.feature(aligned)
 
@@ -2052,7 +2160,18 @@ class FaceAttendanceMatcher:
                             st.strong_face_verified = True
                             self._face_verified_today.add(st.locked_emp_id)
                             self._maybe_adapt_session_gallery(
-                                locked_prof, emb, best_face, profiles, match_threshold
+                                locked_prof, emb, best_face, profiles, match_threshold, allow_side_angle=False
+                            )
+                        elif (
+                            st.strong_face_verified
+                            and tid not in overlapping_tids
+                            and native_fw_v >= 16.0
+                            and det_v >= 0.50
+                        ):
+                            # Continuous-track safe side-profile self-enrollment:
+                            # This track was ALREADY frontally verified; learn its live 60-85° desk side angle!
+                            self._maybe_adapt_session_gallery(
+                                locked_prof, emb, best_face, profiles, match_threshold, allow_side_angle=True
                             )
                         continue
                     if overlapped_by_other and st.strong_face_verified:
@@ -2500,8 +2619,9 @@ class FaceAttendanceMatcher:
                     bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
                     if bvecs:
                         st.last_body_vecs = bvecs
+                    vb_t = _classify_pose_view_bucket(kps_map.get(tid))
                     for bv in bvecs:
-                        self._record_body_embedding(st.locked_emp_id, bv)
+                        self._record_body_embedding(st.locked_emp_id, bv, view_bucket=vb_t)
                 elif (
                     tid in overlapping_tids
                     and st.strong_face_verified
@@ -2520,8 +2640,9 @@ class FaceAttendanceMatcher:
                         t_bvecs = self._body_reid.extract_dual(raw_frame_bgr, hsh_box, kps_norm=None) or []
                     if t_bvecs:
                         st.last_body_vecs = t_bvecs
+                    vb_t = _classify_pose_view_bucket(kps_map.get(tid))
                     for bv in t_bvecs:
-                        self._record_body_embedding(st.locked_emp_id, bv)
+                        self._record_body_embedding(st.locked_emp_id, bv, view_bucket=vb_t)
                 elif st.locked_by_body_reid and st.locked_emp_id in profiles and tid not in reid_blocked_tids:
                     q_box = torso_boxes[tid] if (tid in overlapping_tids and tid in torso_boxes) else bbox_norm
                     q_kps = None if (tid in overlapping_tids and tid in torso_boxes) else kps_map.get(tid)
@@ -2648,8 +2769,9 @@ class FaceAttendanceMatcher:
                 for tid, bbox_norm in tracked_norms:
                     st = self._track_states.get(tid)
                     is_back_tid = (tid in back_turned_tids) or (st is not None and st.no_face_streak >= 2)
+                    is_side_unmatched = (tid in side_profile_tids) or (st is not None and st.is_steep_side_face)
                     is_door_tid = tid in doorway_cropped_tids
-                    is_no_face_reid = is_back_tid or is_door_tid
+                    is_no_face_reid = is_back_tid or is_door_tid or is_side_unmatched
                     if st is None or st.locked_emp_id is not None:
                         continue
                     if tid in reid_blocked_tids:
@@ -2761,8 +2883,10 @@ class FaceAttendanceMatcher:
                     assigned_reid_tids.add(tid)
                     is_no_face_p = (
                         (tid in back_turned_tids)
+                        or (tid in side_profile_tids)
                         or (tid in doorway_cropped_tids)
                         or st.no_face_streak >= 2
+                        or st.is_steep_side_face
                     )
                     req_reid_hits = (
                         1

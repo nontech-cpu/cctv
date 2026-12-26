@@ -709,3 +709,64 @@ def test_multi_chat_id_and_today_backfill_digest(monkeypatch):
         assert "Parul has reached office at 11:50" in sent_batches[0]["text"]
     finally:
         db.close()
+
+
+def test_unknown_visitor_alert_ignores_unverified_non_human_objects():
+    """Unverified non-human ghosts (human_verified=False) MUST NEVER fire UNKNOWN_VISITOR_ALERT or Telegram snapshots."""
+    from app.schemas import PersonMonitorStatus
+
+    db = SessionLocal()
+    try:
+        cam, _, _ = _seed_camera_and_employees(db)
+        settings = db.query(SystemSettings).first()
+        settings.unknown_visitor_alert_enabled = False
+        settings.unknown_face_telegram_enabled = True
+        settings.unknown_visitor_dwell_seconds = 15.0
+        settings.unknown_visitor_cooldown_seconds = 60.0
+        db.commit()
+
+        t0 = utcnow()
+        lt0 = datetime(2026, 12, 26, 7, 42)
+        # 1. Ghost chair / Christmas tree / backpack (human_verified=False) -> 0 alerts even after 60s dwell!
+        ghost = [
+            PersonMonitorStatus(
+                track_id=4072,
+                name="Person 4072",
+                activity="Standing",
+                dwell_seconds=90.0,
+                unknown_cluster_id="unk_ghost_1",
+                human_verified=False,
+            )
+        ]
+        assert (
+            evaluate_unknown_visitor_alerts(
+                db, cam.id, cam.name, ghost, settings, now=t0, local_now_override=lt0
+            )
+            == []
+        )
+        alerts_ghost = evaluate_unknown_visitor_alerts(
+            db, cam.id, cam.name, ghost, settings, now=t0 + timedelta(seconds=60), local_now_override=lt0 + timedelta(seconds=60)
+        )
+        assert alerts_ghost == [], f"Non-human ghost fired UNKNOWN alert: {alerts_ghost}"
+
+        # 2. Genuine human stranger (human_verified=True) -> fires cleanly once after dwell!
+        real_stranger = [
+            PersonMonitorStatus(
+                track_id=256,
+                name="Person 256",
+                activity="Standing",
+                dwell_seconds=25.0,
+                unknown_cluster_id="unk_real_1",
+                human_verified=True,
+            )
+        ]
+        evaluate_unknown_visitor_alerts(
+            db, cam.id, cam.name, real_stranger, settings, now=t0 + timedelta(seconds=70), local_now_override=lt0 + timedelta(seconds=70)
+        )
+        alerts_real = evaluate_unknown_visitor_alerts(
+            db, cam.id, cam.name, real_stranger, settings, now=t0 + timedelta(seconds=90), local_now_override=lt0 + timedelta(seconds=90)
+        )
+        assert len(alerts_real) == 1
+        assert alerts_real[0].event_type == "UNKNOWN_VISITOR_ALERT"
+    finally:
+        db.close()

@@ -983,3 +983,144 @@ def test_hat_occluded_verified_employee_recovers_via_osnet_and_unknown_cluster_p
     )
     assert 299 not in out2
     assert matcher.get_track_unknown_clusters().get(299) == c1
+
+
+def test_view_bucketed_body_gallery_preserves_side_and_back_slots(tmp_path):
+    """Filling 18 front-view vectors MUST NOT starve side/back view buckets; eviction keeps all 3 angles."""
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher
+
+    rng = np.random.default_rng(777)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    v_emp = _unit(rng.standard_normal(512))
+    matcher.reload_employees(
+        [{"id": 71, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_emp.tolist()]}]
+    )
+    anchor = _unit(rng.standard_normal(BODY_REID_DIM))
+    matcher._record_body_embedding(71, anchor, view_bucket="front")
+    # Insert 17 distinct front-view vectors (cosine ~0.55..0.75 to anchor, <0.88 pairwise) to fill all 18 slots
+    for _ in range(17):
+        noise = _unit(rng.standard_normal(BODY_REID_DIM))
+        vec = _unit(0.60 * anchor + 0.80 * noise)
+        matcher._record_body_embedding(71, vec, view_bucket="front")
+    prof = matcher._profiles[71]
+    assert len(prof.body_embeddings) == 18
+
+    # Now side-view and back-view arrive -> MUST evict oldest 'front' (>6) and preserve BOTH 'side' & 'back'!
+    side_vec = _unit(0.55 * anchor + 0.835 * _unit(rng.standard_normal(BODY_REID_DIM)))
+    back_vec = _unit(0.52 * anchor + 0.854 * _unit(rng.standard_normal(BODY_REID_DIM)))
+    matcher._record_body_embedding(71, side_vec, view_bucket="side")
+    matcher._record_body_embedding(71, back_vec, view_bucket="back")
+    assert len(prof.body_embeddings) == 18
+    assert len(prof.body_view_buckets) == 18
+    assert "side" in prof.body_view_buckets
+    assert "back" in prof.body_view_buckets
+
+
+def test_continuous_verified_track_learns_side_profile_and_recovers_without_swap(tmp_path):
+    """Side-profile adaptation accepts safe continuous tracks, blocks coworker drift, and recovers seated side-profile via OSNet."""
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(888)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    v_deepak = _unit(rng.standard_normal(512))
+    v_meeth = _unit(rng.standard_normal(512))
+    matcher.reload_employees(
+        [
+            {"id": 81, "name": "Deepak", "role": "employee", "active": True, "face_embeddings": [v_deepak.tolist()]},
+            {"id": 82, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]},
+        ]
+    )
+
+    # 1. Safe continuous-track side-profile face adaptation (YuNet [x,y,w,h, 5lm..., score]: eye_span=0.09, yaw=1.78, det=0.58)
+    side_face_arr = np.array(
+        [100.0, 100.0, 40.0, 45.0, 110.0, 116.0, 113.6, 116.0, 118.2, 125.0, 114.0, 135.0, 122.0, 135.0, 0.58],
+        dtype=np.float32,
+    )
+    side_deepak = _unit(0.55 * v_deepak + 0.835 * _unit(rng.standard_normal(512)))
+    side_deepak = _unit(side_deepak - float(np.dot(side_deepak, v_meeth)) * v_meeth)
+    prof_deepak = matcher._profiles[81]
+    assert len(prof_deepak.session_embeddings) == 0
+    matcher._maybe_adapt_session_gallery(
+        prof_deepak, side_deepak, side_face_arr, matcher._profiles, threshold=0.40, allow_side_angle=True
+    )
+    assert len(prof_deepak.session_embeddings) == 1, "Safe continuous-track side-profile face failed to adapt!"
+
+    # 2. Drift guard: embedding close to Meethanshu (>=0.30) MUST be rejected!
+    drift_vec = _unit(0.55 * v_deepak + 0.45 * v_meeth)
+    matcher._maybe_adapt_session_gallery(
+        prof_deepak, drift_vec, side_face_arr, matcher._profiles, threshold=0.40, allow_side_angle=True
+    )
+    assert len(prof_deepak.session_embeddings) == 1, "Side-profile adaptation allowed cross-employee drift!"
+
+    # 3. Seated side-profile track (#43) sitting behind locked Meethanshu (#10) with slight outer overlap (torso_ov=0.0)
+    #    MUST recover Deepak via 360 OSNet Re-ID without swapping!
+    b_deepak = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_meeth = _unit(rng.standard_normal(BODY_REID_DIM))
+    matcher._face_verified_today.add(81)
+    matcher._profiles[81].body_embeddings = [b_deepak]
+    matcher._profiles[81].body_view_buckets = ["side"]
+    matcher._profiles[82].body_embeddings = [b_meeth]
+    matcher._profiles[82].body_view_buckets = ["front"]
+
+    raw_o = rng.standard_normal(BODY_REID_DIM)
+    ortho = _unit(raw_o - float(np.dot(b_deepak, raw_o)) * b_deepak)
+    b_deepak_side = _unit(0.75 * b_deepak + 0.66 * ortho)
+
+    class _MockReIDSide:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_deepak_side]
+
+    class _NoDetSide:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReIDSide()
+    matcher._detector = _NoDetSide()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+
+    # Steep side-profile pose for track 43 (one eye + one ear visible, nose offset)
+    kp_side_43 = np.zeros((17, 3), dtype=np.float32)
+    kp_side_43[0] = [0.38, 0.38, 0.72]
+    kp_side_43[1] = [0.37, 0.37, 0.65]
+    kp_side_43[2] = [0.36, 0.37, 0.05]  # far eye occluded
+    kp_side_43[3] = [0.35, 0.38, 0.78]
+    kp_side_43[4] = [0.34, 0.38, 0.04]  # far ear occluded
+    kp_side_43[5:7] = [[0.33, 0.45, 0.90], [0.39, 0.45, 0.85]]
+
+    kp_meeth_10 = np.zeros((17, 3), dtype=np.float32)
+    kp_meeth_10[0] = [0.35, 0.62, 0.90]
+    kp_meeth_10[5:7] = [[0.28, 0.68, 0.92], [0.42, 0.68, 0.92]]
+
+    matcher._track_states[10] = _TrackIdentityState(
+        locked_emp_id=82, locked_name="Meethanshu", locked_role="employee", locked_conf=0.85,
+        strong_face_verified=True, face_detected_ever=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    out = {}
+    for t_s in (100.5, 101.0):
+        out, _ = matcher.identify_tracks(
+            raw_frame_bgr=frame,
+            tracked_norms=[
+                (10, (0.25, 0.56, 0.46, 0.92)),
+                (43, (0.28, 0.33, 0.42, 0.64)),  # slight outer overlap (~0.15) with Meethanshu, inner torsos disjoint!
+            ],
+            kps_norms={10: kp_meeth_10, 43: kp_side_43},
+            now=t_s,
+            enable_body_reid=True,
+            body_reid_threshold=0.62,
+        )
+    assert out.get(43, {}).get("name") == "Deepak", f"Seated side-profile #43 stayed unnamed: {out}"
+    assert out.get(10, {}).get("name") == "Meethanshu"
+    assert 10 in matcher.get_face_confirmed_tids()

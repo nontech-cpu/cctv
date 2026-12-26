@@ -1556,7 +1556,7 @@ def get_vision_employees(date_str: Optional[str] = Query(default=None), db: Sess
             try:
                 cached = json.loads(emp.daily_reid_json)
                 if isinstance(cached, dict):
-                    daily_faces = list(cached.get("daily_face_embeddings") or [])[:8]
+                    daily_faces = list(cached.get("daily_face_embeddings") or [])[:10]
                     daily_torsos = list(cached.get("daily_torso_signatures") or [])[:6]
                     daily_bodies = list(cached.get("daily_body_embeddings") or [])[:24]
             except (TypeError, json.JSONDecodeError):
@@ -1588,7 +1588,7 @@ def save_vision_employee_daily_cache(
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
     cache_obj = {
-        "daily_face_embeddings": payload.daily_face_embeddings[-8:],
+        "daily_face_embeddings": payload.daily_face_embeddings[-10:],
         "daily_torso_signatures": payload.daily_torso_signatures[-6:],
         "daily_body_embeddings": payload.daily_body_embeddings[-24:],
     }

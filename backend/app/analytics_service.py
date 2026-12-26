@@ -316,6 +316,9 @@ def evaluate_unknown_visitor_alerts(
         emp_id = _person_attr(p, "employee_id")
         if emp_id is not None:
             continue
+        # Strict human authenticity gate: NEVER alert or capture Telegram snapshot for unverified static objects!
+        if not bool(_person_attr(p, "human_verified", True)):
+            continue
         id_reason = str(_person_attr(p, "id_reason", "") or "").strip().lower()
         if id_reason == "verifying face...":
             continue

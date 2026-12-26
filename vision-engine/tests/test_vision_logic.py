@@ -3702,6 +3702,87 @@ def test_stationary_person_in_front_of_main_door_not_false_exit():
     assert 7 not in main_ids and 7 not in inner_ids
 
 
+def test_universal_human_authenticity_rejects_chair_tree_backpack_and_chair_behind_seated_person():
+    """Universal non-hardcoded consensus + 1-to-1 matching + pixel liveness rejects chairs, trees, backpacks & backrests."""
+    fw, fh = 640, 360
+    th = DynamicThresholds()
+    gray = np.full((fh, fw), 110, dtype=np.uint8)
+
+    def _kp(cx: float, cy: float) -> np.ndarray:
+        kp = np.zeros((17, 3), dtype=np.float32)
+        kp[0] = [cx, cy - 55, 0.90]
+        kp[3] = [cx - 8, cy - 55, 0.85]
+        kp[4] = [cx + 8, cy - 55, 0.85]
+        kp[5] = [cx - 22, cy - 28, 0.92]
+        kp[6] = [cx + 22, cy - 28, 0.92]
+        kp[7] = [cx - 28, cy + 5, 0.88]
+        kp[8] = [cx + 28, cy + 5, 0.88]
+        kp[9] = [cx - 20, cy + 25, 0.88]
+        kp[10] = [cx + 20, cy + 25, 0.88]
+        kp[11] = [cx - 18, cy + 32, 0.90]
+        kp[12] = [cx + 18, cy + 32, 0.90]
+        return kp
+
+    # 1. Empty office chair (pose=0.45 + RF-DETR chair=0.92, 0 persons) -> 0 overlay persons
+    an1 = CameraZoneAnalyzer(camera_id=901)
+    pose_chair = _make_pose_result([[20, 160, 105, 280]], [_kp(62, 220)], [0.45])
+    det_chair = _make_det_result([[18, 158, 108, 282]], [56], [0.92])
+    det_chair.names[56] = "chair"
+    an1.process_frame((fh, fw), pose_chair, det_chair, th, now=100.0, frame_gray=gray)
+    assert len(an1.last_overlay_persons) == 0, f"Empty chair survived: {an1.last_overlay_persons}"
+
+    # 2. IR Night-Vision Christmas tree (pose=0.467 with 11 kps + RF-DETR tv=0.42 & chair=0.25, 0 persons) -> 0 persons
+    an2 = CameraZoneAnalyzer(camera_id=902)
+    pose_tree = _make_pose_result([[340, 62, 425, 222]], [_kp(382, 140)], [0.467])
+    det_tree = _make_det_result([[355, 132, 424, 212], [350, 75, 420, 210]], [62, 56], [0.42, 0.25])
+    det_tree.names.update({56: "chair", 62: "tv"})
+    an2.process_frame((fh, fw), pose_tree, det_tree, th, now=100.0, frame_gray=gray)
+    assert len(an2.last_overlay_persons) == 0, f"Christmas tree survived: {an2.last_overlay_persons}"
+
+    # 3. Black backpack on floor (0 pose + RF-DETR person=0.260) -> 0 persons globally AND evicted statically in desk zone
+    an3 = CameraZoneAnalyzer(camera_id=903)
+    empty_pose = Results(
+        orig_img=np.zeros((fh, fw, 3), dtype=np.uint8),
+        path="ram://frame",
+        names={0: "person"},
+        boxes=torch.empty((0, 6), dtype=torch.float32),
+    )
+    det_pack = _make_det_result([[250, 96, 294, 166]], [0], [0.260])
+    an3.process_frame((fh, fw), empty_pose, det_pack, th, now=100.0, frame_gray=gray)
+    assert len(an3.last_overlay_persons) == 0, f"Un-zoned 0.26 backpack survived: {an3.last_overlay_persons}"
+    an3.update_zones([
+        ZoneConfig(id=1, camera_id=903, name="Desk Back", zone_type="desk", points=[[0.35, 0.20], [0.55, 0.20], [0.55, 0.55], [0.35, 0.55]], state="EMPTY")
+    ])
+    for t_s in (101.0, 102.0, 103.5):
+        an3.process_frame((fh, fw), empty_pose, det_pack, th, now=t_s, frame_gray=gray)
+    assert len(an3.last_overlay_persons) == 0, f"Static 0.26 backpack inside desk zone was not evicted: {an3.last_overlay_persons}"
+
+    # 4. Seated Meethanshu (pose=0.88 + RF-DETR person=0.91) + chair backrest behind him (pose=0.48, IoU~0.35 with Meethanshu + chair=0.83)
+    #    1-to-1 matching gives the single RF-DETR person box ONLY to Meethanshu -> chair backrest rejected on Frame 1!
+    an4 = CameraZoneAnalyzer(camera_id=904)
+    meeth_box = [170, 195, 290, 345]
+    backrest_box = [130, 190, 235, 335]  # overlaps Meethanshu ~0.35 IoU (previously stole corroborated_by_obj!)
+    pose_pair = _make_pose_result([meeth_box, backrest_box], [_kp(230, 265), _kp(180, 260)], [0.88, 0.48])
+    det_pair = _make_det_result([meeth_box, [126, 188, 240, 340]], [0, 56], [0.91, 0.83])
+    det_pair.names[56] = "chair"
+    an4.process_frame((fh, fw), pose_pair, det_pair, th, now=100.0, frame_gray=gray)
+    assert len(an4.last_overlay_persons) == 1, f"Chair backrest behind Meethanshu leaked: {an4.last_overlay_persons}"
+    assert an4.last_overlay_persons[0]["human_verified"] is True
+
+    # 5. Uncorroborated static background ghost (pose=0.65, 0 RF-DETR persons, 0 pixel motion) -> evicted by Layer 2!
+    an5 = CameraZoneAnalyzer(camera_id=905)
+    pose_static = _make_pose_result([[460, 110, 540, 270]], [_kp(500, 185)], [0.65])
+    det_empty = Results(
+        orig_img=np.zeros((fh, fw, 3), dtype=np.uint8),
+        path="ram://frame",
+        names={0: "person"},
+        boxes=torch.empty((0, 6), dtype=torch.float32),
+    )
+    for t_s in (200.0, 201.5, 203.0):
+        an5.process_frame((fh, fw), pose_static, det_empty, th, now=t_s, frame_gray=gray)
+    assert len(an5.last_overlay_persons) == 0, f"Static 0.65 ghost survived Layer 2 eviction: {an5.last_overlay_persons}"
+
+
 
 
 
