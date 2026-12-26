@@ -22,6 +22,7 @@ class VisionSettings(BaseSettings):
     model_cache_dir: str = DEFAULT_MODELS_DIR
     auto_hardware_tune: bool = True
     license_key: str = "VISIONOPS-OFFICE-2026"
+    gemini_api_key: str = ""
 
     def resolved_model_cache_dir(self) -> str:
         raw = (self.model_cache_dir or "").strip()

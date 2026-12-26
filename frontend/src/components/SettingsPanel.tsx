@@ -997,11 +997,12 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                                       e.target.value === "clip_fast"
                                         ? "CLIP-ViT-B/32-OV"
                                         : e.target.value === "gemini_api"
-                                        ? "gemini-2.5-flash"
+                                        ? "gemini-3.1-flash-lite"
                                         : e.target.value === "openvino_local" &&
                                           (!prev.vlm_model_id ||
                                             prev.vlm_model_id === "CLIP-ViT-B/32-OV" ||
-                                            prev.vlm_model_id === "gemini-2.5-flash")
+                                            prev.vlm_model_id === "gemini-2.5-flash" ||
+                                            prev.vlm_model_id === "gemini-3.1-flash-lite")
                                         ? "llmware/Qwen2.5-VL-3B-Instruct-ov-int4"
                                         : prev.vlm_model_id,
                                   }
@@ -1032,7 +1033,7 @@ export function SettingsPanel({ cameras, hardware, onRefresh }: Props) {
                           }
                           placeholder={
                             form.vlm_backend === "gemini_api"
-                              ? "gemini-2.5-flash"
+                              ? "gemini-3.1-flash-lite"
                               : "CLIP-ViT-B/32-OV"
                           }
                           className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"

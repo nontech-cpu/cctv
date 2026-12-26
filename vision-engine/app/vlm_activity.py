@@ -36,7 +36,8 @@ logger = logging.getLogger("vision-engine.vlm")
 
 DEFAULT_CLIP_FAST_MODEL = "CLIP-ViT-B/32-OV"
 DEFAULT_LOCAL_VLM_MODEL = "llmware/Qwen2.5-VL-3B-Instruct-ov-int4"
-DEFAULT_GEMINI_VLM_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_VLM_MODEL = "gemini-3.1-flash-lite"
+_DEPRECATED_GEMINI_MODELS = frozenset({"gemini-2.5-flash", "gemini-2.5-flash-lite"})
 OPEN_VOCAB_VLM_BACKENDS: frozenset[str] = frozenset({"gemini_api", "openai_compatible", "openvino_local"})
 CLIP_PROMPT_VERSION = 2
 _CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
@@ -462,10 +463,22 @@ class VLMActivityEngine:
                 "model": DEFAULT_CLIP_FAST_MODEL,
             }
         if backend == "gemini_api":
-            has_key = bool((cfg.api_key if cfg else "").strip() or os.environ.get("GEMINI_API_KEY", "").strip())
+            env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+            if not env_key:
+                try:
+                    from app.config import get_vision_settings
+
+                    env_key = (get_vision_settings().gemini_api_key or "").strip()
+                except Exception:
+                    env_key = ""
+            has_key = bool((cfg.api_key if cfg else "").strip() or env_key)
             g_model = (
                 DEFAULT_GEMINI_VLM_MODEL
-                if (not model_id or model_id in {DEFAULT_CLIP_FAST_MODEL, DEFAULT_LOCAL_VLM_MODEL})
+                if (
+                    not model_id
+                    or model_id in {DEFAULT_CLIP_FAST_MODEL, DEFAULT_LOCAL_VLM_MODEL}
+                    or model_id in _DEPRECATED_GEMINI_MODELS
+                )
                 else model_id
             )
             if not has_key:
@@ -861,9 +874,20 @@ class VLMActivityEngine:
         """Query Google Gemini Vision REST API directly (zero extra deps, ~0.4s latency, 0% local CPU load)."""
         api_key = (cfg.api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
         if not api_key:
+            try:
+                from app.config import get_vision_settings
+
+                api_key = (get_vision_settings().gemini_api_key or "").strip()
+            except Exception:
+                api_key = ""
+        if not api_key:
             return None
         model_name = (cfg.model_id or "").strip()
-        if not model_name or model_name in {DEFAULT_CLIP_FAST_MODEL, DEFAULT_LOCAL_VLM_MODEL}:
+        if (
+            not model_name
+            or model_name in {DEFAULT_CLIP_FAST_MODEL, DEFAULT_LOCAL_VLM_MODEL}
+            or model_name in _DEPRECATED_GEMINI_MODELS
+        ):
             model_name = DEFAULT_GEMINI_VLM_MODEL
         base_override = (cfg.api_base_url or "").strip().rstrip("/")
         if base_override and "generativelanguage.googleapis.com" in base_override:
@@ -891,6 +915,7 @@ class VLMActivityEngine:
                 "temperature": 0.1,
                 "maxOutputTokens": 140,
                 "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingBudget": 0},
             },
         }
         try:
