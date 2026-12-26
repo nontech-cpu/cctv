@@ -215,7 +215,7 @@ class VisionEngineService:
             min_person_zone_overlap=float(s.get("min_person_zone_overlap", 0.25)),
             enable_hires_call_fallback=bool(s.get("enable_hires_call_fallback", True)),
             attendance_enabled=bool(s.get("attendance_enabled", True)),
-            face_match_threshold=float(s.get("face_match_threshold", 0.35)),
+            face_match_threshold=float(s.get("face_match_threshold", 0.40)),
             attendance_exit_grace_seconds=float(s.get("attendance_exit_grace_seconds", 45.0)),
             attendance_recheck_seconds=float(s.get("attendance_recheck_seconds", 3.0)),
             face_roi_recheck_seconds=float(s.get("face_roi_recheck_seconds", 0.25)),
@@ -1571,7 +1571,12 @@ class VisionEngineService:
                             # never let a stale async job silently wipe a carried-over / newly locked employee name!
                             for ctid in f_cleared_tids:
                                 if ctid not in f_identities:
-                                    merged_ids.pop(ctid, None)
+                                    removed_id = merged_ids.pop(ctid, None)
+                                    if removed_id and removed_id.get("employee_id") is not None:
+                                        r_eid = int(removed_id["employee_id"])
+                                        prev_rec = analyzer._recent_verified_identities.get(r_eid)
+                                        if prev_rec is not None and int(prev_rec.get("tid", -1)) == int(ctid):
+                                            analyzer._recent_verified_identities.pop(r_eid, None)
                             for k_id, v_id in f_identities.items():
                                 new_emp = v_id.get("employee_id")
                                 if new_emp is not None:

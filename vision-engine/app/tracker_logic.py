@@ -3974,12 +3974,32 @@ class CameraZoneAnalyzer:
                 id_map[tid_k] = ident_v
         zone_name_by_id = {z.id: z.name for z in self.zones}
         active_emp_ids_now: set[int] = set()
+        # Pre-compute head_norm per track so head-anchored 0-frame carryover survives downward box stretching (Parul -> Person 13)
+        person_head_norm_pre: dict[int, tuple[float, float]] = {}
+        for tid_h, bbox_h, kps_h in tracked_persons:
+            if kps_h is not None:
+                h_pts_p = [
+                    (float(kps_h[i_h, 0]) / max(1, frame_w), float(kps_h[i_h, 1]) / max(1, frame_h))
+                    for i_h in (0, 1, 2, 3, 4)
+                    if i_h < len(kps_h) and float(kps_h[i_h, 2]) >= 0.25
+                ]
+                if h_pts_p:
+                    person_head_norm_pre[tid_h] = (
+                        sum(p[0] for p in h_pts_p) / len(h_pts_p),
+                        sum(p[1] for p in h_pts_p) / len(h_pts_p),
+                    )
+            if tid_h not in person_head_norm_pre:
+                person_head_norm_pre[tid_h] = (
+                    ((float(bbox_h[0]) + float(bbox_h[2])) * 0.5) / max(1, frame_w),
+                    (float(bbox_h[1]) + 0.16 * max(1.0, float(bbox_h[3]) - float(bbox_h[1]))) / max(1, frame_h),
+                )
         for tid_v, bbox_v, _ in tracked_persons:
             ident_v = id_map.get(tid_v)
             if ident_v and ident_v.get("employee_id") is not None:
                 eid_v = int(ident_v["employee_id"])
                 active_emp_ids_now.add(eid_v)
                 hsv_v: Optional[np.ndarray] = None
+                upper_hsv_v: Optional[np.ndarray] = None
                 if frame_bgr is not None and frame_bgr.size > 0:
                     vx1 = max(0, int(round(float(bbox_v[0]))))
                     vy1 = max(0, int(round(float(bbox_v[1]))))
@@ -3987,18 +4007,24 @@ class CameraZoneAnalyzer:
                     vy2 = min(frame_bgr.shape[0], int(round(float(bbox_v[3]))))
                     if (vx2 - vx1) >= 12 and (vy2 - vy1) >= 16:
                         hsv_v = _AppearanceEncoder._extract_hsv_spatial(frame_bgr[vy1:vy2, vx1:vx2])
+                        uy2 = min(vy2, vy1 + max(16, int(round(0.46 * (vy2 - vy1)))))
+                        if (uy2 - vy1) >= 12:
+                            upper_hsv_v = _AppearanceEncoder._extract_hsv_spatial(frame_bgr[vy1:uy2, vx1:vx2])
                 self._recent_verified_identities[eid_v] = {
                     "employee_id": eid_v,
                     "name": ident_v.get("name"),
                     "role": ident_v.get("role"),
+                    "tid": tid_v,
                     "bbox_norm": (
                         float(bbox_v[0]) / max(1, frame_w),
                         float(bbox_v[1]) / max(1, frame_h),
                         float(bbox_v[2]) / max(1, frame_w),
                         float(bbox_v[3]) / max(1, frame_h),
                     ),
+                    "head_norm": person_head_norm_pre.get(tid_v),
                     "torso_norm": person_torso_norm.get(tid_v),
                     "hsv_desc": hsv_v,
+                    "upper_hsv_desc": upper_hsv_v,
                     "last_ts": now,
                 }
         for eid_old in [k for k, v in self._recent_verified_identities.items() if (now - float(v.get("last_ts", 0.0))) > 5.0]:
@@ -4032,7 +4058,9 @@ class CameraZoneAnalyzer:
             )
             if ident is None and self._recent_verified_identities:
                 t_pt = person_torso_norm.get(tid)
+                h_pt = person_head_norm_pre.get(tid)
                 cand_hsv: Optional[np.ndarray] = None
+                cand_upper_hsv: Optional[np.ndarray] = None
                 if frame_bgr is not None and frame_bgr.size > 0:
                     cx1_h = max(0, int(round(float(bbox[0]))))
                     cy1_h = max(0, int(round(float(bbox[1]))))
@@ -4040,22 +4068,44 @@ class CameraZoneAnalyzer:
                     cy2_h = min(frame_bgr.shape[0], int(round(float(bbox[3]))))
                     if (cx2_h - cx1_h) >= 12 and (cy2_h - cy1_h) >= 16:
                         cand_hsv = _AppearanceEncoder._extract_hsv_spatial(frame_bgr[cy1_h:cy2_h, cx1_h:cx2_h])
+                        cuy2 = min(cy2_h, cy1_h + max(16, int(round(0.46 * (cy2_h - cy1_h)))))
+                        if (cuy2 - cy1_h) >= 12:
+                            cand_upper_hsv = _AppearanceEncoder._extract_hsv_spatial(frame_bgr[cy1_h:cuy2, cx1_h:cx2_h])
                 best_carry = None
                 best_carry_score = -1.0
                 for eid_c, info_c in self._recent_verified_identities.items():
                     if eid_c in claimed_carryover_emps:
                         continue
-                    prev_hsv = info_c.get("hsv_desc")
-                    if cand_hsv is not None and prev_hsv is not None:
-                        if float(np.dot(cand_hsv, prev_hsv)) < 0.72:
-                            continue
+                    h_c = info_c.get("head_norm")
+                    hdist_c = math.hypot(h_pt[0] - h_c[0], h_pt[1] - h_c[1]) if (h_pt and h_c) else 999.0
                     iou_c = self._norm_box_iou(b_norm_t, info_c["bbox_norm"])
                     t_c = info_c.get("torso_norm")
                     tdist_c = math.hypot(t_pt[0] - t_c[0], t_pt[1] - t_c[1]) if (t_pt and t_c) else 999.0
-                    # When overlapping another seated coworker, require tight continuity (IoU >= 0.70 & torso <= 0.04)
-                    box_ok = (iou_c >= 0.70 and tdist_c <= 0.04) if overlaps_other_track else (iou_c >= 0.45 or tdist_c <= 0.06)
+                    prev_hsv = info_c.get("hsv_desc")
+                    prev_uhsv = info_c.get("upper_hsv_desc")
+                    # When overlapping a foreground coworker (e.g. Parul behind Meethanshu), match by tight head
+                    # continuity + upper-head/shoulders HSV so downward box stretch does not drop Parul!
+                    if overlaps_other_track:
+                        head_carry_ok = (
+                            hdist_c <= 0.065
+                            and (
+                                cand_upper_hsv is None
+                                or prev_uhsv is None
+                                or float(np.dot(cand_upper_hsv, prev_uhsv)) >= 0.70
+                            )
+                        )
+                        full_carry_ok = (
+                            iou_c >= 0.70
+                            and tdist_c <= 0.04
+                            and (cand_hsv is None or prev_hsv is None or float(np.dot(cand_hsv, prev_hsv)) >= 0.72)
+                        )
+                        box_ok = head_carry_ok or full_carry_ok
+                    else:
+                        if cand_hsv is not None and prev_hsv is not None and float(np.dot(cand_hsv, prev_hsv)) < 0.72:
+                            continue
+                        box_ok = iou_c >= 0.45 or tdist_c <= 0.06
                     if box_ok:
-                        sc_c = iou_c + max(0.0, 0.12 - tdist_c)
+                        sc_c = iou_c + max(0.0, 0.12 - min(tdist_c, hdist_c))
                         if sc_c > best_carry_score:
                             best_carry_score = sc_c
                             best_carry = info_c

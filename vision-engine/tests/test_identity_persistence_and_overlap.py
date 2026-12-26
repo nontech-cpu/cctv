@@ -1124,3 +1124,349 @@ def test_continuous_verified_track_learns_side_profile_and_recovers_without_swap
     assert out.get(43, {}).get("name") == "Deepak", f"Seated side-profile #43 stayed unnamed: {out}"
     assert out.get(10, {}).get("name") == "Meethanshu"
     assert 10 in matcher.get_face_confirmed_tids()
+
+
+def test_layer4_face_match_always_beats_body_reid_and_preempts_hijacker(tmp_path):
+    """Real ArcFace face lock (0.46) MUST beat and preempt a higher-score Body-ReID lock (0.74) on another track."""
+    from app.face_attendance import FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(901)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_meeth = _unit(rng.standard_normal(512))
+    v_other = _unit(rng.standard_normal(512))
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees(
+        [
+            {"id": 91, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]},
+            {"id": 92, "name": "Mitali", "role": "employee", "active": True, "face_embeddings": [v_other.tolist()]},
+        ]
+    )
+
+    # Probe face matching Meethanshu at 0.48 cosine (3/4 monitor angle: 48px, det=0.70, eye=0.14, yaw=1.33)
+    raw_o = rng.standard_normal(512)
+    ortho = _unit(raw_o - float(np.dot(v_meeth, raw_o)) * v_meeth - float(np.dot(v_other, raw_o)) * v_other)
+    v_probe_meeth = _unit(0.48 * v_meeth + 0.877 * ortho)
+
+    # Track 4 sits at (0.23, 0.39, 0.40, 0.69) in 640x360 -> center x=201, y=170; head at (201, 150)
+    face_4 = np.array(
+        [176.0, 130.0, 48.0, 50.0, 190.0, 148.0, 196.7, 148.0, 202.2, 158.0, 194.0, 171.0, 203.0, 171.0, 0.70],
+        dtype=np.float32,
+    )
+
+    class _MockDet:
+        def detect(self, img, input_size=(480, 480), score_threshold=0.4, max_num=24):
+            if input_size == (480, 480):
+                return np.array([face_4], dtype=np.float32)
+            # Express Newcomer Fast Path invokes 320px head-ROI directly for unlocked Track #4!
+            ih, iw = img.shape[:2]
+            fw_r, fh_r = 0.38 * iw, 0.42 * ih
+            fx_r, fy_r = 0.50 * iw - 0.5 * fw_r, 0.42 * ih - 0.5 * fh_r
+            lex_r, rex_r = fx_r + 0.30 * fw_r, fx_r + 0.44 * fw_r
+            nx_r = (lex_r + rex_r) * 0.5 + 1.33 * (rex_r - lex_r)
+            ey_r, ny_r, my_r = fy_r + 0.36 * fh_r, fy_r + 0.56 * fh_r, fy_r + 0.80 * fh_r
+            return np.array(
+                [[fx_r, fy_r, fw_r, fh_r, lex_r, ey_r, rex_r, ey_r, nx_r, ny_r, fx_r + 0.36 * fw_r, my_r, fx_r + 0.56 * fw_r, my_r, 0.70]],
+                dtype=np.float32,
+            )
+
+    class _MockRec:
+        def align_crop(self, img, face):
+            return np.zeros((112, 112, 3), dtype=np.uint8)
+
+        def feature(self, aligned):
+            return v_probe_meeth
+
+        def feature_tta(self, aligned):
+            return v_probe_meeth
+
+    matcher._detector = _MockDet()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = _MockRec()
+    matcher._body_reid = None
+    matcher._reid_init_attempted = True
+
+    # Unregistered girl (#20) holds a FAKE Body-ReID lock as Meethanshu with high locked_conf=0.74!
+    matcher._track_states[20] = _TrackIdentityState(
+        locked_emp_id=91,
+        locked_name="Meethanshu",
+        locked_role="employee",
+        locked_conf=0.74,
+        locked_by_body_reid=True,
+        strong_face_verified=False,
+        last_verified_at=100.0,
+        last_seen_at=100.0,
+    )
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    ids_out, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[
+            (20, (0.38, 0.20, 0.48, 0.35)),
+            (4, (0.23, 0.39, 0.40, 0.69)),
+        ],
+        head_norms={4: (0.312, 0.43)},
+        now=101.0,
+        match_threshold=0.40,
+        enable_body_reid=False,
+    )
+    assert ids_out.get(4, {}).get("name") == "Meethanshu", f"Real Meethanshu #4 failed to win over Body-ReID: {ids_out}"
+    assert 20 not in ids_out, f"Hijacker #20 was NOT unlocked after biometric preemption: {ids_out}"
+    assert 20 in matcher.pop_recently_cleared_tids()
+    assert matcher._track_states[20].face_vetoed_emps.get(91, 0) >= 2
+
+
+def test_unregistered_stranger_in_matching_black_top_never_steals_employee_via_osnet(tmp_path):
+    """Unregistered girl in black top (OSNet=0.65, face mismatch x2) MUST NEVER steal Meethanshu even >10s later."""
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher
+
+    rng = np.random.default_rng(902)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_meeth = _unit(rng.standard_normal(512))
+    v_mitali = _unit(rng.standard_normal(512))
+    v_stranger = _unit(rng.standard_normal(512))
+    # Ensure stranger face is orthogonal (<0.05) to enrolled staff
+    v_stranger = _unit(v_stranger - float(np.dot(v_stranger, v_meeth)) * v_meeth - float(np.dot(v_stranger, v_mitali)) * v_mitali)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees(
+        [
+            {"id": 91, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]},
+            {"id": 92, "name": "Mitali", "role": "employee", "active": True, "face_embeddings": [v_mitali.tolist()]},
+        ]
+    )
+    b_meeth = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_mitali = _unit(rng.standard_normal(BODY_REID_DIM))
+    matcher._face_verified_today.update({91, 92})
+    matcher._profiles[91].body_embeddings = [b_meeth]
+    matcher._profiles[92].body_embeddings = [b_mitali]
+
+    # Even if her black top scores 0.80 OSNet against Meethanshu later, face veto MUST block her permanently!
+    raw_o = rng.standard_normal(BODY_REID_DIM)
+    ortho = _unit(raw_o - float(np.dot(b_meeth, raw_o)) * b_meeth)
+    b_girl_black = _unit(0.80 * b_meeth + 0.60 * ortho)
+
+    face_visible = {"on": True}
+    # Girl at (0.38, 0.20, 0.48, 0.35) in 640x360 -> box x=243..307, y=72..126; face center (275, 92)
+    face_girl = np.array(
+        [261.0, 78.0, 28.0, 30.0, 269.0, 89.0, 276.0, 89.0, 273.0, 96.0, 270.0, 103.0, 276.0, 103.0, 0.68],
+        dtype=np.float32,
+    )
+
+    class _MockDetGirl:
+        def detect(self, img, input_size=(480, 480), score_threshold=0.4, max_num=24):
+            if not face_visible["on"]:
+                return np.empty((0, 15), dtype=np.float32)
+            if input_size == (480, 480):
+                return np.array([face_girl], dtype=np.float32)
+            ih, iw = img.shape[:2]
+            fw_r, fh_r = 0.42 * iw, 0.50 * ih
+            fx_r, fy_r = 0.50 * iw - 0.5 * fw_r, 0.45 * ih - 0.5 * fh_r
+            return np.array(
+                [[fx_r, fy_r, fw_r, fh_r, fx_r + 0.30 * fw_r, fy_r + 0.36 * fh_r, fx_r + 0.56 * fw_r, fy_r + 0.36 * fh_r, fx_r + 0.43 * fw_r, fy_r + 0.56 * fh_r, fx_r + 0.34 * fw_r, fy_r + 0.80 * fh_r, fx_r + 0.54 * fw_r, fy_r + 0.80 * fh_r, 0.68]],
+                dtype=np.float32,
+            )
+
+    class _MockRecGirl:
+        def align_crop(self, img, face):
+            return np.zeros((112, 112, 3), dtype=np.uint8)
+
+        def feature(self, aligned):
+            return v_stranger
+
+        def feature_tta(self, aligned):
+            return v_stranger
+
+    class _MockReIDGirl:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_girl_black]
+
+    matcher._detector = _MockDetGirl()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = _MockRecGirl()
+    matcher._body_reid = _MockReIDGirl()
+    matcher._reid_init_attempted = True
+
+    frame = np.full((360, 640, 3), 100, dtype=np.uint8)
+    # 2 checks while her face is visible -> confirms non-matching face & vetoes Meethanshu permanently
+    for t_s in (100.0, 102.0):
+        out, _ = matcher.identify_tracks(
+            raw_frame_bgr=frame,
+            tracked_norms=[(36, (0.38, 0.20, 0.48, 0.35))],
+            head_norms={36: (0.43, 0.255)},
+            now=t_s,
+            match_threshold=0.40,
+            enable_body_reid=True,
+        )
+        assert 36 not in out
+    assert matcher._track_states[36].face_mismatch_count >= 2
+    assert matcher._track_states[36].face_vetoed_emps.get(91, 0) >= 2
+
+    # Now 15 seconds later (> old 6s auto-expiry!), her face hides behind laptop -> MUST STILL NOT steal Meethanshu!
+    face_visible["on"] = False
+    for t_s in (117.0, 118.0, 119.0, 120.0):
+        out, _ = matcher.identify_tracks(
+            raw_frame_bgr=frame,
+            tracked_norms=[(36, (0.38, 0.20, 0.48, 0.35))],
+            head_norms={36: (0.43, 0.255)},
+            now=t_s,
+            match_threshold=0.40,
+            enable_body_reid=True,
+        )
+        assert 36 not in out, f"Unregistered girl stole identity after hiding behind laptop: {out}"
+
+
+def test_body_reid_lock_auto_unlocks_on_partial_non_matching_face_behind_laptop(tmp_path):
+    """Tentative Body-ReID lock MUST auto-unlock in 2 checks on a partial face (clear_unlock=False) with l_max < 0.22."""
+    from app.face_attendance import FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(903)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_meeth = _unit(rng.standard_normal(512))
+    v_stranger = _unit(rng.standard_normal(512))
+    v_stranger = _unit(v_stranger - float(np.dot(v_stranger, v_meeth)) * v_meeth)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees(
+        [{"id": 91, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]}]
+    )
+
+    # Partial face above laptop lid: fw=24px, det=0.52 (< 0.62 -> _is_clear_unlock_face is FALSE!), eye_span=0.14
+    partial_face = np.array(
+        [263.0, 80.0, 24.0, 26.0, 270.0, 90.0, 273.4, 90.0, 275.0, 96.0, 271.0, 102.0, 276.0, 102.0, 0.52],
+        dtype=np.float32,
+    )
+
+    class _MockDetP:
+        def detect(self, img, input_size=(480, 480), score_threshold=0.4, max_num=24):
+            if img.shape[1] == 640:
+                return np.array([partial_face], dtype=np.float32)
+            return np.empty((0, 15), dtype=np.float32)
+
+    class _MockRecP:
+        def align_crop(self, img, face):
+            return np.zeros((112, 112, 3), dtype=np.uint8)
+
+        def feature(self, aligned):
+            return v_stranger
+
+        def feature_tta(self, aligned):
+            return v_stranger
+
+    matcher._detector = _MockDetP()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = _MockRecP()
+    matcher._body_reid = None
+    matcher._reid_init_attempted = True
+
+    matcher._track_states[36] = _TrackIdentityState(
+        locked_emp_id=91,
+        locked_name="Meethanshu",
+        locked_role="employee",
+        locked_conf=0.70,
+        locked_by_body_reid=True,
+        strong_face_verified=False,
+        last_verified_at=100.0,
+        last_seen_at=100.0,
+    )
+    frame = np.full((360, 640, 3), 100, dtype=np.uint8)
+    for t_s in (101.0, 102.0):
+        out, _ = matcher.identify_tracks(
+            raw_frame_bgr=frame,
+            tracked_norms=[(36, (0.38, 0.20, 0.48, 0.35))],
+            head_norms={36: (0.43, 0.258)},
+            now=t_s,
+            match_threshold=0.40,
+            enable_body_reid=False,
+        )
+    assert 36 not in out, f"Fake Body-ReID lock refused to auto-unlock on partial stranger face: {out}"
+    assert matcher._track_states[36].face_vetoed_emps.get(91, 0) >= 2
+
+
+def test_side_seated_parul_builds_upper_gallery_and_recovers_behind_foreground_meethanshu(tmp_path):
+    """Side-seated Parul behind Meethanshu builds upper-body OSNet vectors and recovers on Person 13 overlap jump."""
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(904)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_parul = _unit(rng.standard_normal(512))
+    v_meeth = _unit(rng.standard_normal(512))
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees(
+        [
+            {"id": 95, "name": "Parul", "role": "employee", "active": True, "face_embeddings": [v_parul.tolist()]},
+            {"id": 91, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]},
+        ]
+    )
+    b_parul_upper = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_meeth_black = _unit(rng.standard_normal(BODY_REID_DIM))
+
+    class _MockReIDUpper:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            # Upper clipped box (y2 <= 0.43) sees Parul's clean pink upper body; full overlapping box sees Meethanshu's jacket!
+            if bbox_norm[3] <= 0.45 and bbox_norm[1] < 0.35:
+                return [b_parul_upper]
+            return [b_meeth_black]
+
+    class _NoDetU:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReIDUpper()
+    matcher._detector = _NoDetU()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    # Parul (#7) is side-seated with sustained biometric face lock (face_verify_hits=2, strong_face_verified=False)
+    # overlapping foreground Meethanshu (#4)
+    matcher._track_states[4] = _TrackIdentityState(
+        locked_emp_id=91, locked_name="Meethanshu", locked_role="employee", locked_conf=0.82,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0,
+    )
+    matcher._track_states[7] = _TrackIdentityState(
+        locked_emp_id=95, locked_name="Parul", locked_role="employee", locked_conf=0.45,
+        strong_face_verified=False, face_verify_hits=2, last_verified_at=100.0, last_seen_at=100.0,
+    )
+
+    # Frame 1: Parul (#7) learns upper-body OSNet vectors cleanly above foreground Meethanshu (#4)
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[
+            (4, (0.23, 0.39, 0.40, 0.69)),
+            (7, (0.28, 0.25, 0.39, 0.48)),
+        ],
+        head_norms={4: (0.31, 0.45), 7: (0.33, 0.31)},
+        now=100.0,
+        enable_body_reid=True,
+    )
+    assert len(matcher._profiles[95].body_embeddings) >= 1, "Side-seated Parul failed to build upper-body gallery!"
+
+    # Frame 2: Track #7 drops and reappears as #13 whose pose box stretches downward over Meethanshu (IoU~0.35!)
+    out2, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[
+            (4, (0.23, 0.39, 0.40, 0.69)),
+            (13, (0.22, 0.25, 0.39, 0.52)),
+        ],
+        head_norms={4: (0.31, 0.45), 13: (0.32, 0.315)},
+        now=101.0,
+        enable_body_reid=True,
+    )
+    assert out2.get(13, {}).get("name") == "Parul", f"Parul -> Person 13 failed upper-body stitch recovery: {out2}"
+    assert out2.get(4, {}).get("name") == "Meethanshu"
