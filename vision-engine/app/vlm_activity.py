@@ -117,6 +117,7 @@ VLM_ACTIVITY_PROMPT = (
     "If the image has TWO side-by-side panels: LEFT shows the target person inside the CYAN box with desk/coworker context; "
     "RIGHT is a zoomed close-up of that SAME person's hands, lap, and head/ear (for equal front, side, and back accuracy).\n"
     "CRITICAL RULES:\n"
+    "- FIRST verify the cyan target box actually contains a REAL HUMAN BEING. If it only frames an empty office chair, chair handle/backrest, backpack, bag, coat, plant, or furniture with NO real person occupying that box, output \"is_human\": false and \"activity\": \"Non-Human Object\"!\n"
     "- Ignore people outside the cyan target box unless the target person is actively turned toward and talking with them.\n"
     "- An open laptop or monitor on the desk does NOT mean \"Laptop Work\"!\n"
     "- If the target person is holding, scrolling, or looking at a smartphone in their hand/lap — EVEN directly in front of an open laptop — output \"Using Phone\" (using_phone: true).\n"
@@ -127,7 +128,7 @@ VLM_ACTIVITY_PROMPT = (
     "(e.g. \"Laptop Work\", \"Using Phone\", \"Eating Lunch\", \"Drinking Water\", \"Writing Notes\", \"Reading Paper\", \"Packing Bag\", \"Stretching\", \"Resting\", \"Standing\", \"Sitting\").\n"
     "Also set \"desk_clutter_clothes\": true ONLY if unworn/folded/scattered clothes lie on a desk, table, or floor.\n"
     "Reply ONLY with valid JSON: "
-    "{\"activity\":\"...\",\"using_phone\":false,\"detail\":\"short 3-6 word summary\",\"confidence\":0.0,\"desk_clutter_clothes\":false}"
+    "{\"is_human\":true,\"activity\":\"...\",\"using_phone\":false,\"detail\":\"short 3-6 word summary\",\"confidence\":0.0,\"desk_clutter_clothes\":false}"
 )
 
 VLM_BATCH_ACTIVITY_PROMPT = (
@@ -136,6 +137,7 @@ VLM_BATCH_ACTIVITY_PROMPT = (
     "and TWO side-by-side panels: LEFT shows the target person inside the CYAN box with desk context; RIGHT is a zoomed "
     "close-up of that SAME person's hands, lap, and head/ear.\n"
     "CRITICAL RULES (apply independently to EVERY `ID:<number>` tile):\n"
+    "- FIRST verify whether the tile's cyan target box actually contains a REAL HUMAN BEING. If it only frames an empty office chair, chair handle/backrest, backpack/bag, jacket on chair, plant, or furniture with NO real person occupying that box, set `\"is_human\": false` and `\"activity\": \"Non-Human Object\"`!\n"
     "- Ignore coworkers outside the tile's cyan target box unless the target person is actively turned toward and talking with them.\n"
     "- An open laptop or monitor on the desk does NOT mean \"Laptop Work\"!\n"
     "- If the person is holding, scrolling, or looking at a smartphone in hand/lap — EVEN directly behind/beside an open laptop — output \"Using Phone\" (`using_phone: true`).\n"
@@ -143,7 +145,7 @@ VLM_BATCH_ACTIVITY_PROMPT = (
     "- If a phone sits flat/untouched on the desk while both hands type on a keyboard/laptop, output \"Laptop Work\" (`using_phone: false`).\n"
     "- Describe whatever each person is genuinely doing in 2-3 words (e.g. \"Laptop Work\", \"Using Phone\", \"On Phone Call\", \"Talking\", \"Eating Lunch\", \"Writing Notes\", \"Reading Paper\", \"Standing\", \"Sitting\").\n"
     "Reply ONLY with valid JSON containing one entry per tile ID:\n"
-    "{\"results\":[{\"id\":1,\"activity\":\"...\",\"using_phone\":false,\"detail\":\"3-6 word visual reason\",\"confidence\":0.9,\"desk_clutter_clothes\":false}]}"
+    "{\"results\":[{\"id\":1,\"is_human\":true,\"activity\":\"...\",\"using_phone\":false,\"detail\":\"3-6 word visual reason\",\"confidence\":0.9,\"desk_clutter_clothes\":false}]}"
 )
 
 
@@ -405,6 +407,14 @@ def parse_vlm_batch_json(raw_text: str, valid_tids: list[int]) -> dict[int, dict
         if tid not in valid_set:
             continue
         raw_act_str = str(item.get("activity") or item.get("action") or "").strip()
+        is_human_raw = item.get("is_human", True)
+        is_human = (
+            is_human_raw.strip().lower() not in {"false", "no", "0"}
+            if isinstance(is_human_raw, str)
+            else bool(is_human_raw)
+        )
+        if any(k in raw_act_str.lower() for k in ("non-human", "non human", "inanimate", "empty chair", "no person")):
+            is_human = False
         act = normalize_vlm_activity(raw_act_str)
         open_act = clean_open_vocab_activity(raw_act_str or act)
         if "using_phone" in item:
@@ -425,9 +435,10 @@ def parse_vlm_batch_json(raw_text: str, valid_tids: list[int]) -> dict[int, dict
             else bool(clutter_val)
         )
         out[tid] = {
+            "is_human": is_human,
             "activity": act,
             "open_activity": open_act,
-            "using_phone": using_phone,
+            "using_phone": (using_phone and is_human),
             "detail": detail,
             "confidence": conf,
             "desk_clutter_clothes": clutter_bool,
@@ -526,6 +537,14 @@ def parse_vlm_activity_json(raw_text: str) -> Optional[dict[str, Any]]:
         }
 
     raw_act_str = str(parsed.get("activity") or parsed.get("action") or "").strip()
+    is_human_raw = parsed.get("is_human", True)
+    is_human = (
+        is_human_raw.strip().lower() not in {"false", "no", "0"}
+        if isinstance(is_human_raw, str)
+        else bool(is_human_raw)
+    )
+    if any(k in raw_act_str.lower() for k in ("non-human", "non human", "inanimate", "empty chair", "no person")):
+        is_human = False
     act = normalize_vlm_activity(raw_act_str)
     open_act = clean_open_vocab_activity(raw_act_str or act)
     if "using_phone" in parsed:
@@ -545,9 +564,10 @@ def parse_vlm_activity_json(raw_text: str) -> Optional[dict[str, Any]]:
     else:
         clutter_bool = bool(clutter_val)
     return {
+        "is_human": is_human,
         "activity": act,
         "open_activity": open_act,
-        "using_phone": using_phone,
+        "using_phone": (using_phone and is_human),
         "detail": detail,
         "confidence": conf,
         "desk_clutter_clothes": clutter_bool,

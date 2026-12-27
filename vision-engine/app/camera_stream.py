@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import logging
 import os
 import socket
@@ -47,6 +48,7 @@ class CameraStream:
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_timestamp: float = 0.0
         self._frame_seq: int = 0
+        self._frame_burst: deque[tuple[np.ndarray, float]] = deque(maxlen=4)
         self._running = False
         self._generation: int = 0
         self._thread: Optional[threading.Thread] = None
@@ -200,6 +202,7 @@ class CameraStream:
                 self.name = name
             with self._lock:
                 self._latest_frame = None
+                self._frame_burst.clear()
             self.start()
         elif name:
             self.name = name
@@ -231,6 +234,47 @@ class CameraStream:
             if self._latest_frame is None:
                 return None, self._frame_seq, 0.0
             return self._latest_frame.copy(), self._frame_seq, self._latest_timestamp
+
+    def get_sharpest_recent_frame(
+        self,
+        roi_norms: Optional[list[tuple[float, float, float, float]]] = None,
+        max_age_s: float = 0.45,
+    ) -> Optional[np.ndarray]:
+        """Pick the sharpest (least motion-blurred) frame from the recent 4-frame burst for fast-walker Face-ID."""
+        now_m = time.monotonic()
+        with self._lock:
+            candidates = [(f, ts) for f, ts in self._frame_burst if (now_m - ts) <= max_age_s]
+            latest = self._latest_frame
+        if not candidates:
+            return latest.copy() if latest is not None else None
+        if len(candidates) == 1:
+            return candidates[0][0].copy()
+
+        best_frame = candidates[-1][0]
+        best_score = -1.0
+        for frm, _ in candidates:
+            fh, fw = frm.shape[:2]
+            if roi_norms:
+                score_sum = 0.0
+                valid_n = 0
+                for rx1, ry1, rx2, ry2 in roi_norms[:3]:
+                    x1 = max(0, int(rx1 * fw))
+                    y1 = max(0, int(ry1 * fh))
+                    x2 = min(fw, int(rx2 * fw))
+                    y2 = min(fh, int((ry1 + 0.45 * max(0.05, ry2 - ry1)) * fh))
+                    if (x2 - x1) >= 24 and (y2 - y1) >= 24:
+                        patch = cv2.cvtColor(frm[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+                        small = cv2.resize(patch, (96, 96), interpolation=cv2.INTER_AREA)
+                        score_sum += float(cv2.Laplacian(small, cv2.CV_64F).var())
+                        valid_n += 1
+                sc = (score_sum / valid_n) if valid_n > 0 else 0.0
+            else:
+                small = cv2.resize(cv2.cvtColor(frm, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)
+                sc = float(cv2.Laplacian(small, cv2.CV_64F).var())
+            if sc > best_score:
+                best_score = sc
+                best_frame = frm
+        return best_frame.copy()
 
     def get_snapshot_jpeg(self, quality: int = 88) -> Optional[bytes]:
         """Encode the latest crisp RAM frame to JPEG bytes in memory (never written to disk)."""
@@ -348,6 +392,7 @@ class CameraStream:
                                     self._latest_frame = fitted
                                     self._latest_timestamp = time.monotonic()
                                     self._frame_seq += 1
+                                    self._frame_burst.append((fitted, self._latest_timestamp))
                             continue
                     self._connected = False
                     self._reconnect_count += 1
@@ -369,6 +414,7 @@ class CameraStream:
                         self._latest_frame = fitted
                         self._latest_timestamp = now_m
                         self._frame_seq += 1
+                        self._frame_burst.append((fitted, now_m))
 
                 if file_delay > 0:
                     time.sleep(file_delay)

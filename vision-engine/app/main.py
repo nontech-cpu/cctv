@@ -1720,7 +1720,17 @@ class VisionEngineService:
                     and face_matcher.has_enrolled_profiles()
                     and analyzer.last_overlay_persons
                 ):
-                    snap_frame = frame.copy()
+                    unlocked_rois_snap = [
+                        tuple(p["bbox_norm"])
+                        for p in analyzer.last_overlay_persons
+                        if p.get("employee_id") is None
+                    ]
+                    sharp_snap = (
+                        stream.get_sharpest_recent_frame(unlocked_rois_snap, max_age_s=0.30)
+                        if unlocked_rois_snap and hasattr(stream, "get_sharpest_recent_frame")
+                        else None
+                    )
+                    snap_frame = sharp_snap if sharp_snap is not None else frame.copy()
                     tracked_norms = [
                         (int(p["tid"]), tuple(p["bbox_norm"]))
                         for p in analyzer.last_overlay_persons

@@ -98,8 +98,9 @@ def test_send_telegram_photo_sync_and_door_alert_types():
         ok, info = send_telegram_photo_sync(
             "123:ABC", "7284786622", b"\xff\xd8\xff\xe0FAKEJPEG\xff\xd9", "🚪 Pari exited at 19:22"
         )
-    assert ok is True and "photo" in info.lower()
-    assert any(u.endswith("/sendPhoto") for u in captured_urls)
+    assert ok is True and "message" in info.lower()
+    assert all(u.endswith("/sendMessage") for u in captured_urls)
+    assert not any(u.endswith("/sendPhoto") for u in captured_urls)
 
 
 def test_dispatch_telegram_alerts_text_only_no_screenshot(monkeypatch):

@@ -387,6 +387,28 @@ def _ensure_settings_columns() -> None:
                     )
             conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v6_add_tg_chat_1234828592')"))
 
+        if "v7_industrial_biometric_and_no_photos" not in applied_migrations:
+            # 1. Permanently disable Telegram photo/snapshot spam
+            # 2. Upgrade weak legacy 0.25/480 pose & 0.06/0.62 margin/Re-ID thresholds while keeping 0.35 overhead ArcFace floor
+            # 3. Wipe any previously self-poisoned daily_reid_json side-angle caches so every employee starts 100% pure
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET "
+                    "unknown_face_telegram_enabled = 0, "
+                    "pose_confidence = CASE WHEN pose_confidence < 0.32 THEN 0.35 ELSE pose_confidence END, "
+                    "inference_imgsz = CASE WHEN inference_imgsz < 640 THEN 640 ELSE inference_imgsz END, "
+                    "face_match_margin = CASE WHEN face_match_margin < 0.08 THEN 0.08 ELSE face_match_margin END, "
+                    "body_reid_threshold = CASE WHEN body_reid_threshold < 0.66 THEN 0.68 ELSE body_reid_threshold END"
+                )
+            )
+            if "employees" in inspector.get_table_names():
+                emp_cols_v7 = {col["name"] for col in inspector.get_columns("employees")}
+                if "daily_reid_json" in emp_cols_v7:
+                    conn.execute(text("UPDATE employees SET daily_reid_json = NULL, daily_reid_date = NULL"))
+            conn.execute(
+                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v7_industrial_biometric_and_no_photos')")
+            )
+
         # Keep deprecated Gemini 2.5 model IDs upgraded and auto-enable Gemini 3.1 Flash Lite from local .env
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             _sync_gemini_env_to_settings(conn, _read_gemini_api_key_from_env())

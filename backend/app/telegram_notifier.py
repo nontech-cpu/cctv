@@ -274,61 +274,9 @@ def send_telegram_photo_sync(
     caption: str,
     timeout: float = 8.0,
 ) -> tuple[bool, str]:
-    """Send an in-RAM JPEG snapshot with caption via Telegram /sendPhoto to all configured chat IDs."""
-    token = (bot_token or "").strip()
-    chat_ids = parse_telegram_chat_ids(chat_id)
-    if not token or not chat_ids or not jpeg_bytes:
-        return send_telegram_message_sync(token, chat_id, caption, timeout=timeout)
-
-    boundary = "----VisionOpsTelegramPhotoBoundary987654"
-    url = f"https://api.telegram.org/bot{token}/sendPhoto"
-    delivered = 0
-    errors: list[str] = []
-    for cid in chat_ids:
-        parts: list[bytes] = []
-        for field_name, field_val in (("chat_id", cid), ("caption", caption[:1024])):
-            parts.append(
-                (
-                    f"--{boundary}\r\n"
-                    f'Content-Disposition: form-data; name="{field_name}"\r\n\r\n'
-                    f"{field_val}\r\n"
-                ).encode("utf-8")
-            )
-        parts.append(
-            (
-                f"--{boundary}\r\n"
-                'Content-Disposition: form-data; name="photo"; filename="snapshot.jpg"\r\n'
-                "Content-Type: image/jpeg\r\n\r\n"
-            ).encode("utf-8")
-            + jpeg_bytes
-            + b"\r\n"
-        )
-        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
-        body = b"".join(parts)
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                parsed = json.loads(raw) if raw else {}
-                if parsed.get("ok"):
-                    delivered += 1
-                    continue
-        except Exception:
-            pass
-        ok_m, info_m = send_telegram_message_sync(token, cid, caption, timeout=timeout)
-        if ok_m:
-            delivered += 1
-        else:
-            errors.append(info_m)
-
-    if delivered > 0:
-        return True, f"Telegram photo delivered ({delivered} chat)."
-    return False, "; ".join(errors) if errors else "Telegram photo delivery failed."
+    """Text-only guard: photo/screenshot sending is permanently disabled; always delivers text caption only."""
+    del jpeg_bytes
+    return send_telegram_message_sync(bot_token, chat_id, caption, timeout=timeout)
 
 
 def backfill_today_alerts_to_chat_sync(
@@ -419,25 +367,14 @@ def dispatch_telegram_alerts_async(
     if not selected:
         return 0
 
-    payloads: list[tuple[str, bytes | None]] = []
+    payloads: list[str] = []
     for a in selected:
-        text = format_telegram_alert(a)
-        et_u = str(a.get("event_type", "")).strip().upper()
-        want_photo = attach_photo or (et_u in photo_types)
-        photo_bytes: bytes | None = None
-        if want_photo and callable(snapshot_lookup) and a.get("camera_id") is not None:
-            try:
-                photo_bytes = snapshot_lookup(int(a["camera_id"]))
-            except Exception:
-                photo_bytes = None
-        payloads.append((text, photo_bytes))
+        payloads.append(format_telegram_alert(a))
+    del snapshot_lookup, attach_photo, photo_types
 
     def _worker() -> None:
-        for text, photo_bytes in payloads:
-            if photo_bytes:
-                ok, info = send_telegram_photo_sync(token, chat_id, photo_bytes, text)
-            else:
-                ok, info = send_telegram_message_sync(token, chat_id, text)
+        for text in payloads:
+            ok, info = send_telegram_message_sync(token, chat_id, text)
             if not ok:
                 logger.warning("Telegram delivery failed: %s", info)
 

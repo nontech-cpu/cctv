@@ -1041,7 +1041,7 @@ def test_continuous_verified_track_learns_side_profile_and_recovers_without_swap
         ]
     )
 
-    # 1. Safe continuous-track side-profile face adaptation (YuNet [x,y,w,h, 5lm..., score]: eye_span=0.09, yaw=1.78, det=0.58)
+    # 1. Immutable Gold Biometric Gallery: noisy 16px side-profile vectors MUST NEVER mutate enrolled embeddings!
     side_face_arr = np.array(
         [100.0, 100.0, 40.0, 45.0, 110.0, 116.0, 113.6, 116.0, 118.2, 125.0, 114.0, 135.0, 122.0, 135.0, 0.58],
         dtype=np.float32,
@@ -1053,14 +1053,14 @@ def test_continuous_verified_track_learns_side_profile_and_recovers_without_swap
     matcher._maybe_adapt_session_gallery(
         prof_deepak, side_deepak, side_face_arr, matcher._profiles, threshold=0.40, allow_side_angle=True
     )
-    assert len(prof_deepak.session_embeddings) == 1, "Safe continuous-track side-profile face failed to adapt!"
+    assert len(prof_deepak.session_embeddings) == 0, "Side-profile vector mutated immutable gold biometric gallery!"
 
-    # 2. Drift guard: embedding close to Meethanshu (>=0.30) MUST be rejected!
+    # 2. Cross-employee drift vector is ALSO strictly rejected!
     drift_vec = _unit(0.55 * v_deepak + 0.45 * v_meeth)
     matcher._maybe_adapt_session_gallery(
         prof_deepak, drift_vec, side_face_arr, matcher._profiles, threshold=0.40, allow_side_angle=True
     )
-    assert len(prof_deepak.session_embeddings) == 1, "Side-profile adaptation allowed cross-employee drift!"
+    assert len(prof_deepak.session_embeddings) == 0, "Side-profile adaptation allowed cross-employee drift!"
 
     # 3. Seated side-profile track (#43) sitting behind locked Meethanshu (#10) with slight outer overlap (torso_ov=0.0)
     #    MUST recover Deepak via 360 OSNet Re-ID without swapping!

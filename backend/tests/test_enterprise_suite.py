@@ -599,7 +599,7 @@ def test_unknown_visitor_sends_photo_only_while_attendance_stays_text_only(monke
     )
     assert len(calls) == 2
     assert calls[0][0] == "msg" and "Aarav" in calls[0][1]
-    assert calls[1][0] == "photo" and "Unknown person" in calls[1][1] and calls[1][2] > 0
+    assert calls[1][0] == "msg" and "Unknown person" in calls[1][1]
 
 
 def test_unknown_person_telegram_sent_only_once_per_cluster_all_day():

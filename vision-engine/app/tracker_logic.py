@@ -939,11 +939,84 @@ class CameraZoneAnalyzer:
         self._person_sitting_last_true: dict[int, float] = {}
         self._unassigned_raise_start: dict[int, float] = {}
         self._unassigned_raise_last: dict[int, float] = {}
+        self._quarantined_non_human_boxes: list[tuple[tuple[float, float, float, float], float]] = []
+        self._visitor_slot_by_tid: dict[int, int] = {}
         self.last_unassigned_calls: list[dict[str, Any]] = []
         self.action_classifier = ActionSequenceClassifier(
             onnx_path=action_onnx_path,
             auto_bootstrap=True,
         )
+
+    def quarantine_non_human_box(
+        self,
+        bbox_norm: tuple[float, float, float, float],
+        now: float,
+    ) -> None:
+        """Quarantine a static non-human region (chair/handle/bag/plant) until real human motion enters it."""
+        b = (
+            max(0.0, min(1.0, float(bbox_norm[0]))),
+            max(0.0, min(1.0, float(bbox_norm[1]))),
+            max(0.0, min(1.0, float(bbox_norm[2]))),
+            max(0.0, min(1.0, float(bbox_norm[3]))),
+        )
+        kept = [
+            (qb, qts)
+            for qb, qts in self._quarantined_non_human_boxes
+            if (now - qts) <= 1800.0 and self._norm_box_iou(b, qb) < 0.45
+        ]
+        kept.append((b, now))
+        self._quarantined_non_human_boxes = kept[-32:]
+
+    def _check_or_clear_non_human_quarantine(
+        self,
+        bbox_norm: tuple[float, float, float, float],
+        now: float,
+        current_motion: float = 0.0,
+    ) -> bool:
+        """Return True if bbox_norm matches a quarantined non-human region; auto-clears when real motion >= 6.5 arrives."""
+        if not self._quarantined_non_human_boxes:
+            return False
+        next_q: list[tuple[tuple[float, float, float, float], float]] = []
+        is_blocked = False
+        for qb, qts in self._quarantined_non_human_boxes:
+            if (now - qts) > 1800.0:
+                continue
+            ov = self._norm_box_iou(bbox_norm, qb)
+            if ov >= 0.46:
+                if current_motion >= 6.5:
+                    # Genuine human movement entered that chair/spot -> lift quarantine automatically!
+                    continue
+                is_blocked = True
+            next_q.append((qb, qts))
+        self._quarantined_non_human_boxes = next_q
+        return is_blocked
+
+    def _resolve_client_person_label(self, tid: int, person: dict[str, Any]) -> str:
+        """Return client-ready display label (never raw internal ByteTrack IDs like 'Person 4073')."""
+        emp_name = person.get("employee_name")
+        if emp_name:
+            self._visitor_slot_by_tid.pop(tid, None)
+            return str(emp_name)
+        unk_cid = str(person.get("unknown_cluster_id") or "").strip()
+        if unk_cid:
+            m_num = "".join(ch for ch in unk_cid if ch.isdigit())
+            if m_num:
+                return f"Visitor {int(m_num)}"
+        dwell_s = float(person.get("dwell_seconds", 0.0) or 0.0)
+        id_reason = str(person.get("id_reason") or "").strip().lower()
+        if dwell_s < 2.2 or "verifying" in id_reason:
+            return "Verifying..."
+        slot = self._visitor_slot_by_tid.get(tid)
+        if slot is None:
+            active_tids_now = {int(op["tid"]) for op in self.last_overlay_persons}
+            for old_t in [k for k in list(self._visitor_slot_by_tid.keys()) if k not in active_tids_now]:
+                self._visitor_slot_by_tid.pop(old_t, None)
+            used_slots = set(self._visitor_slot_by_tid.values())
+            slot = 1
+            while slot in used_slots:
+                slot += 1
+            self._visitor_slot_by_tid[tid] = slot
+        return f"Visitor {slot}"
 
     def reload_action_model(self) -> None:
         self.action_classifier.reload_model()
@@ -2047,7 +2120,7 @@ class CameraZoneAnalyzer:
                 )
             non_person_objs = self._dedup_object_list(raw_non_person_objs, iou_thresh=0.45, contain_thresh=0.75)
             obj_person_objs = self._dedup_object_list(
-                _extract_objs((0,), 0.30, "person"),
+                _extract_objs((0,), 0.38, "person"),
                 iou_thresh=0.45,
                 contain_thresh=0.75,
             )
@@ -2088,6 +2161,9 @@ class CameraZoneAnalyzer:
             # Accept stronger object_confidence outside zones (blocks empty beanbag/backpack/chair ghosts),
             # while keeping edge-cropped seated recovery inside calibrated seat zones (static inanimate objects
             # inside seats are still vetoed by non_person overlap + Layer 2 static pixel-liveness eviction!)
+            # Accept stronger object_confidence outside zones (blocks empty beanbag/backpack/chair ghosts),
+            # while keeping edge-cropped seated recovery inside calibrated seat zones (static inanimate objects
+            # inside seats are still blocked by Signal D motion gate + Decaying Motion EMA + Gemini quarantine!)
             roi_min_conf = min(0.18, thresholds.object_confidence)
             global_person_min_conf = max(0.52, thresholds.object_confidence + 0.17)
             person_keep_idx: list[int] = []
@@ -2223,17 +2299,33 @@ class CameraZoneAnalyzer:
                     head_max = float(np.max(kp[0:5, 2])) if len(kp) >= 5 else 0.0
                     sh_max = float(np.max(kp[5:7, 2])) if len(kp) >= 7 else 0.0
                     n_kp35 = int(np.sum(kp[:, 2] >= 0.35))
-                    # Signal B: Reject phantom skeleton hallucinations with neither head nor shoulders visible
+                    # Signal B: Anatomical Skeleton Geometry Gate (zero hardcoding — blocks chair handles,
+                    # backrests, coats, and floor backpacks whose fake keypoints violate basic human anatomy,
+                    # while preserving occluded shoulder-only seated poses like beanbag/back-desk staff!)
                     if head_max < 0.20 and sh_max < 0.20:
                         keep_pose_mask[idx] = False
                         continue
                     # Reject headless backpack/jacket false skeletons overlapping detected bags
-                    if head_max < 0.20 and any(
-                        _bbox_iou(pb, bb) >= 0.25 or _bbox_containment(pb, bb) >= 0.50
+                    if head_max < 0.26 and any(
+                        _bbox_iou(pb, bb) >= 0.22 or _bbox_containment(pb, bb) >= 0.48
                         for bb in bag_boxes_px
                     ):
                         keep_pose_mask[idx] = False
                         continue
+                    head_ys = [float(kp[hi, 1]) / max(1, frame_h) for hi in range(min(5, len(kp))) if float(kp[hi, 2]) >= 0.24]
+                    sh_ys = [float(kp[si, 1]) / max(1, frame_h) for si in (5, 6) if len(kp) > si and float(kp[si, 2]) >= 0.24]
+                    hip_ys = [float(kp[hi, 1]) / max(1, frame_h) for hi in (11, 12) if len(kp) > hi and float(kp[hi, 2]) >= 0.25]
+                    if head_ys and sh_ys:
+                        mean_head_y = sum(head_ys) / len(head_ys)
+                        mean_sh_y = sum(sh_ys) / len(sh_ys)
+                        # Head must not sit below chest/shoulders or in the bottom 38% of the person box
+                        if mean_head_y > (mean_sh_y + 0.16 * bh_p) or mean_head_y > (pb_norm[1] + 0.62 * bh_p):
+                            keep_pose_mask[idx] = False
+                            continue
+                    if sh_ys and hip_ys:
+                        if (sum(sh_ys) / len(sh_ys)) > ((sum(hip_ys) / len(hip_ys)) - 0.02 * bh_p):
+                            keep_pose_mask[idx] = False
+                            continue
                     # Signal C: Universal 1-to-1 Cross-Model Semantic Consensus (Zero Object Hardcoding!)
                     if has_fresh_obj_scan:
                         best_op_idx = -1
@@ -2481,6 +2573,7 @@ class CameraZoneAnalyzer:
                         max(0.0, min(1.0, float(t_box[2]) / max(1, frame_w))),
                         max(0.0, min(1.0, float(t_box[3]) / max(1, frame_h))),
                     )
+                    m_val_now = 0.0
                     if diff_gray_frame is not None:
                         gh_f, gw_f = diff_gray_frame.shape[:2]
                         mx1 = max(0, int(t_norm[0] * gw_f))
@@ -2488,20 +2581,35 @@ class CameraZoneAnalyzer:
                         mx2 = min(gw_f, int(t_norm[2] * gw_f))
                         my2 = min(gh_f, int(t_norm[3] * gh_f))
                         if (mx2 - mx1) >= 6 and (my2 - my1) >= 6:
-                            m_val = float(np.mean(diff_gray_frame[my1:my2, mx1:mx2]))
-                            if m_val > self._track_motion_peak.get(tid_int, 0.0):
-                                self._track_motion_peak[tid_int] = m_val
+                            m_val_now = float(np.mean(diff_gray_frame[my1:my2, mx1:mx2]))
+                            prev_m_ema = self._track_motion_peak.get(tid_int, 0.0)
+                            # Decaying motion EMA: 1-frame camera auto-exposure flickers decay away within ~2s
+                            # instead of granting immortal liveness to static chairs or backpacks!
+                            self._track_motion_peak[tid_int] = (
+                                m_val_now if m_val_now >= prev_m_ema else (0.82 * prev_m_ema + 0.18 * m_val_now)
+                            )
 
-                    # Signal D: Track Maturity Gate — blocks 1-frame pose-less motionless backpack/chair flickers
-                    # (Person 42) BEFORE they ever render on screen!
+                    # Block unverified tracks inside a Gemini-quarantined static non-human spot until real motion arrives
+                    is_already_verified_id = (
+                        ((track_identities or {}).get(tid_int) or {}).get("employee_id") is not None
+                        or tid_int in (face_confirmed_tids or ())
+                    )
+                    if not is_already_verified_id and self._check_or_clear_non_human_quarantine(
+                        t_norm, now, current_motion=m_val_now
+                    ):
+                        self._track_confirmed.discard(tid_int)
+                        continue
+
+                    # Signal D: Two-Stage TENTATIVE -> CONFIRMED_HUMAN Birth Gate
+                    # Blocks chair handles, backrests, and motionless backpacks BEFORE they ever render on screen!
                     if tid_int not in self._track_confirmed:
                         m_peak_pre = self._track_motion_peak.get(tid_int, 0.0)
                         if t_kps is None:
-                            # Pose-less solo obj_person: require real pixel motion (>=2.5) OR very high conf (>=0.72)
-                            # OR >=3 consecutive frames when no gray frame is provided.
+                            # Pose-less solo obj_person: require real pixel motion OR very high conf (>=0.72)
                             if diff_gray_frame is not None:
-                                in_seat_moving = bool(m_peak_pre >= 2.5 and seat_zones)
-                                poseless_ok = (d_conf >= 0.72) or in_seat_moving or (seen_cnt >= 3 and m_peak_pre >= 2.5)
+                                in_seat_moving = bool(m_peak_pre >= 2.2 and seat_zones)
+                                seated_micro_moving = bool(d_conf >= 0.56 and seen_cnt >= 2 and m_peak_pre >= 1.2)
+                                poseless_ok = (d_conf >= 0.72) or in_seat_moving or seated_micro_moving or (seen_cnt >= 3 and m_peak_pre >= 2.5)
                             else:
                                 poseless_ok = (d_conf >= 0.52) or (seen_cnt >= 2)
                             if poseless_ok:
@@ -2521,7 +2629,16 @@ class CameraZoneAnalyzer:
                                     for ob in obj_person_sv.xyxy
                                 )
                             )
-                            if d_conf >= 0.45 or obj_corr or seen_cnt >= 2:
+                            if has_fresh_obj_scan and diff_gray_frame is not None:
+                                # Live dual-model CCTV birth: require dual-detector agreement OR multi-frame moving anatomy
+                                birth_ok = (
+                                    (obj_corr and (d_conf >= 0.50 or seen_cnt >= 2))
+                                    or (d_conf >= 0.74 and m_peak_pre >= 2.2)
+                                    or (seen_cnt >= 3 and d_conf >= 0.62 and m_peak_pre >= 2.0)
+                                )
+                            else:
+                                birth_ok = (d_conf >= 0.45 or obj_corr or seen_cnt >= 2)
+                            if birth_ok:
                                 self._track_confirmed.add(tid_int)
                             else:
                                 continue
@@ -3542,6 +3659,7 @@ class CameraZoneAnalyzer:
             vlm_clutter_add: list[dict[str, Any]] = []
             vlm_backend_low = str(getattr(thresholds, "vlm_backend", "clip_fast") or "clip_fast").strip().lower()
             is_open_vocab_vlm = vlm_backend_low in {"gemini_api", "openai_compatible", "openvino_local"}
+            vlm_ghost_tids: set[int] = set()
             for tid, bbox, _ in tracked_persons:
                 verdict = vlm_activities.get(tid)
                 if not verdict:
@@ -3551,6 +3669,22 @@ class CameraZoneAnalyzer:
                 conf_v = float(verdict.get("confidence", 0.0))
                 if age > vlm_ttl or conf_v < vlm_min_c:
                     continue
+                if verdict.get("is_human") is False and conf_v >= 0.65:
+                    is_bio_known = (
+                        ((track_identities or {}).get(tid) or {}).get("employee_id") is not None
+                        or tid in (face_confirmed_tids or ())
+                    )
+                    if not is_bio_known:
+                        q_norm = (
+                            max(0.0, min(1.0, float(bbox[0]) / max(1, frame_w))),
+                            max(0.0, min(1.0, float(bbox[1]) / max(1, frame_h))),
+                            max(0.0, min(1.0, float(bbox[2]) / max(1, frame_w))),
+                            max(0.0, min(1.0, float(bbox[3]) / max(1, frame_h))),
+                        )
+                        self.quarantine_non_human_box(q_norm, now)
+                        self._track_confirmed.discard(tid)
+                        vlm_ghost_tids.add(tid)
+                        continue
                 cur_tag = person_activity_tag.get(tid, "Sitting")
                 # Never suppress urgent Calling Waiter or active Walking
                 if cur_tag == "Calling Waiter" or (
@@ -3622,6 +3756,8 @@ class CameraZoneAnalyzer:
                     ):
                         existing_boxes.append(vc)
                 self.last_clutter_boxes = existing_boxes
+            if vlm_ghost_tids:
+                tracked_persons = [tp for tp in tracked_persons if tp[0] not in vlm_ghost_tids]
 
         # Prune stale tracker histories (> 2 minutes unseen)
         active_tids = {tid for tid, _, _ in tracked_persons}
@@ -4295,7 +4431,7 @@ class CameraZoneAnalyzer:
         persons: list[dict[str, Any]] = []
         for p in self.last_overlay_persons:
             tid = int(p["tid"])
-            name = str(p.get("employee_name") or f"Person {tid}")
+            name = self._resolve_client_person_label(tid, p)
             persons.append(
                 {
                     "track_id": tid,
@@ -4605,7 +4741,7 @@ class CameraZoneAnalyzer:
                 "On Phone Call": "On Phone",
             }
             act_tag = _display_map.get(act_tag, act_tag)
-            who = emp_name if emp_name else f"Person {person['tid']}"
+            who = self._resolve_client_person_label(int(person["tid"]), person)
             if is_call:
                 short_lbl = f"{who}  •  CALLING WAITER"
             elif on_phone or act_tag == "On Phone":

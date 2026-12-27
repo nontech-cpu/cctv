@@ -310,3 +310,56 @@ def test_gemini_multi_person_batch_contact_sheet_and_json_parser():
     assert parsed[5]["using_phone"] is True
     assert parsed[1]["using_phone"] is False and parsed[1]["open_activity"] == "Laptop Work"
     assert 999 not in parsed
+
+
+def test_five_pillar_industrial_anti_ghost_anti_mismatch_and_burst_picker(tmp_path):
+    """Verify: (1) Gemini is_human:false spatial quarantine + motion lift, (2) collapsed side-profile anti-mismatch,
+    (3) 4-frame sharpest burst picker, and (4) clean Verifying.../Visitor N labels instead of Person 4073."""
+    import time as _time
+    import cv2
+    from app.camera_stream import CameraStream
+    from app.face_attendance import FaceAttendanceMatcher, _is_lockable_face
+    from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds
+    from app.vlm_activity import parse_vlm_batch_json
+
+    # 1. Collapsed 1-eye ear/hair side stretch (eye_span=0.03, yaw=4.0) MUST NOT be lockable!
+    collapsed_side = np.array(
+        [100.0, 100.0, 32.0, 36.0, 110.0, 112.0, 111.0, 112.0, 114.5, 120.0, 111.0, 128.0, 114.0, 128.0, 0.55],
+        dtype=np.float32,
+    )
+    assert _is_lockable_face(collapsed_side, scale=1.0, min_face_px=14.0) is False
+
+    # 2. Gemini batch is_human:false parsing & static quarantine + automatic lift on real human entry motion
+    v_json = '{"results":[{"id":4073,"is_human":false,"activity":"Non-Human Object","detail":"empty black office chair","confidence":0.96}]}'
+    v_parsed = parse_vlm_batch_json(v_json, [4073])
+    assert v_parsed[4073]["is_human"] is False
+
+    an = CameraZoneAnalyzer(camera_id=77)
+    an.quarantine_non_human_box((0.02, 0.45, 0.14, 0.78), now=100.0)
+    # Static chair (motion=0.4) stays blocked
+    assert an._check_or_clear_non_human_quarantine((0.02, 0.45, 0.14, 0.78), now=105.0, current_motion=0.4) is True
+    # Real human walking over to sit in that chair (motion=11.0 >= 6.5) automatically lifts quarantine!
+    assert an._check_or_clear_non_human_quarantine((0.02, 0.45, 0.14, 0.78), now=106.0, current_motion=11.0) is False
+    assert an._check_or_clear_non_human_quarantine((0.02, 0.45, 0.14, 0.78), now=107.0, current_motion=0.2) is False
+
+    # 3. Clean Client Labels (never 'Person 4073')
+    assert an._resolve_client_person_label(4073, {"tid": 4073, "dwell_seconds": 0.8}) == "Verifying..."
+    assert an._resolve_client_person_label(4073, {"tid": 4073, "dwell_seconds": 5.0, "unknown_cluster_id": "unk_2"}) == "Visitor 2"
+    assert an._resolve_client_person_label(4073, {"tid": 4073, "employee_name": "Parul"}) == "Parul"
+
+    # 4. 4-Frame Sharpest Burst Picker picks crisp frame over motion-blurred frames
+    cs = CameraStream(camera_id=1, source="0")
+    sharp = np.zeros((180, 320, 3), dtype=np.uint8)
+    cv2.rectangle(sharp, (120, 40), (200, 120), (255, 255, 255), 2)
+    cv2.line(sharp, (140, 60), (180, 60), (255, 255, 255), 2)
+    blurry = cv2.GaussianBlur(sharp, (21, 21), 7.0)
+    t_now = _time.monotonic()
+    cs._frame_burst.append((blurry, t_now - 0.15))
+    cs._frame_burst.append((sharp, t_now - 0.08))
+    cs._frame_burst.append((blurry, t_now - 0.02))
+    cs._latest_frame = blurry
+    picked = cs.get_sharpest_recent_frame(roi_norms=[(0.30, 0.15, 0.70, 0.80)], max_age_s=0.40)
+    assert picked is not None
+    var_picked = float(cv2.Laplacian(cv2.cvtColor(picked, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+    var_blur = float(cv2.Laplacian(cv2.cvtColor(blurry, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+    assert var_picked > var_blur * 3.0

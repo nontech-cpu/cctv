@@ -913,7 +913,7 @@ def _is_usable_face(
 
 
 def _is_lockable_face(face: np.ndarray, scale: float = 1.0, min_face_px: float = 14.0) -> bool:
-    """Front or 75-90° side-profile gate before scoring ArcFace matches or counting candidate hits."""
+    """Biometric Pose-Cone Gate: allows front, 3/4, and clean 2-eye side pass-bys while rejecting collapsed 1-eye ear/hair stretches."""
     fw, fh, det_score, eye_span, yaw_ratio, pitch_ratio = _face_geometry(face)
     min_px = float(min_face_px) * max(1.0, scale)
     min_det = 0.32 if scale >= 2.0 else (0.38 if scale >= 1.5 else 0.44)
@@ -1368,52 +1368,38 @@ class FaceAttendanceMatcher:
         threshold: float,
         allow_side_angle: bool = False,
     ) -> None:
-        """Safely cache up to 10 diverse CCTV front & continuous-track 60-85° side-view angles (zero drift)."""
-        if len(prof.session_embeddings) >= 10:
+        """Immutable Gold Biometric Gallery: NEVER mutate enrolled profiles with noisy side-angle guesses!
+
+        Only crystal-clear high-resolution frontal frames (>=28px, det>=0.72, eye_span>=0.20, yaw<=0.75,
+        base_max>=0.54, margin>=0.14) can ever cache into in-RAM session_embeddings; side-angle adaptation
+        is permanently banned to eliminate self-poisoning drift across restarts.
+        """
+        if allow_side_angle:
+            return
+        if len(prof.session_embeddings) >= 6:
             return
         fw, _, det_score, eye_span, yaw_ratio, pitch_ratio = _face_geometry(face)
-        if allow_side_angle:
-            if fw < 16.0 or det_score < 0.50 or eye_span < 0.06 or yaw_ratio > 2.4 or not (0.10 <= pitch_ratio <= 0.92):
+        if fw < 28.0 or det_score < 0.72 or eye_span < 0.20 or yaw_ratio > 0.75 or not (0.22 <= pitch_ratio <= 0.82):
+            return
+        base_max = float(np.max(prof.base_embeddings @ emb))
+        base_cent = float(_normalize_vec(prof.base_embeddings.mean(axis=0)) @ emb)
+        if base_max < max(0.54, threshold + 0.12) or base_cent < max(0.42, threshold + 0.02):
+            return
+        for other_id, other_prof in profiles.items():
+            if other_id == prof.employee_id:
+                continue
+            if (base_max - float(np.max(other_prof.base_embeddings @ emb))) < 0.14:
                 return
-            self_sim = float(np.max(prof.embeddings @ emb))
-            base_max = float(np.max(prof.base_embeddings @ emb))
-            if self_sim < max(0.30, threshold - 0.05) and base_max < max(0.30, threshold - 0.05):
-                return
-            best_other = 0.0
-            for other_id, other_prof in profiles.items():
-                if other_id == prof.employee_id:
-                    continue
-                if other_prof.centroid.shape[0] != emb.shape[0]:
-                    continue
-                o_sim = float(np.max(other_prof.embeddings @ emb))
-                if o_sim > best_other:
-                    best_other = o_sim
-            # Strict zero-swap margin: never store a side angle that even weakly resembles another employee!
-            if best_other >= 0.30 or (max(self_sim, base_max) - best_other) < 0.10:
-                return
-        else:
-            if fw < 20.0 or det_score < 0.65 or eye_span < 0.14 or yaw_ratio > 1.25 or not (0.20 <= pitch_ratio <= 0.84):
-                return
-            base_max = float(np.max(prof.base_embeddings @ emb))
-            base_cent = float(_normalize_vec(prof.base_embeddings.mean(axis=0)) @ emb)
-            if base_max < max(0.50, threshold + 0.08) or base_cent < max(0.36, threshold - 0.03):
-                return
-            for other_id, other_prof in profiles.items():
-                if other_id == prof.employee_id:
-                    continue
-                if (base_max - float(np.max(other_prof.base_embeddings @ emb))) < 0.10:
-                    return
         if float(np.max(prof.embeddings @ emb)) >= 0.90:
             return
         with self._lock:
             live_prof = self._profiles.get(prof.employee_id)
-            if live_prof is None or len(live_prof.session_embeddings) >= 10:
+            if live_prof is None or len(live_prof.session_embeddings) >= 6:
                 return
             live_prof.session_embeddings.append(emb.copy())
             all_vecs = np.vstack([live_prof.base_embeddings, np.stack(live_prof.session_embeddings, axis=0)])
             live_prof.embeddings = all_vecs
             live_prof.centroid = _normalize_vec(all_vecs.mean(axis=0))
-            self._dirty_cache_emp_ids.add(prof.employee_id)
 
     def _record_torso_signature(self, emp_id: int, tsig: Optional[np.ndarray]) -> None:
         """Store up to 6 diverse same-day upper-torso signatures after verified face lock or manual link."""
@@ -2035,8 +2021,8 @@ class FaceAttendanceMatcher:
             return False
 
         # Express Newcomer Fast Path: whenever brand-new unlocked arrivals enter the frame,
-        # dedicate this entire ~94ms cycle (38ms 320px head-ROI + 56ms raw ArcFace) exclusively
-        # to unlocked tracks so newcomers lock immediately instead of waiting behind locked staff!
+        # dedicate this entire ~65ms cycle exclusively to unlocked tracks on their arrival tick,
+        # while full-frame + ROI SCRFD runs on tick 2+ for multi-person overlap safety!
         has_express_newcomer = any(
             st_c.locked_emp_id is None and st_c.last_roi_at < 0.0 and tid_c not in back_turned_tids
             for tid_c, _, st_c in tracks_needing_check
@@ -2107,7 +2093,8 @@ class FaceAttendanceMatcher:
             for tid, bbox_norm, st in tracks_needing_check:
                 if st.locked_emp_id is not None:
                     continue
-                if st.last_roi_at >= 0.0 and (now - st.last_roi_at) < roi_cd:
+                eff_roi_cd = min(roi_cd, 0.08) if (now - st.first_seen_at) <= 6.0 else roi_cd
+                if st.last_roi_at >= 0.0 and (now - st.last_roi_at) < eff_roi_cd:
                     continue
                 p1 = track_to_face_ctx.get(tid)
                 if p1 is None:
@@ -2374,8 +2361,8 @@ class FaceAttendanceMatcher:
 
                 # Unlocked track: Fast-path Raw ArcFace first; run 2x TTA ONLY when raw match is missing or borderline
                 _, _, _, _, yaw_face, _ = _face_geometry(best_face)
-                eff_match_th = match_threshold
-                eff_margin = max(face_match_margin, 0.10) if yaw_face > 1.1 else face_match_margin
+                eff_match_th = float(match_threshold)
+                eff_margin = max(float(face_match_margin), 0.10) if yaw_face > 1.1 else float(face_match_margin)
                 matched_raw, sim_r, cent_r, sec_r = self._match_embedding_detailed(
                     emb, profiles, eff_match_th, min_margin=eff_margin
                 )
@@ -2798,7 +2785,8 @@ class FaceAttendanceMatcher:
                         trimmed = True
             return (cx1, hy1, cx2, hy2) if trimmed and (cx2 - cx1) >= 0.06 else None
 
-        # Learn today's clothing/torso & 360 OSNet appearance from ANY biometric face lock (including side-seated/spinning staff!)
+        # Learn today's clothing/torso & 360 OSNet appearance STRICTLY from strong biometric face locks
+        # (NEVER from weak 1-hit side guesses — eliminates cross-employee Re-ID gallery self-poisoning!)
         for tid, bbox_norm in tracked_norms:
             st = self._track_states.get(tid)
             is_bio_face_gallery_ok = (
@@ -2807,7 +2795,7 @@ class FaceAttendanceMatcher:
                 and not st.locked_by_torso
                 and not st.locked_by_anchor
                 and not st.locked_by_body_reid
-                and (st.strong_face_verified or st.face_verify_hits >= 1)
+                and (st.strong_face_verified or st.face_verify_hits >= 2 or (st.face_verify_hits >= 1 and st.locked_conf >= 0.42))
             )
             if is_bio_face_gallery_ok:
                 if tid not in torso_overlapping_tids:
@@ -2828,7 +2816,7 @@ class FaceAttendanceMatcher:
                     not st.locked_by_torso
                     and not st.locked_by_anchor
                     and not st.locked_by_body_reid
-                    and (st.strong_face_verified or st.face_verify_hits >= 1)
+                    and (st.strong_face_verified or st.face_verify_hits >= 2 or (st.face_verify_hits >= 1 and st.locked_conf >= 0.42))
                 )
                 if tid in overlapping_tids and not is_bio_face_ok:
                     continue
