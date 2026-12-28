@@ -1607,3 +1607,262 @@ def test_stool_rolling_left_right_recovers_via_wider_upper_body_stitch(tmp_path)
     )
     assert out_roll.get(19, {}).get("name") == "Parul", f"Stool rolling Parul #19 failed to recover: {out_roll}"
     assert out_roll.get(4, {}).get("name") == "Meethanshu"
+
+
+def test_inner_room_fast_backview_exit_locks_1hit_and_fires_main_door_departure(tmp_path):
+    """Fast back-turned employee emerging from INNER DOOR -> MAIN DOOR (1.2s, OSNet=0.64) must 1-hit lock & fire Main Door exit."""
+    import math
+    from app.face_attendance import (
+        BODY_REID_DIM,
+        FaceAttendanceMatcher,
+        _TrackIdentityState,
+        _extract_bbox_clothing_sig,
+    )
+
+    rng = np.random.default_rng(701)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    v_anil = _unit(rng.standard_normal(512))
+    v_meeth = _unit(rng.standard_normal(512))
+    matcher.reload_employees(
+        [
+            {"id": 81, "name": "Anil", "role": "employee", "active": True, "face_embeddings": [v_anil.tolist()]},
+            {"id": 82, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]},
+        ]
+    )
+    b_anil = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_meeth = _unit(rng.standard_normal(BODY_REID_DIM))
+    raw_o = rng.standard_normal(BODY_REID_DIM)
+    ortho = _unit(raw_o - float(np.dot(b_anil, raw_o)) * b_anil)
+    # Typical fast motion-blurred back-view OSNet score (~0.64, below global 0.69/0.76 threshold!)
+    b_probe_blur = _unit(0.64 * b_anil + math.sqrt(1.0 - 0.64**2) * ortho)
+
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    # Paint consistent jacket color in inner-door & main-door corridor so HSV matches cleanly
+    frame[:, :] = (40, 50, 140)
+    tsig_anil = _extract_bbox_clothing_sig(frame, (0.06, 0.16, 0.18, 0.56), None)
+    assert tsig_anil is not None
+
+    matcher._face_verified_today.add(81)
+    matcher._face_verified_today.add(82)
+    matcher._profiles[81].body_embeddings = [b_anil]
+    matcher._profiles[81].torso_signatures = [tsig_anil]
+    matcher._profiles[82].body_embeddings = [b_meeth]
+    matcher._inner_room_emps.add(81)
+
+    # Meethanshu is seated at desk
+    matcher._track_states[10] = _TrackIdentityState(
+        locked_emp_id=82,
+        locked_name="Meethanshu",
+        locked_role="employee",
+        locked_conf=0.84,
+        strong_face_verified=True,
+        last_verified_at=100.0,
+        last_seen_at=100.0,
+    )
+
+    class _MockReIDFast:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_probe_blur]
+
+    class _NoDetFast:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReIDFast()
+    matcher._detector = _NoDetFast()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+
+    door_zones = [
+        {"zone_type": "inner_door", "points": [[0.02, 0.04], [0.20, 0.04], [0.20, 0.56], [0.02, 0.56]]},
+        {"zone_type": "entry_exit", "points": [[0.44, 0.02], [0.66, 0.02], [0.66, 0.40], [0.44, 0.40]]},
+    ]
+
+    kp_back = np.zeros((17, 3), dtype=np.float32)
+    kp_back[5:7] = [[0.10, 0.25, 0.92], [0.16, 0.25, 0.92]]
+    kp_back[11:13] = [[0.10, 0.44, 0.88], [0.16, 0.44, 0.88]]
+
+    # Frame 1 (t=100.0): Back-turned Anil emerges from INNER DOOR -> MUST 1-hit lock immediately!
+    ids_1, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(10, (0.22, 0.50, 0.42, 0.92)), (33, (0.06, 0.16, 0.18, 0.56))],
+        kps_norms={33: kp_back},
+        now=100.0,
+        enable_body_reid=True,
+        body_reid_threshold=0.68,
+        door_zones=door_zones,
+    )
+    assert ids_1.get(33, {}).get("name") == "Anil", f"Inner-room fast back-view failed 1-hit lock: {ids_1}"
+
+    # Frame 2 (t=100.8): Moves fast to MAIN DOOR
+    ids_2, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(10, (0.22, 0.50, 0.42, 0.92)), (33, (0.48, 0.08, 0.62, 0.38))],
+        kps_norms={33: kp_back},
+        now=100.8,
+        enable_body_reid=True,
+        body_reid_threshold=0.68,
+        door_zones=door_zones,
+    )
+    assert ids_2.get(33, {}).get("name") == "Anil"
+
+    # Frame 3 (t=101.2): Track #33 vanishes out MAIN DOOR -> MUST immediately register Main Door departure!
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(10, (0.22, 0.50, 0.42, 0.92))],
+        kps_norms={},
+        now=101.2,
+        enable_body_reid=True,
+        body_reid_threshold=0.68,
+        door_zones=door_zones,
+    )
+    gate_cfg, departed_main, inner_emps = matcher.get_departure_summary()
+    assert gate_cfg is True
+    assert 81 in departed_main, f"Anil Main Door exit was NOT triggered! departed={departed_main}, inner={inner_emps}"
+    assert 81 not in inner_emps
+
+
+def test_unregistered_stranger_exiting_inner_door_never_hijacks_inner_room_employee(tmp_path):
+    """A stranger with unrelated body embedding emerging from INNER DOOR must NOT hijack an inner-room employee."""
+    import math
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher
+
+    rng = np.random.default_rng(702)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    v_anil = _unit(rng.standard_normal(512))
+    matcher.reload_employees(
+        [{"id": 81, "name": "Anil", "role": "employee", "active": True, "face_embeddings": [v_anil.tolist()]}]
+    )
+    b_anil = _unit(rng.standard_normal(BODY_REID_DIM))
+    raw_o = rng.standard_normal(BODY_REID_DIM)
+    ortho = _unit(raw_o - float(np.dot(b_anil, raw_o)) * b_anil)
+    b_stranger = _unit(0.42 * b_anil + math.sqrt(1.0 - 0.42**2) * ortho)
+
+    matcher._face_verified_today.add(81)
+    matcher._profiles[81].body_embeddings = [b_anil]
+    matcher._inner_room_emps.add(81)
+
+    class _MockReIDStranger:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_stranger]
+
+    class _NoDetStranger:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._body_reid = _MockReIDStranger()
+    matcher._detector = _NoDetStranger()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+
+    door_zones = [
+        {"zone_type": "inner_door", "points": [[0.02, 0.04], [0.20, 0.04], [0.20, 0.56], [0.02, 0.56]]},
+        {"zone_type": "entry_exit", "points": [[0.44, 0.02], [0.66, 0.02], [0.66, 0.40], [0.44, 0.40]]},
+    ]
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    ids_out, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(44, (0.06, 0.16, 0.18, 0.56))],
+        now=100.0,
+        enable_body_reid=True,
+        body_reid_threshold=0.68,
+        door_zones=door_zones,
+    )
+    assert 44 not in ids_out, f"Stranger hijacked inner-room employee: {ids_out}"
+
+
+def test_instant_visitor_label_on_hit1_clear_stranger_face_no_verifying_hang(tmp_path):
+    """Clear non-matching visitor face must immediately get unknown_cluster_id and render 'Visitor 1' on Hit 1 (no 2.2s Verifying... hang)."""
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher
+    from app.tracker_logic import CameraZoneAnalyzer
+
+    rng = np.random.default_rng(703)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    v_emp = _unit(rng.standard_normal(512))
+    raw_o = rng.standard_normal(512)
+    v_stranger = _unit(raw_o - float(np.dot(v_emp, raw_o)) * v_emp)
+    matcher.reload_employees(
+        [{"id": 91, "name": "Anil", "role": "employee", "active": True, "face_embeddings": [v_emp.tolist()]}]
+    )
+    b_stranger = _unit(rng.standard_normal(BODY_REID_DIM))
+
+    class _MockDetOneFace:
+        def detect(self, img, *args, **kwargs):
+            h, w = img.shape[:2]
+            fx, fy, fw, fh = w * 0.42, h * 0.14, 48.0, 48.0
+            return np.array(
+                [[
+                    fx, fy, fw, fh,
+                    fx + fw * 0.30, fy + fh * 0.36,
+                    fx + fw * 0.70, fy + fh * 0.36,
+                    fx + fw * 0.50, fy + fh * 0.55,
+                    fx + fw * 0.34, fy + fh * 0.76,
+                    fx + fw * 0.66, fy + fh * 0.76,
+                    0.92,
+                ]],
+                dtype=np.float32,
+            )
+
+    class _MockRecStranger:
+        def align_crop(self, img, face):
+            return np.zeros((112, 112, 3), dtype=np.uint8)
+
+        def feature(self, aligned):
+            return v_stranger
+
+        def feature_tta(self, aligned):
+            return v_stranger
+
+    class _MockReIDVis:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_stranger]
+
+    matcher._detector = _MockDetOneFace()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = _MockRecStranger()
+    matcher._body_reid = _MockReIDVis()
+    matcher._reid_init_attempted = True
+
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    ids_out, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(77, (0.35, 0.10, 0.58, 0.85))],
+        head_norms={77: (0.46, 0.20)},
+        now=50.0,
+        enable_body_reid=True,
+    )
+    assert 77 not in ids_out
+    clusters = matcher.get_track_unknown_clusters()
+    reasons = matcher.get_track_id_reasons()
+    assert clusters.get(77), f"Visitor did not get instant unknown_cluster_id on Hit 1: {clusters}"
+    assert reasons.get(77) == "face did not match"
+
+    # Verify _resolve_client_person_label immediately displays 'Visitor 1' even at dwell_seconds=0.2s!
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    label = analyzer._resolve_client_person_label(
+        77,
+        {
+            "employee_name": None,
+            "unknown_cluster_id": clusters[77],
+            "dwell_seconds": 0.2,
+            "id_reason": reasons[77],
+        },
+    )
+    assert label == "Visitor 1", f"Expected instant 'Visitor 1', got '{label}'"

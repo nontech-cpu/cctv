@@ -1009,7 +1009,9 @@ class CameraZoneAnalyzer:
                 return f"Visitor {int(m_num)}"
         dwell_s = float(person.get("dwell_seconds", 0.0) or 0.0)
         id_reason = str(person.get("id_reason") or "").strip().lower()
-        if dwell_s < 2.2 or "verifying" in id_reason:
+        # Show "Verifying..." briefly (<0.85s) while biometric check runs, NEVER hold a confirmed
+        # non-matching visitor ("face did not match") on "Verifying..."!
+        if id_reason != "face did not match" and (dwell_s < 0.85 or "verifying" in id_reason):
             return "Verifying..."
         slot = self._visitor_slot_by_tid.get(tid)
         if slot is None:
@@ -2648,9 +2650,23 @@ class CameraZoneAnalyzer:
                                 )
                             )
                             if has_fresh_obj_scan and diff_gray_frame is not None:
+                                # Frame-1 instant birth for genuinely moving human poses near doors (INNER_DOOR / MAIN_DOOR)
+                                # so fast walkers (1.2-2.0s pass-by) never lose ~0.4s waiting for async rfdetr-small!
+                                # Motionless chairs/bags/trees stay 100% blocked because m_peak_pre < 1.5.
+                                foot_n = ((t_norm[0] + t_norm[2]) * 0.5, t_norm[3])
+                                near_door_birth = any(
+                                    z.zone_type in {"entry_exit", "inner_door"}
+                                    and len(z.points) >= 3
+                                    and (
+                                        (min(p[0] for p in z.points) - 0.12) <= foot_n[0] <= (max(p[0] for p in z.points) + 0.12)
+                                        and (min(p[1] for p in z.points) - 0.12) <= foot_n[1] <= (max(p[1] for p in z.points) + 0.12)
+                                    )
+                                    for z in self.zones
+                                )
                                 # Live dual-model CCTV birth: require dual-detector agreement OR multi-frame moving anatomy
                                 birth_ok = (
                                     (obj_corr and (d_conf >= 0.50 or seen_cnt >= 2))
+                                    or (near_door_birth and d_conf >= 0.56 and m_peak_pre >= 4.0)
                                     or (d_conf >= 0.74 and m_peak_pre >= 2.2)
                                     or (seen_cnt >= 3 and d_conf >= 0.62 and m_peak_pre >= 2.0)
                                 )
