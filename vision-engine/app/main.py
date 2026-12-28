@@ -161,6 +161,7 @@ class VisionEngineService:
         self._config_lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._obj_infer_lock = threading.Lock()
+        self._clutter_infer_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._ws_send_queue: Optional[asyncio.Queue[str]] = None
         self._live_notify: Optional[asyncio.Event] = None
@@ -752,9 +753,12 @@ class VisionEngineService:
                     self.model_manager.profile.backend in {"openvino", "pytorch_cpu"}
                     and not det_model_key.startswith("rfdetr-")
                 )
+                # Dedicated NVIDIA CUDA (high_gpu, <15ms) runs detector synchronously on every frame;
+                # Intel Iris Xe iGPU runs rfdetr-small (186ms) asynchronously at ~3 Hz so yolo11s-pose (28ms)
+                # glides smoothly at 8-10 FPS instead of stalling to 2.7-4.6 FPS!
                 sync_gpu_det = bool(
-                    (self.model_manager.profile.backend == "pytorch_cuda" and self.model_manager.profile.tier == "high_gpu")
-                    or self.model_manager.profile.backend == "openvino_igpu"
+                    self.model_manager.profile.backend == "pytorch_cuda"
+                    and self.model_manager.profile.tier == "high_gpu"
                 )
                 sync_det_mode = sync_cpu_det or sync_gpu_det
                 det_tick = det_tick_count.get(cid, 0)
@@ -766,7 +770,9 @@ class VisionEngineService:
                         float(thresholds.dishware_interval_seconds),
                     ),
                 )
-                if det_model_key.startswith("rfdetr-") and self.model_manager.profile.backend in {"openvino", "pytorch_cpu"}:
+                if self.model_manager.profile.backend == "openvino_igpu":
+                    det_interval = min(det_interval, 0.35)
+                elif det_model_key.startswith("rfdetr-") and self.model_manager.profile.backend in {"openvino", "pytorch_cpu"}:
                     det_interval = max(1.5, det_interval)
                 immediate_check = bool(
                     analyzer is not None
@@ -1030,8 +1036,12 @@ class VisionEngineService:
                                                         float(cfv),
                                                     )
                                                 )
-                                        # Tilted ±25° sideways/lap phone rescue (1 suspect crop/cycle on CPU)
-                                        if (not found_in_crop) and is_prio and (not tilted_rescue_used):
+                                        # Tilted ±25° sideways/lap phone rescue (skipped when Gemini VLM already inspects zoomed dual-panel hands!)
+                                        gemini_active_w = (
+                                            bool(thresholds.enable_vlm_activity)
+                                            and str(thresholds.vlm_backend or "").strip().lower() == "gemini_api"
+                                        )
+                                        if (not gemini_active_w) and (not found_in_crop) and is_prio and (not tilted_rescue_used):
                                             tilted_rescue_used = True
                                             ch_r, cw_r = cimg.shape[:2]
                                             angle_deg = 25.0 if (int(time.monotonic() * 2.0) % 2 == 0) else -25.0
@@ -1111,10 +1121,7 @@ class VisionEngineService:
                 clutter_boxes: Optional[list[dict[str, Any]]] = self._last_clutter_boxes_async.get(cid)
                 has_clutter_targets = bool(
                     analyzer is not None
-                    and any(
-                        z.zone_type not in {"walkway", "entry_exit", "inner_door"}
-                        for z in analyzer.zones
-                    )
+                    and any(z.zone_type == "floor_display" for z in analyzer.zones)
                 )
                 if (
                     thresholds.enable_clutter_detection
@@ -1141,7 +1148,7 @@ class VisionEngineService:
                         c_conf=clutter_conf_snap,
                         c_sz=clutter_sz_snap,
                     ) -> list[dict[str, Any]]:
-                        with self._obj_infer_lock:
+                        with self._clutter_infer_lock:
                             c_model = self.model_manager.get_clutter_yoloe_model()
                             return detect_unworn_clothes_clutter(
                                 c_model,
@@ -1411,8 +1418,8 @@ class VisionEngineService:
                     now=now_proc,
                     frame_gray=inf_gray,
                     roi_pose_fn=_roi_pose_lookup,
-                    hires_pose_fn=_hires_upper_pose_lookup if thresholds.enable_hires_call_fallback else None,
-                    hires_person_pose_fn=_hires_person_pose_lookup if thresholds.enable_hires_call_fallback else None,
+                    hires_pose_fn=_hires_upper_pose_lookup if (thresholds.enable_waiter_call_alerts and thresholds.enable_hires_call_fallback) else None,
+                    hires_person_pose_fn=_hires_person_pose_lookup if (thresholds.enable_waiter_call_alerts and thresholds.enable_hires_call_fallback) else None,
                     track_identities=prev_identities,
                     clutter_boxes=clutter_boxes,
                     det_frame_shape=det_frame_shape,
@@ -1978,8 +1985,8 @@ class VisionEngineService:
                         continue
 
                     preview_frame = _resize_for_inference(frame, live_max_dim)
-                    # Avoid heavyweight CPU Gaussian unsharp pass above 1280p when low-latency mode is enabled
-                    if live_sharpen and not (low_latency_mode and preview_frame.shape[1] > 1280):
+                    # Skip heavyweight CPU Gaussian unsharp pass in low-latency mode to save ~40% MJPEG CPU
+                    if live_sharpen and not low_latency_mode and preview_frame.shape[1] <= 1280:
                         preview_frame = _sharpen_preview_frame(preview_frame)
 
                     for is_ovr in modes_to_send:
@@ -1998,13 +2005,8 @@ class VisionEngineService:
                         )
                         enc_params = [
                             int(cv2.IMWRITE_JPEG_QUALITY),
-                            max(90, live_jpeg_quality) if is_ovr else live_jpeg_quality,
+                            max(72, min(86, live_jpeg_quality)),
                         ]
-                        if is_ovr and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR") and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444"):
-                            enc_params.extend([
-                                int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR),
-                                int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444),
-                            ])
                         ok_enc, buf = cv2.imencode(".jpg", out_frame, enc_params)
                         if not ok_enc:
                             continue
@@ -2026,7 +2028,7 @@ class VisionEngineService:
                     logger.debug("Live frame render skipped for cam %d: %s", cid, live_exc)
 
             if not did_send:
-                time.sleep(0.005 if low_latency_mode else 0.02)
+                time.sleep(0.025)
 
     async def _ws_client_loop(self) -> None:
         """Maintain persistent /ws/vision link for live config sync & snapshot requests."""

@@ -633,13 +633,40 @@ class ActionSequenceClassifier:
             and not (at_any_workstation and (other_wrist_at_workstation or facing_laptop))
         )
 
+        # Detect crossed/folded arms across chest (e.g. Anil standing with arms crossed listening to coworker)
+        # so folded arms NEVER trigger two_hand_phone_posture or hands_cupped_in_front!
+        arms_crossed = False
+        if (
+            not phone_in_hand_confirmed
+            and curr[5, 2] >= conf_th
+            and curr[6, 2] >= conf_th
+            and curr[7, 2] >= conf_th
+            and curr[8, 2] >= conf_th
+            and curr[9, 2] >= conf_th
+            and curr[10, 2] >= conf_th
+        ):
+            # Left arm = 5->7->9, Right arm = 6->8->10; when folded across chest, each wrist sits closer
+            # to the opposite elbow/shoulder than to its own elbow (or forearms cross horizontally across torso)
+            d_lw_re = float(np.linalg.norm(curr[9, :2] - curr[8, :2]))
+            d_rw_le = float(np.linalg.norm(curr[10, :2] - curr[7, :2]))
+            d_lw_le = float(np.linalg.norm(curr[9, :2] - curr[7, :2]))
+            d_rw_re = float(np.linalg.norm(curr[10, :2] - curr[8, :2]))
+            wrists_at_chest = (
+                sh_mid_y + 0.08 * eff_torso_h <= float((curr[9, 1] + curr[10, 1]) * 0.5) <= sh_mid_y + 0.78 * eff_torso_h
+            )
+            if wrists_at_chest and (
+                (d_lw_re <= 0.45 * eff_sh_w and d_rw_le <= 0.45 * eff_sh_w)
+                or (d_lw_re < d_lw_le * 0.85 and d_rw_le < d_rw_re * 0.85)
+            ):
+                arms_crossed = True
+
         # Detect tight two-hand phone cupping & elevated two-hand phone holding (works EVEN in front of an open laptop!)
         both_wrists_close = False
         both_wrists_tight_cup = False
         elevated_two_hand_phone_hold = False
         hands_cupped_in_front = False
         mean_wrist_y = sh_mid_y + eff_torso_h
-        if curr[9, 2] >= conf_th and curr[10, 2] >= conf_th:
+        if (not arms_crossed) and curr[9, 2] >= conf_th and curr[10, 2] >= conf_th:
             w_dist = float(np.linalg.norm(curr[9, :2] - curr[10, :2]))
             mean_wrist_y = float((curr[9, 1] + curr[10, 1]) * 0.5)
             elbows_tucked = (

@@ -113,37 +113,40 @@ CANONICAL_ACTIVITIES: tuple[str, ...] = (
 )
 
 VLM_ACTIVITY_PROMPT = (
-    "You are a senior exam-proctoring & office CCTV behavioral analyst. Judge strictly from the REAL IMAGE — NEVER guess or assume.\n"
+    "You are an industrial open-vocabulary CCTV behavioral analyst. Judge strictly from the REAL IMAGE — NEVER guess or force a fixed category.\n"
     "If the image has TWO side-by-side panels: LEFT shows the target person inside the CYAN box with desk/coworker context; "
     "RIGHT is a zoomed close-up of that SAME person's hands, lap, and head/ear (for equal front, side, and back accuracy).\n"
     "CRITICAL RULES:\n"
     "- FIRST verify the cyan target box actually contains a REAL HUMAN BEING. If it only frames an empty office chair, chair handle/backrest, backpack, bag, coat, plant, or furniture with NO real person occupying that box, output \"is_human\": false and \"activity\": \"Non-Human Object\"!\n"
-    "- Ignore people outside the cyan target box unless the target person is actively turned toward and talking with them.\n"
+    "- Ignore people outside the cyan target box unless the target person is actively turned toward, listening to, or talking with them.\n"
     "- An open laptop or monitor on the desk does NOT mean \"Laptop Work\"!\n"
-    "- If the target person is holding, scrolling, or looking at a smartphone in their hand/lap — EVEN directly in front of an open laptop — output \"Using Phone\" (using_phone: true).\n"
-    "- If the target person holds a phone to their ear (front, side, or back view), output \"On Phone Call\" (using_phone: true).\n"
-    "- Back/side view: inspect elbow flare, hand-to-ear, hunched typing, or head-down lap posture closely on the zoomed right panel.\n"
-    "- If talking/listening to a nearby coworker (even beside an open laptop), output \"Talking\" (using_phone: false).\n"
-    "- Do NOT restrict yourself to a fixed list: describe WHATEVER the target person is genuinely doing in a concise, honest 2-3 word label "
-    "(e.g. \"Laptop Work\", \"Using Phone\", \"Eating Lunch\", \"Drinking Water\", \"Writing Notes\", \"Reading Paper\", \"Packing Bag\", \"Stretching\", \"Resting\", \"Standing\", \"Sitting\").\n"
+    "- If the target person is holding, scrolling, or looking at a smartphone in their hand/lap — EVEN directly in front of an open laptop — output \"Using Phone\" (`using_phone: true`).\n"
+    "- If the target person holds a phone to their ear (front, side, or back view), output \"On Phone Call\" (`using_phone: true`).\n"
+    "- IMPORTANT: Standing or sitting with ARMS CROSSED over the chest and NO phone in hand is NEVER \"Using Phone\" (`using_phone: false` — describe accurately as \"Arms Crossed\" or \"Listening to Coworker\").\n"
+    "- OPEN-VOCABULARY RULE: NEVER force a fixed keyword list! Describe WHATEVER the person is genuinely doing in 2-4 specific, natural words based strictly on real visual cues "
+    "(for example: headphones/earbuds -> \"Listening to Music\", hand on chin gazing away -> \"Thinking\", chatting with coworker -> \"Talking to Coworker\", arms crossed listening -> \"Arms Crossed\", sipping cup -> \"Drinking Coffee\", eating -> \"Eating Lunch\", writing -> \"Writing Notes\", reading -> \"Reading Book\", typing -> \"Laptop Work\", using smartphone -> \"Using Phone\", packing bag -> \"Packing Bag\", stretching -> \"Stretching\", resting head -> \"Resting\"). "
+    "Only use generic \"Standing\" or \"Sitting\" if literally no more specific action or posture cue is visible.\n"
     "Also set \"desk_clutter_clothes\": true ONLY if unworn/folded/scattered clothes lie on a desk, table, or floor.\n"
     "Reply ONLY with valid JSON: "
     "{\"is_human\":true,\"activity\":\"...\",\"using_phone\":false,\"detail\":\"short 3-6 word summary\",\"confidence\":0.0,\"desk_clutter_clothes\":false}"
 )
 
 VLM_BATCH_ACTIVITY_PROMPT = (
-    "You are a senior exam-proctoring & office CCTV behavioral analyst. Judge strictly from the REAL IMAGE — NEVER guess.\n"
+    "You are an industrial open-vocabulary CCTV behavioral analyst. Judge strictly from the REAL IMAGE — NEVER guess or force a fixed category.\n"
     "The image is a labeled grid of people from the same CCTV frame. Each tile has a top yellow label `ID:<number>` "
-    "and TWO side-by-side panels: LEFT shows the target person inside the CYAN box with desk context; RIGHT is a zoomed "
+    "and TWO side-by-side panels: LEFT shows the target person inside the CYAN box with desk/coworker context; RIGHT is a zoomed "
     "close-up of that SAME person's hands, lap, and head/ear.\n"
     "CRITICAL RULES (apply independently to EVERY `ID:<number>` tile):\n"
     "- FIRST verify whether the tile's cyan target box actually contains a REAL HUMAN BEING. If it only frames an empty office chair, chair handle/backrest, backpack/bag, jacket on chair, plant, or furniture with NO real person occupying that box, set `\"is_human\": false` and `\"activity\": \"Non-Human Object\"`!\n"
-    "- Ignore coworkers outside the tile's cyan target box unless the target person is actively turned toward and talking with them.\n"
+    "- Ignore coworkers outside the tile's cyan target box unless the target person is actively turned toward, listening to, or talking with them.\n"
     "- An open laptop or monitor on the desk does NOT mean \"Laptop Work\"!\n"
     "- If the person is holding, scrolling, or looking at a smartphone in hand/lap — EVEN directly behind/beside an open laptop — output \"Using Phone\" (`using_phone: true`).\n"
     "- If holding a phone to their ear (front, side, or back view), output \"On Phone Call\" (`using_phone: true`).\n"
+    "- IMPORTANT: Standing or sitting with ARMS CROSSED over the chest and NO phone in hand is NEVER \"Using Phone\" (`using_phone: false` — describe accurately as \"Arms Crossed\", \"Listening to Coworker\", or \"Talking to Coworker\").\n"
     "- If a phone sits flat/untouched on the desk while both hands type on a keyboard/laptop, output \"Laptop Work\" (`using_phone: false`).\n"
-    "- Describe whatever each person is genuinely doing in 2-3 words (e.g. \"Laptop Work\", \"Using Phone\", \"On Phone Call\", \"Talking\", \"Eating Lunch\", \"Writing Notes\", \"Reading Paper\", \"Standing\", \"Sitting\").\n"
+    "- OPEN-VOCABULARY RULE: Do NOT limit yourself to a fixed whitelist! Output a specific, honest 2-4 word real-world description for EACH person "
+    "(e.g. \"Listening to Music\", \"Thinking\", \"Arms Crossed\", \"Talking to Coworker\", \"Drinking Coffee\", \"Eating Lunch\", \"Writing Notes\", \"Reading Paper\", \"Laptop Work\", \"Using Phone\", \"On Phone Call\", \"Stretching\", \"Packing Bag\"). "
+    "Only use generic \"Standing\" or \"Sitting\" if literally no more specific action, posture, or interaction is visible.\n"
     "Reply ONLY with valid JSON containing one entry per tile ID:\n"
     "{\"results\":[{\"id\":1,\"is_human\":true,\"activity\":\"...\",\"using_phone\":false,\"detail\":\"3-6 word visual reason\",\"confidence\":0.9,\"desk_clutter_clothes\":false}]}"
 )
@@ -475,29 +478,39 @@ def normalize_vlm_activity(raw_label: str) -> str:
 
 
 def clean_open_vocab_activity(raw_label: str) -> str:
-    """Keep ANY concise real-world action the VLM sees (no rigid whitelist), neatly formatted <= 28 chars."""
-    s = re.sub(r"[^a-zA-Z0-9 /&+-]+", " ", str(raw_label or "")).strip()
+    """Keep ANY concise real-world open-vocabulary action the VLM sees (zero fixed whitelist), neatly formatted <= 32 chars."""
+    s = re.sub(r"[^a-zA-Z0-9 /&()+-]+", " ", str(raw_label or "")).strip()
     s = re.sub(r"\s+", " ", s)
     if not s:
         return "Sitting"
     low = s.lower()
-    # Clean concise aliases for common canonical UI labels
+    # Keep ONLY core alert/workstation aliases normalized; preserve ALL rich open-vocab actions verbatim!
     if low in {"working on laptop", "typing on laptop", "laptop work", "using laptop"}:
         return "Laptop Work"
     if low in {"working on monitor", "working on computer", "monitor work"}:
         return "Monitor Work"
-    if low in {"reading / writing", "reading/writing", "writing notes", "reading book"}:
-        return s.title()[:28] if low in {"writing notes", "reading book"} else "Reading/Writing"
+    if low in {"using phone", "on phone call", "on phone", "phone call"}:
+        return "On Phone"
+    if low in {"reading / writing", "reading/writing"}:
+        return "Reading/Writing"
     if low in {"eating / drinking", "eating/drinking"}:
         return "Eating/Drinking"
     if low in {"resting / sleeping", "resting/sleeping"}:
         return "Resting"
-    if low in {"using phone", "on phone call", "on phone", "phone call"}:
-        return "On Phone"
-    # Preserve arbitrary real-world open-vocabulary actions (e.g. "Drinking Tea", "Fixing Glasses", "Stretching")
-    words = s.split(" ")[:3]
-    out = " ".join(w.capitalize() if not w.isupper() else w for w in words).strip()
-    return out[:28] if out else "Sitting"
+    # Preserve arbitrary real-world open-vocabulary actions (e.g. "Listening to Music", "Arms Crossed",
+    # "Talking to Coworker", "Drinking Coffee", "Thinking", "Writing Notes", "Packing Bag")
+    _minor = {"to", "on", "at", "in", "of", "with", "a", "the"}
+    words = s.split(" ")[:4]
+    formatted: list[str] = []
+    for idx_w, w in enumerate(words):
+        if w.isupper() and len(w) <= 4:
+            formatted.append(w)
+        elif idx_w > 0 and w.lower() in _minor:
+            formatted.append(w.lower())
+        else:
+            formatted.append(w.capitalize())
+    out = " ".join(formatted).strip()
+    return out[:32] if out else "Sitting"
 
 
 def parse_vlm_activity_json(raw_text: str) -> Optional[dict[str, Any]]:

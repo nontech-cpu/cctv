@@ -409,6 +409,25 @@ def _ensure_settings_columns() -> None:
                 text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v7_industrial_biometric_and_no_photos')")
             )
 
+        if "v8_office_performance_lean_defaults" not in applied_migrations:
+            # Free ~900 MB RAM & eliminate 1s freezes every 12s in Office Mode:
+            # disable unused restaurant Waiter-Call 2nd pose TTA & YOLOE clutter unless a floor_display zone exists
+            has_floor_display = False
+            if "zones" in inspector.get_table_names():
+                fd_row = conn.execute(text("SELECT 1 FROM zones WHERE zone_type = 'floor_display' LIMIT 1")).fetchone()
+                has_floor_display = fd_row is not None
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET "
+                    "enable_hires_call_fallback = CASE WHEN enable_waiter_call_alerts = 0 THEN 0 ELSE enable_hires_call_fallback END, "
+                    "enable_clutter_detection = CASE WHEN :has_fd = 0 THEN 0 ELSE enable_clutter_detection END"
+                ),
+                {"has_fd": 1 if has_floor_display else 0},
+            )
+            conn.execute(
+                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v8_office_performance_lean_defaults')")
+            )
+
         # Keep deprecated Gemini 2.5 model IDs upgraded and auto-enable Gemini 3.1 Flash Lite from local .env
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             _sync_gemini_env_to_settings(conn, _read_gemini_api_key_from_env())

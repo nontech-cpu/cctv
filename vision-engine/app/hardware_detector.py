@@ -292,13 +292,14 @@ class AdaptiveModelManager:
         low_free_ram = avail < 6.5
 
         if backend == "openvino_igpu" and total_ram_gb >= 12.0:
-            # Intel Iris Xe / Arc iGPU: RF-DETR 64.5ms + Pose 12-69ms synchronous, 0% CPU stall!
+            # Intel Iris Xe / Arc iGPU: yolo11s-pose (28ms) runs smoothly at 8-9 FPS while rfdetr-small (186ms)
+            # runs asynchronously every ~0.35s (~3 Hz, 0ms pose stall, 0% CPU saturation!)
             tier = "intel_igpu"
             tight_ram = avail < 2.5
-            base_fps = 6.0 if tight_ram else 7.0
+            base_fps = 7.0 if tight_ram else 9.0
             inf_sz = 640
             obj_sz = 512 if cams == 1 else 640
-            cap_w, cap_h, cap_fps = 1280, 720, 10.0
+            cap_w, cap_h, cap_fps = 1280, 720, 12.0
             obj_model = "rfdetr-small" if cams == 1 else "yolo11s"
             pose_model = "yolo11n-pose" if (tight_ram or cams >= 2) else "yolo11s-pose"
             stream_w, jpeg_q = (832 if tight_ram else 960), 78
@@ -361,7 +362,7 @@ class AdaptiveModelManager:
             available_ram_gb=round(avail, 1),
             object_detect_model=obj_model,
             pose_model_name=pose_model,
-            sync_object_detect=(tier in {"high_gpu", "intel_igpu"}),
+            sync_object_detect=(tier == "high_gpu"),
         )
 
     def recommend_runtime_preset(self, num_cameras: int = 1) -> HardwareSpecPreset:

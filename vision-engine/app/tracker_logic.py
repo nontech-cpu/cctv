@@ -347,7 +347,7 @@ class _AppearanceEncoder:
 
     HSV_DIM = 48
     OSNET_DIM = 256
-    OSNET_REFRESH_INTERVAL = 12
+    OSNET_REFRESH_INTERVAL = 24
 
     def __init__(self, model_cache_dir: Optional[Any] = None) -> None:
         self._model_cache_dir = model_cache_dir
@@ -477,19 +477,24 @@ class _AppearanceEncoder:
 
             osnet_vec: Optional[np.ndarray] = None
             reused_ts = frame_idx
-            if not is_crowded[i] and valid_cache:
+            if valid_cache:
                 best_iou = 0.0
                 best_entry = None
+                max_age_f = 12 if is_crowded[i] else self.OSNET_REFRESH_INTERVAL
                 for c_box, c_hsv, c_osnet, c_ts in valid_cache:
-                    if (frame_idx - c_ts) >= self.OSNET_REFRESH_INTERVAL:
+                    if (frame_idx - c_ts) >= max_age_f:
                         continue
                     ov = _bbox_iou(bi, c_box)
                     if ov > best_iou:
                         best_iou = ov
                         best_entry = (c_box, c_hsv, c_osnet, c_ts)
-                if best_entry is not None and best_iou >= 0.72:
+                # Stationary seated coworkers at a shared table (IoU >= 0.90, HSV >= 0.85) reuse OSNet cache
+                # instead of running 35 OSNet CNN forward passes/sec on CPU! Moving/crossing tracks run fresh.
+                req_iou = 0.90 if is_crowded[i] else 0.72
+                req_hsv = 0.85 if is_crowded[i] else 0.80
+                if best_entry is not None and best_iou >= req_iou:
                     hsv_sim = float(np.dot(hv, best_entry[1]))
-                    if hsv_sim >= 0.80:
+                    if hsv_sim >= req_hsv:
                         osnet_vec = best_entry[2]
                         reused_ts = best_entry[3]
 
@@ -1711,6 +1716,12 @@ class CameraZoneAnalyzer:
                             (float(kps[h_i, 0]) / max(1, frame_w), float(kps[h_i, 1]) / max(1, frame_h))
                         )
 
+            hip_y_p: Optional[float] = None
+            if kps is not None and len(kps) >= 13:
+                h_ys_p = [float(kps[hi, 1]) / max(1, frame_h) for hi in (11, 12) if float(kps[hi, 2]) >= kp_conf_thresh]
+                if h_ys_p:
+                    hip_y_p = sum(h_ys_p) / len(h_ys_p)
+            is_standing_person = bool((bh_n / max(0.02, bw_n)) >= 1.55)
             person_geom.append(
                 {
                     "tid": tid,
@@ -1724,6 +1735,8 @@ class CameraZoneAnalyzer:
                     "has_raised_forearm": has_raised_forearm,
                     "wrist_hull": wrist_hull,
                     "at_workstation": at_workstation,
+                    "hip_y": hip_y_p,
+                    "is_standing": is_standing_person,
                 }
             )
 
@@ -1740,6 +1753,11 @@ class CameraZoneAnalyzer:
             is_stationary_desk = bool(po.get("stationary_on_desk", False))
             from_wrist_roi = bool(po.get("from_wrist_roi", False))
             for pg in person_geom:
+                # Standing person whose box overlaps a coworker's flat desk phone below waist/hip height
+                # MUST NEVER claim that desk phone as 'in hand' (fixes Anil arms-crossed beside Meethanshu's desk phone!)
+                if pg.get("is_standing") and pg.get("hip_y") is not None and pcy > (float(pg["hip_y"]) + 0.03):
+                    if is_stationary_desk or float(po.get("conf", 0.0)) < 0.50:
+                        continue
                 eff_sh = pg["eff_sh"]
                 eff_th = pg["eff_th"]
                 ws_typing = bool(
@@ -3722,8 +3740,10 @@ class CameraZoneAnalyzer:
                         person_action_label[tid] = "On Phone"
                         person_on_phone[tid] = True
                     else:
-                        # Open-vocabulary VLM overrides ALL hardcoded heuristic labels (zero hardcoding!)
-                        display_v_label = v_act_raw if (is_open_vocab_vlm and v_act_canon not in {"On Phone", "Laptop Work", "Monitor Work"}) else v_act_canon
+                        # True Open-Vocabulary Pass-Through: when Gemini / OpenAI / Qwen VLM is active,
+                        # display its EXACT natural 2-4 word visual label ("Listening to Music", "Arms Crossed",
+                        # "Thinking", "Drinking Coffee", "Talking to Coworker", etc.) WITHOUT flattening into fixed buckets!
+                        display_v_label = v_act_raw if is_open_vocab_vlm else v_act_canon
                         person_activity_tag[tid] = display_v_label
                         person_action_label[tid] = display_v_label
                         person_phone_evidence[tid] = "none"
@@ -3758,6 +3778,23 @@ class CameraZoneAnalyzer:
                 self.last_clutter_boxes = existing_boxes
             if vlm_ghost_tids:
                 tracked_persons = [tp for tp in tracked_persons if tp[0] not in vlm_ghost_tids]
+
+        # When an open-vocabulary VLM (Gemini / OpenAI) is enabled, suppress noisy hardcoded pose-only labels
+        # ("Stretching", "Grooming", "Eating/Drinking", "Reading", "Writing") on tracks awaiting their first VLM verdict
+        # so the UI never flashes fake heuristic labels like Meethanshu -> "Stretching"!
+        if (
+            thresholds.enable_vlm_activity
+            and str(getattr(thresholds, "vlm_backend", "") or "").strip().lower() in {"gemini_api", "openai_compatible"}
+        ):
+            for tid, _, _ in tracked_persons:
+                if str(person_activity_reason.get(tid, "")).startswith("VLM:"):
+                    continue
+                cur_t = person_activity_tag.get(tid, "Sitting")
+                if cur_t in {"Stretching", "Grooming", "Eating/Drinking", "Reading", "Writing", "Reading/Writing"}:
+                    neutral_t = "Sitting" if person_sitting.get(tid, True) else "Standing"
+                    person_activity_tag[tid] = neutral_t
+                    person_action_label[tid] = neutral_t
+                    person_activity_reason[tid] = "awaiting VLM"
 
         # Prune stale tracker histories (> 2 minutes unseen)
         active_tids = {tid for tid, _, _ in tracked_persons}

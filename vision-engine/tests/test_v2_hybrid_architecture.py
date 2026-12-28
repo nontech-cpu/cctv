@@ -262,10 +262,10 @@ def test_intel_igpu_preset_unlocks_sync_rfdetr_and_steps_down_on_tight_ram():
         num_cameras=1,
     )
     assert igpu.tier == "intel_igpu"
-    assert igpu.sync_object_detect is True
+    assert igpu.sync_object_detect is False
     assert igpu.pose_model_name == "yolo11s-pose"
     assert igpu.object_detect_model == "rfdetr-small"
-    assert igpu.target_fps == 7.0
+    assert igpu.target_fps == 9.0
 
     igpu_tight = AdaptiveModelManager.recommend_preset_for_specs(
         backend="openvino_igpu",
@@ -276,9 +276,9 @@ def test_intel_igpu_preset_unlocks_sync_rfdetr_and_steps_down_on_tight_ram():
         num_cameras=1,
     )
     assert igpu_tight.tier == "intel_igpu"
-    assert igpu_tight.sync_object_detect is True
+    assert igpu_tight.sync_object_detect is False
     assert igpu_tight.pose_model_name == "yolo11n-pose"
-    assert igpu_tight.target_fps == 6.0
+    assert igpu_tight.target_fps == 7.0
 
 
 def test_gemini_multi_person_batch_contact_sheet_and_json_parser():
@@ -363,3 +363,49 @@ def test_five_pillar_industrial_anti_ghost_anti_mismatch_and_burst_picker(tmp_pa
     var_picked = float(cv2.Laplacian(cv2.cvtColor(picked, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
     var_blur = float(cv2.Laplacian(cv2.cvtColor(blurry, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
     assert var_picked > var_blur * 3.0
+
+
+def test_anil_arms_crossed_no_false_phone_and_open_vocab_dynamic_labels():
+    """Verify: (1) standing arms-crossed + flat desk phone below hip NEVER fires On Phone,
+    (2) open-vocab clean_open_vocab_activity preserves rich dynamic phrases verbatim without fixed-bucket flattening."""
+    from app.action_classifier import ActionSequenceClassifier
+    from app.tracker_logic import CameraZoneAnalyzer
+    from app.vlm_activity import clean_open_vocab_activity
+
+    # 1. Open-vocabulary preservation (zero fixed keyword flattening!)
+    assert clean_open_vocab_activity("Listening to Music") == "Listening to Music"
+    assert clean_open_vocab_activity("Arms Crossed") == "Arms Crossed"
+    assert clean_open_vocab_activity("Talking to Coworker") == "Talking to Coworker"
+    assert clean_open_vocab_activity("Drinking Coffee") == "Drinking Coffee"
+    assert clean_open_vocab_activity("Thinking") == "Thinking"
+    assert clean_open_vocab_activity("Using Phone") == "On Phone"
+
+    # 2. Anil standing with arms crossed over chest looking down -> MUST NOT trigger On Phone!
+    clf = ActionSequenceClassifier()
+    kp = np.zeros((17, 3), dtype=np.float32)
+    kp[0] = [0.60, 0.30, 0.92]  # nose tilted slightly down
+    kp[3:5] = [[0.57, 0.27, 0.85], [0.63, 0.27, 0.85]]
+    kp[5:7] = [[0.54, 0.38, 0.95], [0.66, 0.38, 0.95]]  # L/R shoulders
+    kp[7:9] = [[0.52, 0.50, 0.92], [0.68, 0.50, 0.92]]  # L/R elbows
+    # Arms folded across chest: L-wrist (9) tucked near R-elbow (8), R-wrist (10) tucked near L-elbow (7)
+    kp[9] = [0.65, 0.49, 0.90]
+    kp[10] = [0.55, 0.49, 0.90]
+    kp[11:13] = [[0.56, 0.64, 0.92], [0.64, 0.64, 0.92]]  # hips
+    seq = np.repeat(kp[None, :, :], 6, axis=0)
+    res = clf.classify_sequence(seq, ignore_standing_veto=True)
+    assert res.active_phone_use is False and res.activity_tag != "On Phone", f"Arms crossed falsely triggered On Phone: {res}"
+
+    # 3. Standing Anil box overlapping flat white desk phone at knee/desk height below hips -> stays 'on_desk'!
+    kps_px = kp.copy()
+    kps_px[:, 0] *= 1280.0
+    kps_px[:, 1] *= 720.0
+    bbox_anil = np.array([0.50 * 1280, 0.22 * 720, 0.72 * 1280, 0.82 * 720], dtype=np.float32)
+    phone_on_table = [{"bbox_norm": (0.64, 0.70, 0.70, 0.74), "conf": 0.44, "stationary_on_desk": True}]
+    resolved, by_tid = CameraZoneAnalyzer._resolve_phones_in_hand_vs_desk(
+        phone_on_table,
+        [(2, bbox_anil, kps_px)],
+        laptop_boxes_norm=[(0.72, 0.70, 0.84, 0.84)],
+        frame_w=1280,
+        frame_h=720,
+    )
+    assert 2 not in by_tid and resolved[0]["state"] == "on_desk"
