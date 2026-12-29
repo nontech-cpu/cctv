@@ -1585,7 +1585,7 @@ def save_vision_employee_daily_cache(
 @app.get("/api/attendance/daily-report-preview")
 def preview_daily_master_report(db: Session = Depends(get_db)):
     """Preview the 21:00 (9 PM) consolidated Present + Absent Telegram report."""
-    text, data = build_daily_master_report(db)
+    text, data = build_daily_master_report(db, camera_monitors=ws_manager.camera_monitors)
     return {"message": text, **data}
 
 

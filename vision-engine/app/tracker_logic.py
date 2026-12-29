@@ -811,7 +811,10 @@ class _ByteTrackWrapper:
             conf=(dets.confidence if dets.confidence is not None else np.ones(len(dets))).astype(np.float32),
             cls=(dets.class_id if dets.class_id is not None else np.zeros(len(dets))).astype(np.float32),
         )
-        # Retire contradicted ghost tracks when an unmistakably different-looking person occupies the exact same box
+        # Retire contradicted LOST ghost tracks (>=0.49) when a different-looking person occupies a vacated box.
+        # For ACTIVE live `tracked_stracks`, ONLY retire on extreme total-replacement contradiction (cdist >= 0.78,
+        # e.g. solid blue shirt -> bright red shirt at IoU >= 0.85) — NEVER at 0.49..0.77, because turning right/back
+        # on a chair shifts OSNet+HSV by 0.50..0.68 and killing live tracks turned seated employees into 'Visitor 1'!
         if (
             self.tracker_backend == "botsort_reid"
             and frame_bgr is not None
@@ -823,7 +826,7 @@ class _ByteTrackWrapper:
                 det_feats = self._encoder(frame_bgr, adapter.xywh)
                 det_confs = adapter.conf
                 det_boxes = adapter.xyxy
-                def _is_contradicted(st: Any) -> bool:
+                def _is_contradicted(st: Any, is_active_live: bool = False) -> bool:
                     sf = getattr(st, "curr_feat", None)
                     if sf is None:
                         return False
@@ -832,7 +835,9 @@ class _ByteTrackWrapper:
                     if sb is None:
                         return False
                     best_iou_hit = False
-                    cos_cut = max(0.49, float(getattr(self._ul_tracker, "max_cos_dist", 0.48)))
+                    cos_cut = 0.78 if is_active_live else max(0.49, float(getattr(self._ul_tracker, "max_cos_dist", 0.48)))
+                    iou_cut = 0.85 if is_active_live else 0.80
+                    conf_cut = 0.85 if is_active_live else 0.60
                     for di in range(len(det_boxes)):
                         df = det_feats[di] if di < len(det_feats) else None
                         if df is None:
@@ -841,11 +846,11 @@ class _ByteTrackWrapper:
                         cdist = 1.0 - float(np.dot(df, sf_norm))
                         if cdist < 0.35:
                             return False
-                        if float(det_confs[di]) >= 0.60 and iou_v >= 0.80 and cdist >= cos_cut:
+                        if float(det_confs[di]) >= conf_cut and iou_v >= iou_cut and cdist >= cos_cut:
                             best_iou_hit = True
                     return best_iou_hit
-                self._ul_tracker.tracked_stracks = [t for t in self._ul_tracker.tracked_stracks if not _is_contradicted(t)]
-                self._ul_tracker.lost_stracks = [t for t in self._ul_tracker.lost_stracks if not _is_contradicted(t)]
+                self._ul_tracker.tracked_stracks = [t for t in self._ul_tracker.tracked_stracks if not _is_contradicted(t, is_active_live=True)]
+                self._ul_tracker.lost_stracks = [t for t in self._ul_tracker.lost_stracks if not _is_contradicted(t, is_active_live=False)]
             except Exception:
                 pass
         tracks_out = self._ul_tracker.update(adapter, img=frame_bgr)
@@ -1011,7 +1016,15 @@ class CameraZoneAnalyzer:
         id_reason = str(person.get("id_reason") or "").strip().lower()
         # Show "Verifying..." briefly (<0.85s) while biometric check runs, NEVER hold a confirmed
         # non-matching visitor ("face did not match") on "Verifying..."!
-        if id_reason != "face did not match" and (dwell_s < 0.85 or "verifying" in id_reason):
+        # Also hold overlapping/turned-away unverified tracks for up to 2.0s before stamping "Visitor"
+        # so seated employees briefly turning right/back don't flash as Visitor!
+        if id_reason == "face did not match":
+            pass
+        elif "verifying" in id_reason:
+            return "Verifying..."
+        elif ("overlap" in id_reason or "back view" in id_reason or "side view" in id_reason) and dwell_s < 2.0:
+            return "Verifying..."
+        elif dwell_s < 0.85:
             return "Verifying..."
         slot = self._visitor_slot_by_tid.get(tid)
         if slot is None:

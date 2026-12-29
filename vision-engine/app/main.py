@@ -135,6 +135,8 @@ class VisionEngineService:
         self.identity_store = TrackIdentityStore(occlusion_hold_seconds=60.0)
         self._face_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="face-rec")
         self._face_futures: dict[int, Future] = {}
+        # Per-track synchronized best-shot head crop buffer: (cam_id, tid) -> (crop_bgr, sharpness, ts)
+        self._best_head_crops: dict[tuple[int, int], tuple[np.ndarray, float, float]] = {}
         self._object_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="obj-det")
         self._object_futures: dict[int, Future] = {}
         self.vlm_engine = VLMActivityEngine(
@@ -1720,6 +1722,54 @@ class VisionEngineService:
                     except Exception as exc:
                         logger.debug("Async face job failed for cam %d: %s", cid, exc)
 
+                # Maintain per-track synchronized Best-Shot head crop buffer on EVERY pose frame
+                # (even while _face_executor is busy!) so fast doorway walkers never miss a brief frontal glimpse
+                # AND every crop matches its EXACT frame's bbox (zero empty-wall temporal desync!).
+                if thresholds.attendance_enabled and analyzer.last_overlay_persons:
+                    fh_cur, fw_cur = frame.shape[:2]
+                    active_unlocked_keys: set[tuple[int, int]] = set()
+                    for p_bs in analyzer.last_overlay_persons:
+                        tid_bs = int(p_bs["tid"])
+                        key_bs = (cid, tid_bs)
+                        if p_bs.get("employee_id") is not None:
+                            self._best_head_crops.pop(key_bs, None)
+                            continue
+                        active_unlocked_keys.add(key_bs)
+                        if float(p_bs.get("dwell_seconds", 0.0) or 0.0) > 3.0:
+                            continue
+                        kps_bs = p_bs.get("kps_norm")
+                        has_face_kps = bool(
+                            kps_bs is not None
+                            and len(kps_bs) >= 5
+                            and (
+                                float(kps_bs[0][2]) >= 0.35
+                                or float(kps_bs[1][2]) >= 0.35
+                                or float(kps_bs[2][2]) >= 0.35
+                            )
+                        )
+                        if not has_face_kps:
+                            continue
+                        bx0, by0, bx1, by1 = p_bs["bbox_norm"]
+                        bw_bs = max(0.02, float(bx1) - float(bx0))
+                        bh_bs = max(0.02, float(by1) - float(by0))
+                        hx0 = max(0, int(math.floor((float(bx0) - 0.08 * bw_bs) * fw_cur)))
+                        hx1 = min(fw_cur, int(math.ceil((float(bx1) + 0.08 * bw_bs) * fw_cur)))
+                        hy0 = max(0, int(math.floor((float(by0) - 0.06 * bh_bs) * fh_cur)))
+                        hy1 = min(fh_cur, int(math.ceil((float(by0) + 0.56 * bh_bs) * fh_cur)))
+                        if (hx1 - hx0) >= 28 and (hy1 - hy0) >= 28:
+                            hcrop = frame[hy0:hy1, hx0:hx1]
+                            gray_bs = cv2.cvtColor(hcrop, cv2.COLOR_BGR2GRAY)
+                            small_bs = cv2.resize(gray_bs, (96, 96), interpolation=cv2.INTER_AREA)
+                            sharp_bs = float(cv2.Laplacian(small_bs, cv2.CV_64F).var())
+                            prev_bs = self._best_head_crops.get(key_bs)
+                            if prev_bs is None or (now_proc - prev_bs[2]) > 1.8 or sharp_bs > prev_bs[1] * 1.05:
+                                self._best_head_crops[key_bs] = (hcrop.copy(), sharp_bs, now_proc)
+                    for old_k in [
+                        k for k, v in list(self._best_head_crops.items())
+                        if k[0] == cid and (k not in active_unlocked_keys or (now_proc - v[2]) > 3.5)
+                    ]:
+                        self._best_head_crops.pop(old_k, None)
+
                 if (
                     cid not in self._face_futures
                     and thresholds.attendance_enabled
@@ -1727,17 +1777,14 @@ class VisionEngineService:
                     and face_matcher.has_enrolled_profiles()
                     and analyzer.last_overlay_persons
                 ):
-                    unlocked_rois_snap = [
-                        tuple(p["bbox_norm"])
+                    # STRICT TEMPORAL SYNC: ALWAYS pass the EXACT current frame that produced tracked_norms/head_norms!
+                    # Never swap in an older frame from get_sharpest_recent_frame() (which crops empty walls on fast walkers).
+                    snap_frame = frame.copy()
+                    best_head_crops_snap = {
+                        int(p["tid"]): self._best_head_crops[(cid, int(p["tid"]))][0].copy()
                         for p in analyzer.last_overlay_persons
-                        if p.get("employee_id") is None
-                    ]
-                    sharp_snap = (
-                        stream.get_sharpest_recent_frame(unlocked_rois_snap, max_age_s=0.30)
-                        if unlocked_rois_snap and hasattr(stream, "get_sharpest_recent_frame")
-                        else None
-                    )
-                    snap_frame = sharp_snap if sharp_snap is not None else frame.copy()
+                        if p.get("employee_id") is None and (cid, int(p["tid"])) in self._best_head_crops
+                    }
                     tracked_norms = [
                         (int(p["tid"]), tuple(p["bbox_norm"]))
                         for p in analyzer.last_overlay_persons
@@ -1794,6 +1841,7 @@ class VisionEngineService:
                         srt=m_stitch_thresh,
                         dz=door_zones_snapshot,
                         dm=m_door_margin,
+                        bhc=best_head_crops_snap,
                     ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int], dict[int, str], dict[int, str], set[int]]:
                         ids_out, att_out = fm.identify_tracks(
                             raw_frame_bgr=fr,
@@ -1816,6 +1864,7 @@ class VisionEngineService:
                             stitch_reid_threshold=srt,
                             door_zones=dz,
                             door_proximity_margin=dm,
+                            best_head_crops=bhc,
                         )
                         return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids(), fm.get_track_id_reasons(), fm.get_track_unknown_clusters(), fm.get_face_confirmed_tids()
 

@@ -1866,3 +1866,181 @@ def test_instant_visitor_label_on_hit1_clear_stranger_face_no_verifying_hang(tmp
         },
     )
     assert label == "Visitor 1", f"Expected instant 'Visitor 1', got '{label}'"
+
+
+def test_wall_mounted_main_door_exit_triggers_via_torso_overlap_even_when_feet_below_door(tmp_path):
+    """Tall walker exiting wall-mounted M·MAIN DOOR (y=0.02..0.38) with feet at y=0.58 MUST fire MAIN_EXIT, while stationary person does NOT."""
+    from app.face_attendance import FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(801)
+    v1 = rng.standard_normal(512).astype(np.float32)
+    v1 /= np.linalg.norm(v1)
+    v2 = rng.standard_normal(512).astype(np.float32)
+    v2 /= np.linalg.norm(v2)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees(
+        [
+            {"id": 101, "name": "Anil", "role": "employee", "active": True, "face_embeddings": [v1.tolist()]},
+            {"id": 102, "name": "Deepak", "role": "employee", "active": True, "face_embeddings": [v2.tolist()]},
+        ]
+    )
+
+    class _NoDetDoor:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._detector = _NoDetDoor()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+
+    # Wall-mounted M·MAIN DOOR polygon matching real office camera geometry (y=0.02..0.38)
+    door_zones = [
+        {"zone_type": "entry_exit", "points": [[0.44, 0.02], [0.66, 0.02], [0.66, 0.38], [0.44, 0.38]]},
+    ]
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+
+    matcher._track_states[1] = _TrackIdentityState(
+        locked_emp_id=101, locked_name="Anil", locked_role="employee", locked_conf=0.82,
+        strong_face_verified=True, last_verified_at=10.0, last_seen_at=10.0,
+    )
+    matcher._track_states[2] = _TrackIdentityState(
+        locked_emp_id=102, locked_name="Deepak", locked_role="employee", locked_conf=0.82,
+        strong_face_verified=True, last_verified_at=10.0, last_seen_at=10.0,
+    )
+
+    # Frame 1: Anil at desk, Deepak sitting stationary directly below/in front of Main Door
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(1, (0.26, 0.42, 0.42, 0.85)), (2, (0.46, 0.28, 0.58, 0.55))],
+        now=10.0,
+        door_zones=door_zones,
+    )
+    # Frame 2: Anil walks into wall-mounted MAIN DOOR (torso y=0.24 inside door, feet y=0.58 are 0.20 BELOW door!)
+    # Deepak stays stationary (disp=0.004)
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(1, (0.48, 0.08, 0.62, 0.58)), (2, (0.462, 0.281, 0.582, 0.552))],
+        now=11.0,
+        door_zones=door_zones,
+    )
+    # Frame 3: Both disappear (Anil walked out; Deepak momentarily occluded while stationary)
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[],
+        now=11.6,
+        door_zones=door_zones,
+    )
+    matcher.update_departures_when_empty(now=11.6, door_zones=door_zones)
+    gate_cfg, departed_main, _ = matcher.get_departure_summary()
+    assert gate_cfg is True
+    assert 101 in departed_main, f"Tall walker exiting wall-mounted MAIN DOOR missed! departed={departed_main}"
+    assert 102 not in departed_main, f"Stationary seated Deepak false-exited! departed={departed_main}"
+
+
+def test_best_shot_synced_head_crop_locks_fast_walker_after_turning_away(tmp_path):
+    """Per-track synchronized best_head_crops locks a fast walker even when their current frame is turned away."""
+    from app.face_attendance import FaceAttendanceMatcher
+
+    rng = np.random.default_rng(802)
+    v_anil = rng.standard_normal(512).astype(np.float32)
+    v_anil /= np.linalg.norm(v_anil)
+    v_other = rng.standard_normal(512).astype(np.float32)
+    v_other /= np.linalg.norm(v_other)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees(
+        [
+            {"id": 111, "name": "Anil", "role": "employee", "active": True, "face_embeddings": [v_anil.tolist()]},
+            {"id": 112, "name": "Deepak", "role": "employee", "active": True, "face_embeddings": [v_other.tolist()]},
+        ]
+    )
+
+    class _MockDetBestShot:
+        def detect(self, img, *args, **kwargs):
+            # Only return a clear face when given the distinct best-shot crop (marked with pixel value 200)
+            if int(img[0, 0, 0]) < 150:
+                return np.empty((0, 15), dtype=np.float32)
+            h, w = img.shape[:2]
+            fw, fh = w * 0.45, h * 0.45
+            fx, fy = w * 0.27, h * 0.20
+            return np.array(
+                [[
+                    fx, fy, fw, fh,
+                    fx + fw * 0.30, fy + fh * 0.35,
+                    fx + fw * 0.70, fy + fh * 0.35,
+                    fx + fw * 0.50, fy + fh * 0.55,
+                    fx + fw * 0.34, fy + fh * 0.76,
+                    fx + fw * 0.66, fy + fh * 0.76,
+                    0.91,
+                ]],
+                dtype=np.float32,
+            )
+
+    class _MockRecAnil:
+        def align_crop(self, img, face):
+            return np.zeros((112, 112, 3), dtype=np.uint8)
+
+        def feature(self, aligned):
+            return v_anil
+
+        def feature_tta(self, aligned):
+            return v_anil
+
+    matcher._detector = _MockDetBestShot()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = _MockRecAnil()
+    matcher._reid_init_attempted = True
+
+    cur_frame = np.full((360, 640, 3), 80, dtype=np.uint8)  # blurred / turned away -> no face
+    best_crop = np.full((96, 96, 3), 210, dtype=np.uint8)   # earlier synced frontal doorway glimpse!
+    ids_out, _ = matcher.identify_tracks(
+        raw_frame_bgr=cur_frame,
+        tracked_norms=[(55, (0.40, 0.15, 0.56, 0.65))],
+        now=20.0,
+        best_head_crops={55: best_crop},
+    )
+    assert ids_out.get(55, {}).get("name") == "Anil", f"Best-shot head crop failed to lock fast walker: {ids_out}"
+
+
+def test_seated_live_track_turning_right_never_killed_by_contradicted_guard():
+    """Turning right/back on a chair shifts OSNet+HSV >= 0.50; _is_contradicted MUST NOT delete active tracked_stracks."""
+    import supervision as sv
+    from types import SimpleNamespace
+    from app.tracker_logic import _ByteTrackWrapper
+
+    wrapper = _ByteTrackWrapper(frame_rate=4, model_cache_dir=None)
+    if wrapper.tracker_backend != "botsort_reid":
+        return
+
+    front_feat = np.zeros(304, dtype=np.float32)
+    front_feat[0] = 1.0
+    # Realistic seated right/back turn: cosine sim = 0.35 -> cdist = 0.65 (previously killed at 0.49!)
+    back_feat = np.zeros(304, dtype=np.float32)
+    back_feat[0] = 0.35
+    back_feat[1] = float(np.sqrt(1.0 - 0.35**2))
+
+    live_track = SimpleNamespace(
+        curr_feat=front_feat,
+        xyxy=np.array([100.0, 100.0, 220.0, 320.0], dtype=np.float32),
+    )
+    lost_ghost = SimpleNamespace(
+        curr_feat=front_feat,
+        xyxy=np.array([100.0, 100.0, 220.0, 320.0], dtype=np.float32),
+    )
+    wrapper._ul_tracker.tracked_stracks = [live_track]
+    wrapper._ul_tracker.lost_stracks = [lost_ghost]
+    wrapper._encoder = lambda img, xywh: [back_feat for _ in range(len(xywh))]
+    wrapper._ul_tracker.update = lambda adapter, img=None: np.empty((0, 7), dtype=np.float32)
+
+    dets = sv.Detections(
+        xyxy=np.array([[102.0, 101.0, 219.0, 319.0]], dtype=np.float32),
+        confidence=np.array([0.92], dtype=np.float32),
+        class_id=np.array([0], dtype=int),
+    )
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    wrapper.update_with_detections(dets, frame_bgr=frame)
+
+    assert len(wrapper._ul_tracker.tracked_stracks) == 1, "Active live seated track was killed when turning right/back!"
+    assert len(wrapper._ul_tracker.lost_stracks) == 0, "Contradicted LOST ghost track should still be retired!"

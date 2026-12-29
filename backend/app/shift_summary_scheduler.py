@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -304,7 +305,7 @@ def dispatch_due_main_door_away_alerts(
         exit_time_str = _fmt_hhmm_24h(exit_local)
         away_txt = _fmt_span(away_sec)
         msg = (
-            f"{emp.name} exited via Main Door at {exit_time_str} "
+            f"{emp.name} has left via Main Door at {exit_time_str} "
             f"(outside for {away_txt} — last seen {exit_time_str})."
         )
         alert = AlertEvent(
@@ -320,9 +321,15 @@ def dispatch_due_main_door_away_alerts(
         db.add(alert)
         created.append(alert)
         if send_telegram and emp.notify_owner_on_arrival and enabled and token and chat_id:
-            ok, info = send_telegram_message_sync(token, chat_id, f"🚪 Office Exit (Main Door)\n{msg}")
+            ok, info = False, ""
+            for attempt in range(2):
+                ok, info = send_telegram_message_sync(token, chat_id, f"🚪 Office Exit (Main Door)\n{msg}")
+                if ok:
+                    break
+                if attempt == 0:
+                    time.sleep(1.0)
             if not ok:
-                logger.warning("Main door 20m exit Telegram failed for %s: %s", emp.name, info)
+                logger.warning("Main door exit Telegram failed for %s: %s", emp.name, info)
     if created:
         db.commit()
         for a in created:
@@ -334,11 +341,18 @@ def build_daily_master_report(
     db: Session,
     now_utc: Optional[datetime] = None,
     local_now_override: Optional[datetime] = None,
+    camera_monitors: Optional[dict[int, dict[str, Any]]] = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Build the 21:00 (9 PM) daily master attendance report listing ALL present & absent employees."""
+    """Build the 21:00 (9 PM) daily master attendance report listing ALL present & absent employees.
+
+    Guarantees true worked hours: if an employee has not been seen for >=20 minutes and is NOT
+    currently visible in live camera monitors, caps worked time at `last_seen_at` (never inflating
+    hours to 21:00 or printing fake 'Still In' after the office emptied!).
+    """
     now_utc = now_utc or utcnow()
     local_now = local_now_override or now_utc.replace(tzinfo=timezone.utc).astimezone()
     today_str = local_now.strftime("%Y-%m-%d")
+    live_visible_ids = collect_live_visible_employee_ids(camera_monitors)
 
     all_emps = (
         db.query(Employee)
@@ -371,13 +385,18 @@ def build_daily_master_report(
         last_local = log.last_seen_at.replace(tzinfo=timezone.utc).astimezone()
         in_str = _fmt_hhmm_24h(first_local)
         last_str = _fmt_hhmm_24h(last_local)
+        unseen_sec = max(0.0, (now_utc - log.last_seen_at).total_seconds())
+        is_stale_present = bool(
+            log.is_currently_present and (eid not in live_visible_ids) and (unseen_sec >= 1200.0)
+        )
         total_sec = float(log.accumulated_seconds)
         if log.is_currently_present:
-            total_sec += max(0.0, (now_utc - log.active_session_start).total_seconds())
+            session_end_dt = log.last_seen_at if is_stale_present else now_utc
+            total_sec += max(0.0, (session_end_dt - log.active_session_start).total_seconds())
         dep_route = str(getattr(log, "last_departure_route", "") or "")
         if dep_route == "INNER_DOOR" and log.is_currently_present:
             out_label = f"Inner Room (last {last_str})"
-        elif log.is_currently_present:
+        elif log.is_currently_present and not is_stale_present:
             out_label = f"Still In (last {last_str})"
         else:
             out_label = f"OUT {last_str}"
@@ -421,8 +440,9 @@ def dispatch_due_daily_master_report(
     db: Session,
     now_utc: Optional[datetime] = None,
     local_now_override: Optional[datetime] = None,
+    camera_monitors: Optional[dict[int, dict[str, Any]]] = None,
 ) -> bool:
-    """Send the consolidated 9:00 PM (daily_report_time) Present + Absent report once per day."""
+    """Send the consolidated 9:00 PM (daily_report_time) Present + Absent report once per day with 3x retry."""
     settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
     if not settings or not bool(getattr(settings, "daily_report_enabled", True)):
         return False
@@ -437,30 +457,53 @@ def dispatch_due_daily_master_report(
     enabled, token, chat_id, _ = resolve_telegram_config(settings)
     if not enabled or not token or not chat_id:
         return False
-    text, _ = build_daily_master_report(db, now_utc=now_utc, local_now_override=local_now)
-    ok, info = send_telegram_message_sync(token, chat_id, text)
+    text, _ = build_daily_master_report(
+        db,
+        now_utc=now_utc,
+        local_now_override=local_now,
+        camera_monitors=camera_monitors,
+    )
+    ok, info = False, ""
+    for attempt in range(3):
+        ok, info = send_telegram_message_sync(token, chat_id, text)
+        if ok:
+            break
+        if attempt < 2:
+            time.sleep(1.5)
     if ok:
         settings.daily_report_sent_date = today_str
         db.commit()
         logger.info("Daily 21:00 master attendance report delivered for %s", today_str)
         return True
-    logger.warning("Daily master report delivery failed: %s", info)
+    logger.warning("Daily master report delivery failed after 3 attempts: %s", info)
     return False
 
 
+def _run_isolated_scheduler_job(job_name: str, fn, *args) -> None:
+    """Execute one scheduler job in its own fresh DB session so one failure never blocks other reports."""
+    db = SessionLocal()
+    try:
+        fn(db, *args)
+    except Exception as exc:
+        logger.warning("Scheduler job '%s' failed: %s", job_name, exc)
+    finally:
+        db.close()
+
+
 async def run_shift_summary_loop(get_camera_monitors_fn) -> None:
-    """Periodic 30s background task evaluating 20m Main Door exits, shift summaries, and 9PM daily report."""
+    """Periodic 30s background task evaluating Main Door exits, shift summaries, and 9PM daily report in isolation."""
     while True:
         try:
             await asyncio.sleep(30.0)
-            db = SessionLocal()
-            try:
-                monitors = get_camera_monitors_fn() if get_camera_monitors_fn else {}
-                await asyncio.to_thread(dispatch_due_main_door_away_alerts, db)
-                await asyncio.to_thread(dispatch_due_shift_summaries, db, monitors)
-                await asyncio.to_thread(dispatch_due_daily_master_report, db)
-            finally:
-                db.close()
+            monitors = get_camera_monitors_fn() if get_camera_monitors_fn else {}
+            await asyncio.to_thread(_run_isolated_scheduler_job, "main_door_exits", dispatch_due_main_door_away_alerts)
+            await asyncio.to_thread(_run_isolated_scheduler_job, "shift_summaries", dispatch_due_shift_summaries, monitors)
+            await asyncio.to_thread(
+                _run_isolated_scheduler_job,
+                "daily_master_report",
+                lambda db_r, mon_r: dispatch_due_daily_master_report(db_r, camera_monitors=mon_r),
+                monitors,
+            )
         except asyncio.CancelledError:
             break
         except Exception as exc:

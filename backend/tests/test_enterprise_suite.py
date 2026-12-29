@@ -885,3 +885,75 @@ def test_hardware_apply_preset_never_overwrites_gemini_vlm():
         assert body["vlm_backend"] == "gemini_api"
         assert body["vlm_model_id"] == "gemini-3.1-flash-lite"
         assert body["vlm_interval_seconds"] == 3.0
+
+
+def test_daily_master_report_2100_caps_stale_presence_to_last_seen_and_retries_telegram(monkeypatch):
+    """At 21:00, an employee unseen since 18:30 (not live visible) must report OUT 18:30 with true 8h 30m hours and retry Telegram."""
+    import app.shift_summary_scheduler as ss_mod
+    from app.shift_summary_scheduler import (
+        build_daily_master_report,
+        dispatch_due_daily_master_report,
+    )
+
+    db = SessionLocal()
+    try:
+        cam, emp, _ = _seed_camera_and_employees(db)
+        settings = db.query(SystemSettings).first()
+        settings.telegram_enabled = True
+        settings.telegram_bot_token = "tok_9pm"
+        settings.telegram_chat_id = "12345"
+        settings.daily_report_enabled = True
+        settings.daily_report_time = "21:00"
+        settings.daily_report_sent_date = ""
+        db.commit()
+
+        local_tz = datetime.now().astimezone().tzinfo
+        lt_in = datetime(2026, 12, 29, 10, 0, tzinfo=local_tz)
+        lt_last = datetime(2026, 12, 29, 18, 30, tzinfo=local_tz)
+        lt_2105 = datetime(2026, 12, 29, 21, 5, tzinfo=local_tz)
+        t_in = lt_in.astimezone(timezone.utc).replace(tzinfo=None)
+        t_last = lt_last.astimezone(timezone.utc).replace(tzinfo=None)
+        t_2105 = lt_2105.astimezone(timezone.utc).replace(tzinfo=None)
+
+        # Un-exited stale session (e.g. missed door tag), office empty since 18:30
+        db.add(
+            AttendanceLog(
+                employee_id=emp.id,
+                camera_id=cam.id,
+                date_str="2026-12-29",
+                first_seen_at=t_in,
+                last_seen_at=t_last,
+                active_session_start=t_in,
+                exit_at=None,
+                accumulated_seconds=0.0,
+                is_currently_present=True,
+                last_departure_route="",
+                status="ON_TIME",
+            )
+        )
+        db.commit()
+
+        report_text, report_data = build_daily_master_report(
+            db, now_utc=t_2105, local_now_override=lt_2105, camera_monitors={}
+        )
+        assert "OUT 18:30" in report_text, f"Stale presence showed fake Still In: {report_text}"
+        assert "Still In" not in report_text
+        assert abs(report_data["present"][0]["total_minutes"] - 510.0) < 0.5, (
+            f"Worked hours inflated past 18:30: {report_data['present'][0]}"
+        )
+
+        # Simulate transient Telegram failure on attempt 1, success on attempt 2
+        attempts = {"n": 0}
+        monkeypatch.setattr(ss_mod.time, "sleep", lambda _s: None)
+
+        def _flaky_send(tok, cid, txt):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return False, "temporary timeout"
+            return True, "ok"
+
+        monkeypatch.setattr(ss_mod, "send_telegram_message_sync", _flaky_send)
+        assert dispatch_due_daily_master_report(db, now_utc=t_2105, local_now_override=lt_2105, camera_monitors={}) is True
+        assert attempts["n"] == 2
+    finally:
+        db.close()

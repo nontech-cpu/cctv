@@ -882,7 +882,7 @@ class _TrackIdentityState:
     last_head_xy: Optional[tuple[float, float]] = None
     last_upper_body_vecs: list[np.ndarray] = field(default_factory=list)
     spawn_foot_xy: Optional[tuple[float, float]] = None
-    foot_history: list[tuple[float, float, float]] = field(default_factory=list)
+    foot_history: list[tuple[Any, ...]] = field(default_factory=list)
 
 
 def _face_geometry(face: np.ndarray) -> tuple[float, float, float, float, float, float]:
@@ -1814,6 +1814,7 @@ class FaceAttendanceMatcher:
         stitch_reid_threshold: float = 0.58,
         door_zones: Optional[list[dict[str, Any]]] = None,
         door_proximity_margin: float = 0.08,
+        best_head_crops: Optional[dict[int, np.ndarray]] = None,
     ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
         """Identify tracks via TTA+Temporal ArcFace, 1-frame Track Stitcher & Dual-Crop 360 OSNet Re-ID."""
         self._rollover_if_new_day()
@@ -1934,9 +1935,10 @@ class FaceAttendanceMatcher:
                 )
             st.last_bbox = bbox_norm
             foot_pt_now = ((bbox_norm[0] + bbox_norm[2]) * 0.5, bbox_norm[3])
+            torso_y_now = bbox_norm[1] + 0.32 * max(0.02, bbox_norm[3] - bbox_norm[1])
             if st.spawn_foot_xy is None:
                 st.spawn_foot_xy = foot_pt_now
-            st.foot_history.append((foot_pt_now[0], foot_pt_now[1], now))
+            st.foot_history.append((foot_pt_now[0], foot_pt_now[1], now, torso_y_now, bbox_norm))
             if len(st.foot_history) > 16:
                 st.foot_history = st.foot_history[-16:]
             st.last_head_xy = head_map.get(
@@ -2023,14 +2025,19 @@ class FaceAttendanceMatcher:
             self._lost_verified_tracks.pop(ltid, None)
 
         def _is_face_claimed_by_other_head(cand_tid: int, fcx_n: float, fcy_n: float, cand_dist: float) -> bool:
-            """Prevent a back-turned or adjacent foreground track from stealing a neighbor's visible face."""
+            """Strict closest-head ownership across ALL active tracks (including locked staff) -> zero neighbor face theft."""
             if cand_tid in back_turned_tids:
                 return True
-            for other_tid, (ohx, ohy) in head_map.items():
+            for other_tid, ob in bbox_map.items():
                 if other_tid == cand_tid or other_tid not in active_tids or other_tid in back_turned_tids:
                     continue
+                if other_tid in head_map:
+                    ohx, ohy = head_map[other_tid]
+                else:
+                    obh = max(0.02, ob[3] - ob[1])
+                    ohx, ohy = (ob[0] + ob[2]) * 0.5, ob[1] + 0.18 * obh
                 odist = math.hypot(fcx_n - ohx, fcy_n - ohy)
-                if odist <= 0.10 and odist < (cand_dist * 0.72):
+                if odist <= 0.12 and odist < (cand_dist * 0.92):
                     return True
             return False
 
@@ -2215,6 +2222,41 @@ class FaceAttendanceMatcher:
                     prev_p1 = track_to_face_ctx.get(tid)
                     if prev_p1 is None or up_scale > 1.15 or float(best_roi_face[-1]) >= float(prev_p1[1][-1]):
                         track_to_face_ctx[tid] = (roi_work, best_roi_face, up_scale)
+
+            # Pass 2B: Per-Track Synchronized Best-Shot Head-Crop Fallback (Hikvision/Verkada pattern)
+            # If an unlocked fast-walker turned away or blurred while _face_executor was busy, test the
+            # synchronized frontal head crop captured from an earlier pose frame of THIS exact track!
+            if best_head_crops:
+                for tid, _, st_bs in tracks_needing_check:
+                    if st_bs.locked_emp_id is not None or tid in track_to_face_ctx:
+                        continue
+                    bs_crop = best_head_crops.get(tid)
+                    if bs_crop is None or bs_crop.size == 0:
+                        continue
+                    bh_c, bw_c = bs_crop.shape[:2]
+                    if bh_c < 20 or bw_c < 20:
+                        continue
+                    bs_up = 1.0
+                    bs_work = bs_crop
+                    if min(bw_c, bh_c) < 260:
+                        bs_up = min(3.0, 280.0 / float(max(1, min(bw_c, bh_c))))
+                        bs_work = cv2.resize(
+                            bs_crop,
+                            (max(32, int(round(bw_c * bs_up))), max(32, int(round(bh_c * bs_up)))),
+                            interpolation=cv2.INTER_CUBIC,
+                        )
+                    bs_work = _enhance_head_roi(bs_work)
+                    bs_faces = self._detector.detect(bs_work, input_size=(320, 320), score_threshold=0.36, max_num=4)
+                    best_bs_face = None
+                    best_bs_score = -1.0
+                    for bf in bs_faces:
+                        if not _is_usable_face(bf, min_face_px=min_face_px * bs_up, min_det=0.44):
+                            continue
+                        if float(bf[-1]) > best_bs_score:
+                            best_bs_score = float(bf[-1])
+                            best_bs_face = bf
+                    if best_bs_face is not None:
+                        track_to_face_ctx[tid] = (bs_work, best_bs_face, bs_up)
 
             for tid, _, st in tracks_needing_check:
                 ctx = track_to_face_ctx.get(tid)
@@ -2483,45 +2525,36 @@ class FaceAttendanceMatcher:
                         (native_fw >= max(min_face_px, 14.0) and det_s >= 0.48 and eye_sp >= 0.12 and yaw_r <= 1.25)
                         or clear_34_desk_face
                     )
-                    one_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= max(eff_margin, 0.08))
+                    # Production Anti-Swap Biometric Gate:
+                    # 1-hit lock requires strong similarity (>=0.44) + strong margin (>=0.10) + verified base match
+                    # so low-res 0.35-0.41 downward/side faces of coworkers NEVER cross-swap!
+                    one_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= max(eff_margin, 0.10))
                     multi_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= float(eff_margin))
                     base_max_cand = float(np.max(matched_prof.base_embeddings @ best_eval_emb)) if matched_prof.centroid.shape[0] == best_eval_emb.shape[0] else 0.0
                     # Extreme side profiles (yaw > 1.45, or small yaw > 1.2) require >= 2 hits or high similarity
-                    side_1hit_min = 0.45 if (yaw_r > 1.2 and not clear_34_desk_face) else max(0.42, eff_match_th)
-                    clean_frontal_fast = (
-                        native_fw >= max(min_face_px, 16.0)
-                        and det_s >= 0.55
-                        and eye_sp >= 0.14
-                        and yaw_r <= 1.15
-                        and (len(profiles) < 2 or (sim - second_max) >= max(eff_margin, 0.10))
-                        and sim >= max(0.38, eff_match_th + 0.02)
-                        and cent >= max(0.28, eff_match_th - 0.06)
-                        and base_max_cand >= max(0.35, eff_match_th)
-                    )
+                    side_1hit_min = 0.46 if (yaw_r > 1.2 and not clear_34_desk_face) else max(0.43, eff_match_th)
                     one_hit_lock = (
-                        clean_frontal_fast
-                        or (
-                            one_hit_margin_ok
-                            and (
-                                (
-                                    semi_frontal_1hit
-                                    and sim >= side_1hit_min
-                                    and cent >= max(0.28, eff_match_th - 0.06)
-                                )
-                                or (
-                                    native_fw >= max(min_face_px, 14.0)
-                                    and det_s >= 0.44
-                                    and sim >= max(0.43, side_1hit_min)
-                                    and cent >= max(0.30, eff_match_th - 0.04)
-                                )
+                        one_hit_margin_ok
+                        and base_max_cand >= max(0.36, eff_match_th - 0.02)
+                        and (
+                            (
+                                semi_frontal_1hit
+                                and sim >= side_1hit_min
+                                and cent >= max(0.30, eff_match_th - 0.06)
+                            )
+                            or (
+                                native_fw >= max(min_face_px, 16.0)
+                                and det_s >= 0.46
+                                and sim >= max(0.43, side_1hit_min)
+                                and cent >= max(0.31, eff_match_th - 0.05)
                             )
                         )
                     )
                     two_hit_lock = (
                         st.candidate_hits >= 2
                         and sim >= eff_match_th
-                        and cent >= max(0.24, eff_match_th - 0.06)
-                        and base_max_cand >= max(0.28, eff_match_th - 0.04)
+                        and cent >= max(0.26, eff_match_th - 0.06)
+                        and base_max_cand >= max(0.32, eff_match_th - 0.03)
                         and multi_hit_margin_ok
                     )
                     pooled_hit_lock = (
@@ -2843,7 +2876,7 @@ class FaceAttendanceMatcher:
                 and not st.locked_by_torso
                 and not st.locked_by_anchor
                 and not st.locked_by_body_reid
-                and (st.strong_face_verified or st.face_verify_hits >= 2 or (st.face_verify_hits >= 1 and st.locked_conf >= 0.42))
+                and (st.strong_face_verified or (st.face_verify_hits >= 2 and st.locked_conf >= 0.40) or (st.face_verify_hits >= 1 and st.locked_conf >= 0.44))
             )
             if is_bio_face_gallery_ok:
                 if tid not in torso_overlapping_tids:
@@ -2864,7 +2897,7 @@ class FaceAttendanceMatcher:
                     not st.locked_by_torso
                     and not st.locked_by_anchor
                     and not st.locked_by_body_reid
-                    and (st.strong_face_verified or st.face_verify_hits >= 2 or (st.face_verify_hits >= 1 and st.locked_conf >= 0.42))
+                    and (st.strong_face_verified or (st.face_verify_hits >= 2 and st.locked_conf >= 0.40) or (st.face_verify_hits >= 1 and st.locked_conf >= 0.44))
                 )
                 if tid in overlapping_tids and not is_bio_face_ok:
                     continue
@@ -3226,7 +3259,9 @@ class FaceAttendanceMatcher:
                             st.id_reason = f"ambiguous body ({best_fused - second_fused:.2f})"
                         elif not neg_ok:
                             st.id_reason = "matches un-enrolled body"
-                        st.unknown_cluster_id = self._assign_unknown_cluster(bvecs, track_tsig_reid)
+                        # Never stamp 'Visitor' cluster on an overlapping/seated turned-away person who hasn't shown a non-matching face!
+                        if st.face_mismatch_count >= 1 or (tid not in overlapping_tids):
+                            st.unknown_cluster_id = self._assign_unknown_cluster(bvecs, track_tsig_reid)
 
                 reid_proposals.sort(key=lambda item: item[0], reverse=True)
                 assigned_reid_tids: set[int] = set()
@@ -3393,16 +3428,18 @@ class FaceAttendanceMatcher:
             traj = self._emp_trajectories.setdefault(eid, [])
             if st_tr is not None and st_tr.foot_history:
                 last_ts_ex = traj[-1][2] if traj else -1.0
-                for fx_h, fy_h, ts_h in st_tr.foot_history:
+                for pt_h in st_tr.foot_history:
+                    ts_h = float(pt_h[2])
                     if ts_h > last_ts_ex and ts_h >= now - 8.0:
-                        traj.append((fx_h, fy_h, ts_h))
+                        traj.append(pt_h)
                         last_ts_ex = ts_h
             else:
                 b = bbox_map.get(tid)
                 if b is not None:
                     cx_t = (b[0] + b[2]) * 0.5
                     foot_y_t = b[3]
-                    traj.append((cx_t, foot_y_t, now))
+                    torso_y_t = b[1] + 0.32 * max(0.02, b[3] - b[1])
+                    traj.append((cx_t, foot_y_t, now, torso_y_t, b))
             self._emp_trajectories[eid] = [p for p in traj if p[2] >= now - 8.0][-16:]
             self._departed_main_door_emps.discard(eid)
             self._inner_room_emps.discard(eid)
@@ -3420,7 +3457,8 @@ class FaceAttendanceMatcher:
             ):
                 cx_t = (b[0] + b[2]) * 0.5
                 foot_y_t = b[3]
-                traj.append((cx_t, foot_y_t, now))
+                torso_y_t = b[1] + 0.32 * max(0.02, b[3] - b[1])
+                traj.append((cx_t, foot_y_t, now, torso_y_t, b))
                 self._emp_trajectories[eid] = [p for p in traj if p[2] >= now - 8.0][-16:]
 
         self._classify_departures(
@@ -3454,15 +3492,37 @@ class FaceAttendanceMatcher:
         if not self._exit_gate_configured:
             return
 
+        def _sample_door_distance(sample: tuple[Any, ...], poly: list[list[float]]) -> float:
+            """Body-aware door distance: checks BOTH foot point AND upper-torso/bbox overlap against wall-mounted door frames."""
+            d_foot = _polygon_edge_distance((float(sample[0]), float(sample[1])), poly)
+            if len(sample) < 4:
+                return d_foot
+            d_torso = _polygon_edge_distance((float(sample[0]), float(sample[3])), poly)
+            best_d = min(d_foot, d_torso)
+            if best_d == 0.0 or len(sample) < 5 or sample[4] is None:
+                return best_d
+            bx1, by1, bx2, by2 = sample[4]
+            px1 = min(float(pt[0]) for pt in poly)
+            py1 = min(float(pt[1]) for pt in poly)
+            px2 = max(float(pt[0]) for pt in poly)
+            py2 = max(float(pt[1]) for pt in poly)
+            ix1, iy1 = max(bx1, px1), max(by1, py1)
+            ix2, iy2 = min(bx2, px2), min(by2, py2)
+            if ix2 > ix1 and iy2 > iy1:
+                b_area = max(1e-6, (bx2 - bx1) * (by2 - by1))
+                if ((ix2 - ix1) * (iy2 - iy1)) / b_area >= 0.14:
+                    return 0.0
+            return best_d
+
         margin = max(0.02, float(door_proximity_margin))
         # Short momentum ray only (no 1.7s cross-room false Main Door hits!)
         ray_margin = min(0.09, max(margin, 0.08))
         for eid, traj in list(self._emp_trajectories.items()):
             if eid in present_emp_ids or not traj:
                 continue
-            # Use clean foot-point tail (<= 8s / last 8 samples matching trajectory retention)
+            # Use clean foot/torso tail (<= 8s / last 8 samples matching trajectory retention)
             tail = [p for p in traj if p[2] >= now - 8.0][-8:] or traj[-2:]
-            static_pts: list[tuple[float, float]] = [(px, py) for px, py, _ in tail[-2:]]
+            static_samples = tail[-2:]
             ray_pts: list[tuple[float, float]] = []
             ray_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
 
@@ -3471,46 +3531,57 @@ class FaceAttendanceMatcher:
             disp = 0.0
             speed = 0.0
             if dt >= 0.15:
-                fx, fy = tail[0][0], tail[0][1]
-                lx, ly = tail[-1][0], tail[-1][1]
+                fx, fy = float(tail[0][0]), float(tail[0][1])
+                lx, ly = float(tail[-1][0]), float(tail[-1][1])
                 disp = math.hypot(lx - fx, ly - fy)
                 vx = max(-0.6, min(0.6, (lx - fx) / dt))
                 vy = max(-0.6, min(0.6, (ly - fy) / dt))
                 speed = math.hypot(vx, vy)
                 if disp >= 0.05 and speed >= 0.04:
-                    # Also check recent direction vs overall direction so desk-pacing doesn't spoof exit
+                    # Project BOTH foot ray and upper-torso ray for wall-mounted door frames
+                    l_ty = float(tail[-1][3]) if len(tail[-1]) >= 4 else ly
                     for step in (0.35, 0.70, 1.05):
                         ray_pts.append(
                             (max(0.0, min(1.0, lx + vx * step)), max(0.0, min(1.0, ly + vy * step)))
                         )
+                        if len(tail[-1]) >= 4:
+                            ray_pts.append(
+                                (max(0.0, min(1.0, lx + vx * step)), max(0.0, min(1.0, l_ty + vy * step)))
+                            )
                     ray_end = (
                         max(-0.05, min(1.05, lx + vx * 1.1)),
                         max(-0.05, min(1.05, ly + vy * 1.1)),
                     )
                     ray_segments.append(((lx, ly), ray_end))
+                    if len(tail[-1]) >= 4:
+                        ray_end_t = (
+                            max(-0.05, min(1.05, lx + vx * 1.1)),
+                            max(-0.05, min(1.05, l_ty + vy * 1.1)),
+                        )
+                        ray_segments.append(((lx, l_ty), ray_end_t))
 
             # Anti-Deepak seated-in-front-of-door guard:
             # If the person had NO displacement (<0.04), they were standing/sitting stationary — NOT walking out!
             # Only treat static door overlap as an exit if they moved >=0.04 OR entered from outside the door.
             early_entry_d = (
-                _polygon_edge_distance((tail[0][0], tail[0][1]), entry_polys[0])
+                _sample_door_distance(tail[0], entry_polys[0])
                 if len(entry_polys) == 1
-                else min((_polygon_edge_distance((tail[0][0], tail[0][1]), p) for p in entry_polys), default=float("inf"))
+                else min((_sample_door_distance(tail[0], p) for p in entry_polys), default=float("inf"))
             )
             early_inner_d = min(
-                (_polygon_edge_distance((tail[0][0], tail[0][1]), p) for p in inner_polys),
+                (_sample_door_distance(tail[0], p) for p in inner_polys),
                 default=float("inf"),
             )
-            # Use the FINAL exit foot point first! Checking min() over tail[-2:] caused a fast
+            # Use the FINAL exit position first! Checking min() over tail[-2:] caused a fast
             # INNER_DOOR -> MAIN_DOOR walker (tail[-2] at INNER_DOOR, tail[-1] at MAIN_DOOR) to tie at
             # d_inner=0.0 == d_entry=0.0 and falsely re-enter _inner_room_emps instead of firing MAIN_DOOR exit!
-            last_pt = (tail[-1][0], tail[-1][1])
+            last_sample = tail[-1]
             d_entry_last = min(
-                (_polygon_edge_distance(last_pt, poly) for poly in entry_polys),
+                (_sample_door_distance(last_sample, poly) for poly in entry_polys),
                 default=float("inf"),
             )
             d_inner_last = min(
-                (_polygon_edge_distance(last_pt, poly) for poly in inner_polys),
+                (_sample_door_distance(last_sample, poly) for poly in inner_polys),
                 default=float("inf"),
             )
             if d_entry_last <= margin or d_inner_last <= margin:
@@ -3518,11 +3589,11 @@ class FaceAttendanceMatcher:
                 d_inner_static = d_inner_last
             else:
                 d_entry_static = min(
-                    (_polygon_edge_distance(pt, poly) for pt in static_pts for poly in entry_polys),
+                    (_sample_door_distance(sm, poly) for sm in static_samples for poly in entry_polys),
                     default=float("inf"),
                 )
                 d_inner_static = min(
-                    (_polygon_edge_distance(pt, poly) for pt in static_pts for poly in inner_polys),
+                    (_sample_door_distance(sm, poly) for sm in static_samples for poly in inner_polys),
                     default=float("inf"),
                 )
             # Only count stationary-inside-door if moving (disp>=0.04), walked from floor->door, OR top-edge doorway cropped track (e.g. Person 4)

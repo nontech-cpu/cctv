@@ -428,6 +428,26 @@ def _ensure_settings_columns() -> None:
                 text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v8_office_performance_lean_defaults')")
             )
 
+        if not os.environ.get("PYTEST_CURRENT_TEST") and "v9_biometric_anti_swap_and_door_fix" not in applied_migrations:
+            # 1. Raise live production face_match_threshold from 0.35 -> 0.40 & margin -> 0.10 to eliminate coworker swaps
+            # 2. Switch Main Door exit Telegram confirmation from 20m delay -> 1m (60s) prompt confirmed "has left" alert
+            # 3. Wipe previously poisoned daily_reid_json caches so every employee starts with a pure 360 gallery
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET "
+                    "face_match_threshold = CASE WHEN face_match_threshold < 0.39 THEN 0.40 ELSE face_match_threshold END, "
+                    "face_match_margin = CASE WHEN face_match_margin < 0.10 THEN 0.10 ELSE face_match_margin END, "
+                    "main_door_away_alert_minutes = CASE WHEN ABS(main_door_away_alert_minutes - 20.0) < 0.01 THEN 1.0 ELSE main_door_away_alert_minutes END"
+                )
+            )
+            if "employees" in inspector.get_table_names():
+                emp_cols_v9 = {col["name"] for col in inspector.get_columns("employees")}
+                if "daily_reid_json" in emp_cols_v9:
+                    conn.execute(text("UPDATE employees SET daily_reid_json = NULL, daily_reid_date = NULL"))
+            conn.execute(
+                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v9_biometric_anti_swap_and_door_fix')")
+            )
+
         # Keep deprecated Gemini 2.5 model IDs upgraded and auto-enable Gemini 3.1 Flash Lite from local .env
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             _sync_gemini_env_to_settings(conn, _read_gemini_api_key_from_env())
