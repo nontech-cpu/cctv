@@ -967,3 +967,105 @@ def test_24h_main_door_exit_and_return_telegram_alerts_past_1900():
         assert str(emp_main.id) not in settings.shift_summary_sent_emp_ids_json
     finally:
         db.close()
+
+
+def test_dual_path_exit_safety_net_retroactive_main_door_and_return_alert():
+    """Verify Path-2 3m safety-net exit alert for occluded leaves, retroactive MAIN_EXIT upgrade, Inner Door silent hold, and return alert."""
+    from app.models import Zone
+    from app.shift_summary_scheduler import dispatch_due_main_door_away_alerts
+
+    db = SessionLocal()
+    try:
+        db.query(AttendanceLog).delete()
+        db.query(Employee).delete()
+        db.query(Zone).delete()
+        db.query(Camera).delete()
+        db.commit()
+
+        cam = Camera(name="Office Cam Demo", source="0", location="Main", enabled=True)
+        db.add(cam)
+        db.commit()
+        db.refresh(cam)
+
+        settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+        if settings is None:
+            settings = SystemSettings(id=1)
+            db.add(settings)
+        settings.attendance_enabled = True
+        settings.attendance_exit_grace_seconds = 45.0
+        settings.main_door_away_alert_minutes = 1.0
+        settings.inner_room_grace_seconds = 0.0
+
+        emp_sunil = Employee(name="Sunil", role="employee", shift_start_time="10:00", shift_end_time="19:00", notify_owner_on_arrival=True, active=True)
+        emp_parul = Employee(name="Parul", role="employee", shift_start_time="10:00", shift_end_time="19:00", notify_owner_on_arrival=True, active=True)
+        emp_inner = Employee(name="Anil", role="employee", shift_start_time="10:00", shift_end_time="19:00", notify_owner_on_arrival=True, active=True)
+        db.add_all([emp_sunil, emp_parul, emp_inner])
+        db.add_all([
+            Zone(camera_id=cam.id, name="Main Door", zone_type="entry_exit", points_json='[[0.44,0.02],[0.66,0.02],[0.66,0.38],[0.44,0.38]]'),
+            Zone(camera_id=cam.id, name="Inner Door", zone_type="inner_door", points_json='[[0.02,0.04],[0.20,0.04],[0.20,0.56],[0.02,0.56]]'),
+        ])
+        db.commit()
+        for e in (emp_sunil, emp_parul, emp_inner):
+            db.refresh(e)
+
+        local_tz = datetime.now().astimezone().tzinfo
+
+        def _t(hh: int, mm: int, ss: int = 0):
+            lt = datetime(2026, 12, 29, hh, mm, ss, tzinfo=local_tz)
+            return lt.astimezone(timezone.utc).replace(tzinfo=None), lt
+
+        # All 3 arrive at 10:00 and seen at 16:50
+        t0, lt0 = _t(16, 50)
+        process_attendance_observations(
+            db, cam.id,
+            [
+                AttendanceObservation(employee_id=emp_sunil.id, track_id=1, confidence=0.90),
+                AttendanceObservation(employee_id=emp_parul.id, track_id=2, confidence=0.90),
+                AttendanceObservation(employee_id=emp_inner.id, track_id=3, confidence=0.90),
+            ],
+            settings, now=t0, local_now_override=lt0, exit_gate_configured=True,
+        )
+
+        # At 16:50:50 (+50s): Sunil & Parul both paused unclassified (e.g. occluded / back-turned), Anil entered INNER_DOOR
+        t_50s, lt_50s = _t(16, 50, 50)
+        process_attendance_observations(
+            db, cam.id, [], settings,
+            now=t_50s, local_now_override=lt_50s, exit_gate_configured=True,
+            inner_room_emp_ids=[emp_inner.id],
+        )
+
+        # At 16:51:05: Retroactive MAIN_EXIT arrives for Parul (even though is_currently_present was already False!)
+        t_65s, lt_65s = _t(16, 51, 5)
+        process_attendance_observations(
+            db, cam.id, [], settings,
+            now=t_65s, local_now_override=lt_65s, exit_gate_configured=True,
+            departed_via_main_door_emp_ids=[emp_parul.id],
+            inner_room_emp_ids=[emp_inner.id],
+        )
+        parul_log = db.query(AttendanceLog).filter(AttendanceLog.employee_id == emp_parul.id).first()
+        assert parul_log.last_departure_route == "MAIN_EXIT"
+
+        # At 16:51:10 (+70s since 16:50): Parul fires fast Path-1 Main Door exit; Sunil waits for 3m safety net; Anil stays silent!
+        t_70s, lt_70s = _t(16, 51, 10)
+        alerts_1m = dispatch_due_main_door_away_alerts(db, now_utc=t_70s, local_now_override=lt_70s, send_telegram=False, camera_monitors={})
+        assert len(alerts_1m) == 1
+        assert "Parul" in alerts_1m[0].message and "Main Door" in alerts_1m[0].message
+
+        # At 16:53:30 (+3.5m since 16:50): Sunil (unclassified occluded exit) fires Path-2 Safety Net exit; Anil (INNER_DOOR) STILL silent!
+        t_3m, lt_3m = _t(16, 53, 30)
+        alerts_3m = dispatch_due_main_door_away_alerts(db, now_utc=t_3m, local_now_override=lt_3m, send_telegram=False, camera_monitors={})
+        assert len(alerts_3m) == 1
+        assert "Sunil" in alerts_3m[0].message and "has left the office" in alerts_3m[0].message
+
+        # At 17:05: Sunil returns -> EMPLOYEE_RETURNED fires cleanly even after Path-2 safety-net exit!
+        t_ret, lt_ret = _t(17, 5, 0)
+        _, ret_alerts = process_attendance_observations(
+            db, cam.id,
+            [AttendanceObservation(employee_id=emp_sunil.id, track_id=99, confidence=0.92)],
+            settings, now=t_ret, local_now_override=lt_ret, exit_gate_configured=True,
+        )
+        assert len(ret_alerts) == 1
+        assert ret_alerts[0].event_type == "EMPLOYEE_RETURNED"
+        assert "Sunil" in ret_alerts[0].message
+    finally:
+        db.close()

@@ -804,9 +804,8 @@ def process_attendance_observations(
                                 )
                         except Exception:
                             pass
-                    # 24/7 Main Door Return Alert: fire only if the 20m exit alert was actually sent
-                    # (quick <20m phone/water breaks stay silent and continue the employee's work timer seamlessly!)
-                    if emp.notify_owner_on_arrival and prev_dep_route == "MAIN_EXIT" and prev_exit_notified:
+                    # 24/7 Return Alert: fire whenever an exit alert was previously sent (Main Door OR 3m Safety Net!)
+                    if emp.notify_owner_on_arrival and prev_exit_notified:
                         ret_time_str = local_now.strftime("%H:%M")
                         away_sec = max(0.0, (now - prev_out_dt).total_seconds()) if prev_out_dt else 0.0
                         away_txt = _fmt_duration_compact(away_sec)
@@ -925,8 +924,29 @@ def process_attendance_observations(
                     )
                 )
             # NOTE: NO instant 15s Telegram exit spam! `dispatch_due_main_door_away_alerts()` fires
-            # EMPLOYEE_DEPARTED strictly once after confirmed MAIN_EXIT + absent >= main_door_away_alert_minutes (default 20m).
+            # EMPLOYEE_DEPARTED via Path 1 (MAIN_EXIT after main_door_away_alert_minutes) or Path 2 (3m safety net).
             changed = True
+
+    # Retroactive MAIN_EXIT Upgrade: if an employee's desk track paused (>45s unclassified) right before
+    # walking out Main Door, still stamp MAIN_EXIT so the fast 60s exit alert fires immediately!
+    if effective_exit_gate and main_door_set:
+        paused_unclassified = (
+            db.query(AttendanceLog)
+            .filter(
+                AttendanceLog.date_str == date_str,
+                AttendanceLog.camera_id == camera_id,
+                AttendanceLog.is_currently_present.is_(False),
+                AttendanceLog.last_departure_route == "",
+                AttendanceLog.exit_alert_sent.is_(False),
+                AttendanceLog.employee_id.in_(list(main_door_set)),
+            )
+            .all()
+        )
+        for prow in paused_unclassified:
+            if prow.employee_id not in seen_emp_ids:
+                prow.last_departure_route = "MAIN_EXIT"
+                prow.updated_at = now
+                changed = True
 
     if created_alerts or changed or seen_emp_ids:
         db.commit()

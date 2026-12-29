@@ -267,8 +267,16 @@ def dispatch_due_main_door_away_alerts(
     now_utc: Optional[datetime] = None,
     local_now_override: Optional[datetime] = None,
     send_telegram: bool = True,
+    camera_monitors: Optional[dict[int, dict[str, Any]]] = None,
 ) -> list[AlertEvent]:
-    """Send EMPLOYEE_DEPARTED once after confirmed MAIN_EXIT + continuous absence >= main_door_away_alert_minutes (default 20m)."""
+    """Send EMPLOYEE_DEPARTED via Dual-Path Guarantee:
+
+    - Path 1 (MAIN_EXIT): fires once after confirmed MAIN_EXIT + absent >= main_door_away_alert_minutes (60s prod).
+    - Path 2 (Missing-From-Office Safety Net): if employee did NOT enter INNER_DOOR (last_departure_route == ''),
+      is NOT live-visible on any camera, and has been continuously absent >= max(away_thresh_sec, 180s) (3m),
+      fires EMPLOYEE_DEPARTED so occluded/back-turned exits NEVER silently go missing!
+    - INNER_DOOR employees remain 100% silent until seen exiting via Main Door.
+    """
     settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
     if not settings:
         return []
@@ -277,6 +285,8 @@ def dispatch_due_main_door_away_alerts(
     today_str = local_now.strftime("%Y-%m-%d")
     away_thresh_min = max(1.0, float(getattr(settings, "main_door_away_alert_minutes", 20.0) or 20.0))
     away_thresh_sec = away_thresh_min * 60.0
+    fallback_thresh_sec = max(away_thresh_sec, 180.0)
+    live_visible_ids = collect_live_visible_employee_ids(camera_monitors)
 
     rows = (
         db.query(AttendanceLog, Employee)
@@ -284,7 +294,7 @@ def dispatch_due_main_door_away_alerts(
         .filter(
             AttendanceLog.date_str == today_str,
             AttendanceLog.is_currently_present.is_(False),
-            AttendanceLog.last_departure_route == "MAIN_EXIT",
+            AttendanceLog.last_departure_route != "INNER_DOOR",
             AttendanceLog.exit_alert_sent.is_(False),
             Employee.active.is_(True),
         )
@@ -296,21 +306,35 @@ def dispatch_due_main_door_away_alerts(
     enabled, token, chat_id, _ = resolve_telegram_config(settings)
     created: list[AlertEvent] = []
     for log, emp in rows:
+        if int(emp.id) in live_visible_ids:
+            continue
         exit_dt = log.exit_at or log.last_seen_at
         away_sec = max(0.0, (now_utc - exit_dt).total_seconds())
-        if away_sec < away_thresh_sec:
+        dep_route = str(getattr(log, "last_departure_route", "") or "")
+        req_sec = away_thresh_sec if dep_route == "MAIN_EXIT" else fallback_thresh_sec
+        if away_sec < req_sec:
             continue
         log.exit_alert_sent = True
         exit_local = exit_dt.replace(tzinfo=timezone.utc).astimezone()
         exit_time_str = _fmt_hhmm_24h(exit_local)
         away_txt = _fmt_span(away_sec)
-        msg = (
-            f"{emp.name} has left via Main Door at {exit_time_str} "
-            f"(outside for {away_txt} — last seen {exit_time_str})."
-        )
+        if dep_route == "MAIN_EXIT":
+            msg = (
+                f"{emp.name} has left via Main Door at {exit_time_str} "
+                f"(outside for {away_txt} — last seen {exit_time_str})."
+            )
+            zone_label = "Main Door Exit"
+            tg_header = "🚪 Office Exit (Main Door)"
+        else:
+            msg = (
+                f"{emp.name} has left the office at {exit_time_str} "
+                f"(absent for {away_txt} — last seen {exit_time_str})."
+            )
+            zone_label = "Office Exit"
+            tg_header = "🚪 Office Exit"
         alert = AlertEvent(
             zone_id=None,
-            zone_name="Main Door Exit",
+            zone_name=zone_label,
             camera_id=log.camera_id,
             event_type="EMPLOYEE_DEPARTED",
             severity="info",
@@ -323,13 +347,13 @@ def dispatch_due_main_door_away_alerts(
         if send_telegram and emp.notify_owner_on_arrival and enabled and token and chat_id:
             ok, info = False, ""
             for attempt in range(2):
-                ok, info = send_telegram_message_sync(token, chat_id, f"🚪 Office Exit (Main Door)\n{msg}")
+                ok, info = send_telegram_message_sync(token, chat_id, f"{tg_header}\n{msg}")
                 if ok:
                     break
                 if attempt == 0:
                     time.sleep(1.0)
             if not ok:
-                logger.warning("Main door exit Telegram failed for %s: %s", emp.name, info)
+                logger.warning("Office exit Telegram failed for %s: %s", emp.name, info)
     if created:
         db.commit()
         for a in created:
@@ -496,7 +520,12 @@ async def run_shift_summary_loop(get_camera_monitors_fn) -> None:
         try:
             await asyncio.sleep(30.0)
             monitors = get_camera_monitors_fn() if get_camera_monitors_fn else {}
-            await asyncio.to_thread(_run_isolated_scheduler_job, "main_door_exits", dispatch_due_main_door_away_alerts)
+            await asyncio.to_thread(
+                _run_isolated_scheduler_job,
+                "main_door_exits",
+                lambda db_m, mon_m: dispatch_due_main_door_away_alerts(db_m, camera_monitors=mon_m),
+                monitors,
+            )
             await asyncio.to_thread(_run_isolated_scheduler_job, "shift_summaries", dispatch_due_shift_summaries, monitors)
             await asyncio.to_thread(
                 _run_isolated_scheduler_job,

@@ -3515,8 +3515,8 @@ class FaceAttendanceMatcher:
             return best_d
 
         margin = max(0.02, float(door_proximity_margin))
-        # Short momentum ray only (no 1.7s cross-room false Main Door hits!)
-        ray_margin = min(0.09, max(margin, 0.08))
+        # Corridor momentum ray (0.13 catches people occluded 1 step before M·MAIN DOOR without cross-room false hits!)
+        ray_margin = min(0.14, max(margin, 0.13))
         for eid, traj in list(self._emp_trajectories.items()):
             if eid in present_emp_ids or not traj:
                 continue
@@ -3627,7 +3627,7 @@ class FaceAttendanceMatcher:
             elif disp >= 0.05 and d_inner_ray <= ray_margin and d_inner_ray <= d_entry_ray:
                 self._inner_room_emps.add(eid)
                 self._departed_main_door_emps.discard(eid)
-            elif disp >= 0.05 and d_entry_ray <= ray_margin and (d_entry_ray < early_entry_d - 0.04):
+            elif disp >= 0.05 and d_entry_ray <= ray_margin and (d_entry_ray < early_entry_d - 0.03):
                 self._departed_main_door_emps.add(eid)
                 self._inner_room_emps.discard(eid)
             else:
