@@ -448,6 +448,21 @@ def _ensure_settings_columns() -> None:
                 text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v9_biometric_anti_swap_and_door_fix')")
             )
 
+        if not os.environ.get("PYTEST_CURRENT_TEST") and "v10_9pm_master_report_only" not in applied_migrations:
+            # Consolidate attendance & overtime reporting strictly to the 21:00 (9 PM) daily master report
+            # (eliminates premature pre-9PM shift-end messages while staff come and go during the evening)
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET "
+                    "shift_summary_enabled = 0, "
+                    "daily_report_enabled = 1, "
+                    "daily_report_time = '21:00'"
+                )
+            )
+            conn.execute(
+                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v10_9pm_master_report_only')")
+            )
+
         # Keep deprecated Gemini 2.5 model IDs upgraded and auto-enable Gemini 3.1 Flash Lite from local .env
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             _sync_gemini_env_to_settings(conn, _read_gemini_api_key_from_env())

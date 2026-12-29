@@ -3493,15 +3493,27 @@ class FaceAttendanceMatcher:
             return
 
         def _sample_door_distance(sample: tuple[Any, ...], poly: list[list[float]]) -> float:
-            """Body-aware door distance: checks BOTH foot point AND upper-torso/bbox overlap against wall-mounted door frames."""
-            d_foot = _polygon_edge_distance((float(sample[0]), float(sample[1])), poly)
+            """Ultra-dynamic 4-point body + box-overlap door distance.
+
+            Checks Head, Upper-Torso, Body-Center, Feet/Shoes, AND >=8% bbox overlap against the door polygon
+            so shoes/furniture occluding legs or crouching to wear shoes at Main Gate NEVER breaks exit detection!
+            """
+            cx_s = float(sample[0])
+            foot_y_s = float(sample[1])
+            d_foot = _polygon_edge_distance((cx_s, foot_y_s), poly)
             if len(sample) < 4:
                 return d_foot
-            d_torso = _polygon_edge_distance((float(sample[0]), float(sample[3])), poly)
+            d_torso = _polygon_edge_distance((cx_s, float(sample[3])), poly)
             best_d = min(d_foot, d_torso)
             if best_d == 0.0 or len(sample) < 5 or sample[4] is None:
                 return best_d
             bx1, by1, bx2, by2 = sample[4]
+            bh_s = max(0.02, by2 - by1)
+            d_head = _polygon_edge_distance((cx_s, by1 + 0.14 * bh_s), poly)
+            d_mid = _polygon_edge_distance((cx_s, 0.5 * (by1 + by2)), poly)
+            best_d = min(best_d, d_head, d_mid)
+            if best_d == 0.0:
+                return 0.0
             px1 = min(float(pt[0]) for pt in poly)
             py1 = min(float(pt[1]) for pt in poly)
             px2 = max(float(pt[0]) for pt in poly)
@@ -3509,8 +3521,8 @@ class FaceAttendanceMatcher:
             ix1, iy1 = max(bx1, px1), max(by1, py1)
             ix2, iy2 = min(bx2, px2), min(by2, py2)
             if ix2 > ix1 and iy2 > iy1:
-                b_area = max(1e-6, (bx2 - bx1) * (by2 - by1))
-                if ((ix2 - ix1) * (iy2 - iy1)) / b_area >= 0.14:
+                b_area = max(1e-6, (bx2 - bx1) * bh_s)
+                if ((ix2 - ix1) * (iy2 - iy1)) / b_area >= 0.08:
                     return 0.0
             return best_d
 
@@ -3533,7 +3545,19 @@ class FaceAttendanceMatcher:
             if dt >= 0.15:
                 fx, fy = float(tail[0][0]), float(tail[0][1])
                 lx, ly = float(tail[-1][0]), float(tail[-1][1])
-                disp = math.hypot(lx - fx, ly - fy)
+                foot_disp = math.hypot(lx - fx, ly - fy)
+                torso_disp = (
+                    math.hypot(lx - fx, float(tail[-1][3]) - float(tail[0][3]))
+                    if (len(tail[0]) >= 4 and len(tail[-1]) >= 4)
+                    else 0.0
+                )
+                # Catch standing up from a chair right next to Main Door (e.g. Deepak) OR bending down for shoes!
+                top_y_delta = (
+                    abs(float(tail[-1][4][1]) - float(tail[0][4][1]))
+                    if (len(tail[0]) >= 5 and len(tail[-1]) >= 5 and tail[0][4] is not None and tail[-1][4] is not None)
+                    else 0.0
+                )
+                disp = max(foot_disp, torso_disp, top_y_delta)
                 vx = max(-0.6, min(0.6, (lx - fx) / dt))
                 vy = max(-0.6, min(0.6, (ly - fy) / dt))
                 speed = math.hypot(vx, vy)

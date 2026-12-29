@@ -182,7 +182,7 @@ def evaluate_shift_summaries(
             status = "already_sent"
         elif dep_route == "INNER_DOOR":
             status = "in_inner_room"
-        elif cam_has_gate and dep_route != "MAIN_EXIT":
+        elif cam_has_gate and dep_route != "MAIN_EXIT" and not bool(getattr(log, "exit_alert_sent", False)):
             status = "awaiting_main_door_exit"
         elif ref_local < shift_end_dt:
             status = "waiting_shift_end"
@@ -287,6 +287,32 @@ def dispatch_due_main_door_away_alerts(
     away_thresh_sec = away_thresh_min * 60.0
     fallback_thresh_sec = max(away_thresh_sec, 180.0)
     live_visible_ids = collect_live_visible_employee_ids(camera_monitors)
+
+    # Empty-Office Post-Shift Escape Valve for INNER_DOOR (e.g. Dev exits fast from Inner Room -> Main Door before closing):
+    # During active work hours or while anyone is visible on camera, INNER_DOOR stays 100% silent IN.
+    # ONLY when camera_monitors is active/empty (0 live people) AND past shift_end AND unseen >= 30m -> close & notify!
+    if camera_monitors is not None and len(live_visible_ids) == 0:
+        inner_rows = (
+            db.query(AttendanceLog, Employee)
+            .join(Employee, AttendanceLog.employee_id == Employee.id)
+            .filter(
+                AttendanceLog.date_str == today_str,
+                AttendanceLog.is_currently_present.is_(True),
+                AttendanceLog.last_departure_route == "INNER_DOOR",
+                AttendanceLog.exit_alert_sent.is_(False),
+                Employee.active.is_(True),
+            )
+            .all()
+        )
+        for ilog, iemp in inner_rows:
+            shift_end_dt_i = _parse_shift_dt(iemp.shift_end_time, local_now, fallback_hour=19)
+            unseen_i = max(0.0, (now_utc - ilog.last_seen_at).total_seconds())
+            if local_now >= shift_end_dt_i and unseen_i >= 1800.0:
+                ilog.accumulated_seconds += max(0.0, (ilog.last_seen_at - ilog.active_session_start).total_seconds())
+                ilog.is_currently_present = False
+                ilog.exit_at = ilog.last_seen_at
+                ilog.last_departure_route = ""
+                db.commit()
 
     rows = (
         db.query(AttendanceLog, Employee)
@@ -407,6 +433,9 @@ def build_daily_master_report(
             continue
         first_local = log.first_seen_at.replace(tzinfo=timezone.utc).astimezone()
         last_local = log.last_seen_at.replace(tzinfo=timezone.utc).astimezone()
+        ref_local = local_now if local_now.tzinfo is not None else local_now.replace(tzinfo=last_local.tzinfo)
+        shift_start_dt = _parse_shift_dt(emp.shift_start_time, ref_local, fallback_hour=10)
+        shift_end_dt = _parse_shift_dt(emp.shift_end_time, ref_local, fallback_hour=19)
         in_str = _fmt_hhmm_24h(first_local)
         last_str = _fmt_hhmm_24h(last_local)
         unseen_sec = max(0.0, (now_utc - log.last_seen_at).total_seconds())
@@ -424,10 +453,23 @@ def build_daily_master_report(
             out_label = f"Still In (last {last_str})"
         else:
             out_label = f"OUT {last_str}"
-        st_label = f"LATE +{log.late_minutes}m" if log.status == "LATE" else log.status.replace("_", " ")
+
+        # Shift-based overtime / extra work calculation (e.g., shift ends 18:00, stayed till 20:30 -> Worked extra: +2h 30m)
+        overtime_mins = int((last_local - shift_end_dt).total_seconds() // 60) if last_local > shift_end_dt else 0
+        extra_txt = f" | Worked extra: +{_fmt_span(overtime_mins * 60)}" if overtime_mins >= 5 else ""
+
+        if log.status == "LATE":
+            arrival_txt = f"Late +{log.late_minutes}m on arrival"
+        elif log.status == "EARLY":
+            arrival_txt = "Early on arrival"
+        else:
+            arrival_txt = "On Time on arrival"
+
         phone_sec = phone_by_emp.get(eid, 0.0)
         phone_txt = f" · Phone {_fmt_span(phone_sec)}" if phone_sec >= 60.0 else ""
-        present_lines.append(f"• {emp.name}: IN {in_str} | {out_label} | {_fmt_span(total_sec)} | {st_label}{phone_txt}")
+        present_lines.append(
+            f"• {emp.name}: Worked {in_str} – {last_str} ({_fmt_span(total_sec)}) | {out_label} | Shift {_fmt_hhmm_24h(shift_start_dt)}–{_fmt_hhmm_24h(shift_end_dt)}{extra_txt} | {arrival_txt}{phone_txt}"
+        )
         present_items.append(
             {
                 "employee_id": eid,
@@ -436,6 +478,9 @@ def build_daily_master_report(
                 "last_seen": last_str,
                 "out_label": out_label,
                 "total_minutes": round(total_sec / 60.0, 1),
+                "overtime_minutes": overtime_mins,
+                "shift": f"{_fmt_hhmm_24h(shift_start_dt)}-{_fmt_hhmm_24h(shift_end_dt)}",
+                "arrival_status": arrival_txt,
                 "status": log.status,
                 "phone_minutes": round(phone_sec / 60.0, 1),
             }

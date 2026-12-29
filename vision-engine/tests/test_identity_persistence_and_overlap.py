@@ -2044,3 +2044,58 @@ def test_seated_live_track_turning_right_never_killed_by_contradicted_guard():
 
     assert len(wrapper._ul_tracker.tracked_stracks) == 1, "Active live seated track was killed when turning right/back!"
     assert len(wrapper._ul_tracker.lost_stracks) == 0, "Contradicted LOST ghost track should still be retired!"
+
+
+def test_chair_standup_and_shoes_crouch_at_main_door_trigger_exit(tmp_path):
+    """Deepak standing up from chair next to Main Door (top_y lift) & bending down for shoes at Main Door MUST fire MAIN_EXIT."""
+    from app.face_attendance import FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(812)
+    v1 = rng.standard_normal(512).astype(np.float32); v1 /= np.linalg.norm(v1)
+    v2 = rng.standard_normal(512).astype(np.float32); v2 /= np.linalg.norm(v2)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees([
+        {"id": 201, "name": "Deepak", "role": "employee", "active": True, "face_embeddings": [v1.tolist()]},
+        {"id": 202, "name": "Dev", "role": "employee", "active": True, "face_embeddings": [v2.tolist()]},
+    ])
+
+    class _NoDet812:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    matcher._detector = _NoDet812()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._reid_init_attempted = True
+
+    door_zones = [{"zone_type": "entry_exit", "points": [[0.44, 0.02], [0.66, 0.02], [0.66, 0.38], [0.44, 0.38]]}]
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    matcher._track_states[1] = _TrackIdentityState(
+        locked_emp_id=201, locked_name="Deepak", locked_role="employee", locked_conf=0.85,
+        strong_face_verified=True, last_verified_at=10.0, last_seen_at=10.0,
+    )
+    matcher._track_states[2] = _TrackIdentityState(
+        locked_emp_id=202, locked_name="Dev", locked_role="employee", locked_conf=0.85,
+        strong_face_verified=True, last_verified_at=10.0, last_seen_at=10.0,
+    )
+
+    # Frame 1: Deepak seated right in front of Main Door (early_entry_d==0.0), Dev standing by shoes at Main Door
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(1, (0.46, 0.28, 0.58, 0.56)), (2, (0.50, 0.10, 0.62, 0.52))],
+        now=10.0,
+        door_zones=door_zones,
+    )
+    # Frame 2: Deepak stands up (top_y lifts 0.28->0.10, foot_y barely moves 0.56->0.55); Dev bends down for shoes (top_y 0.10->0.26)
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(1, (0.47, 0.10, 0.59, 0.55)), (2, (0.51, 0.26, 0.63, 0.53))],
+        now=10.8,
+        door_zones=door_zones,
+    )
+    # Frame 3: Both step out Main Door
+    matcher.update_departures_when_empty(now=11.4, door_zones=door_zones)
+    _, departed_main, _ = matcher.get_departure_summary()
+    assert 201 in departed_main, f"Deepak standing up from chair at Main Door missed! departed={departed_main}"
+    assert 202 in departed_main, f"Dev crouching for shoes at Main Door missed! departed={departed_main}"

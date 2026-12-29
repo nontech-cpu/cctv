@@ -957,3 +957,85 @@ def test_daily_master_report_2100_caps_stale_presence_to_last_seen_and_retries_t
         assert attempts["n"] == 2
     finally:
         db.close()
+
+
+def test_9pm_master_report_overtime_extra_work_and_inner_door_empty_office_escape():
+    """Verify 9 PM report prints 'Worked 11:00 – 20:30', 'Worked extra: +2h 30m', 'On Time on arrival', and empty-office INNER_DOOR escape valve."""
+    from app.shift_summary_scheduler import (
+        build_daily_master_report,
+        dispatch_due_main_door_away_alerts,
+    )
+
+    db = SessionLocal()
+    try:
+        cam, emp_anil, emp_dev = _seed_camera_and_employees(db)
+        emp_anil.name = "Anil"
+        emp_anil.shift_start_time = "11:00"
+        emp_anil.shift_end_time = "18:00"
+        emp_dev.name = "Dev"
+        emp_dev.shift_start_time = "11:00"
+        emp_dev.shift_end_time = "19:00"
+        settings = db.query(SystemSettings).first()
+        settings.main_door_away_alert_minutes = 1.0
+        db.commit()
+
+        local_tz = datetime.now().astimezone().tzinfo
+        lt_1100 = datetime(2026, 12, 29, 11, 0, tzinfo=local_tz)
+        lt_1830 = datetime(2026, 12, 29, 18, 30, tzinfo=local_tz)
+        lt_1930 = datetime(2026, 12, 29, 19, 30, tzinfo=local_tz)
+        lt_2030 = datetime(2026, 12, 29, 20, 30, tzinfo=local_tz)
+        lt_2100 = datetime(2026, 12, 29, 21, 0, tzinfo=local_tz)
+
+        def _u(lt):
+            return lt.astimezone(timezone.utc).replace(tzinfo=None)
+
+        # Anil: arrived 11:00 (On Time), shift ends 18:00, stayed till 20:30 -> +2h 30m extra!
+        db.add(
+            AttendanceLog(
+                employee_id=emp_anil.id,
+                camera_id=cam.id,
+                date_str="2026-12-29",
+                first_seen_at=_u(lt_1100),
+                last_seen_at=_u(lt_2030),
+                active_session_start=_u(lt_1100),
+                exit_at=_u(lt_2030),
+                accumulated_seconds=9.5 * 3600.0,
+                is_currently_present=False,
+                last_departure_route="MAIN_EXIT",
+                status="ON_TIME",
+            )
+        )
+        # Dev: entered INNER_DOOR at 18:30 and slipped out unseen before office emptied
+        db.add(
+            AttendanceLog(
+                employee_id=emp_dev.id,
+                camera_id=cam.id,
+                date_str="2026-12-29",
+                first_seen_at=_u(lt_1100),
+                last_seen_at=_u(lt_1830),
+                active_session_start=_u(lt_1100),
+                exit_at=None,
+                accumulated_seconds=0.0,
+                is_currently_present=True,
+                last_departure_route="INNER_DOOR",
+                status="ON_TIME",
+            )
+        )
+        db.commit()
+
+        # At 19:30 with empty office (0 live people) + past Dev's 19:00 shift end + 60m unseen -> escape valve fires Dev's exit!
+        dep_alerts = dispatch_due_main_door_away_alerts(
+            db, now_utc=_u(lt_1930), local_now_override=lt_1930, send_telegram=False, camera_monitors={}
+        )
+        dev_msgs = [a.message for a in dep_alerts if "Dev" in a.message]
+        assert len(dev_msgs) == 1, f"Empty-office post-shift INNER_DOOR escape valve did not fire for Dev: {dep_alerts}"
+
+        # At 21:00: Master report shows Anil's exact 11:00 - 20:30, Worked extra +2h 30m, On Time on arrival!
+        text, data = build_daily_master_report(db, now_utc=_u(lt_2100), local_now_override=lt_2100, camera_monitors={})
+        assert "Worked 11:00 – 20:30" in text, text
+        assert "Worked extra: +2h 30m" in text, text
+        assert "On Time on arrival" in text, text
+        anil_item = next(p for p in data["present"] if p["name"] == "Anil")
+        assert anil_item["overtime_minutes"] == 150
+    finally:
+        db.close()

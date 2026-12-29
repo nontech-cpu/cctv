@@ -529,9 +529,35 @@ except ImportError:
     pass
 
 
+_APP_GIT_REV_CACHE: Optional[str] = None
+
+
+def _get_app_git_rev() -> str:
+    global _APP_GIT_REV_CACHE
+    if _APP_GIT_REV_CACHE is not None:
+        return _APP_GIT_REV_CACHE
+    try:
+        git_exe = _find_git_executable()
+        if git_exe:
+            res = subprocess.run(
+                [git_exe, "rev-parse", "--short", "HEAD"],
+                cwd=str(Path(__file__).resolve().parents[2]),
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                _APP_GIT_REV_CACHE = res.stdout.strip()
+                return _APP_GIT_REV_CACHE
+    except Exception:
+        pass
+    _APP_GIT_REV_CACHE = "unknown"
+    return _APP_GIT_REV_CACHE
+
+
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "timestamp": utcnow().isoformat()}
+    return {"status": "ok", "version": _get_app_git_rev(), "timestamp": utcnow().isoformat()}
 
 
 def _find_git_executable() -> Optional[str]:
