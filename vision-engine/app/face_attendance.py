@@ -378,6 +378,14 @@ class _DeepBodyReID:
             return None
         return self._extract_crop(raw_frame_bgr, bbox_norm, rw, rh)
 
+    def _infer_resized(self, resized_bgr: np.ndarray) -> Optional[np.ndarray]:
+        blob = np.transpose(resized_bgr.astype(np.float32), (2, 0, 1))[None, ...]
+        out = np.asarray(self._compiled(blob)[self._output_port], dtype=np.float32).reshape(-1)
+        vec = _normalize_vec(out)
+        if vec.shape[0] != BODY_REID_DIM or float(np.linalg.norm(vec)) <= 1e-6:
+            return None
+        return vec
+
     def _extract_crop(
         self,
         raw_frame_bgr: np.ndarray,
@@ -394,12 +402,15 @@ class _DeepBodyReID:
             return None
         crop = raw_frame_bgr[y1:y2, x1:x2]
         resized = cv2.resize(crop, (128, 256), interpolation=cv2.INTER_LINEAR)
-        blob = np.transpose(resized.astype(np.float32), (2, 0, 1))[None, ...]
-        out = np.asarray(self._compiled(blob)[self._output_port], dtype=np.float32).reshape(-1)
-        vec = _normalize_vec(out)
-        if vec.shape[0] != BODY_REID_DIM or float(np.linalg.norm(vec)) <= 1e-6:
+        # FastReID / Market-1501 industrial standard: Horizontal-Flip Symmetric OSNet Embedding
+        # Makes left-facing desk profiles and right-facing opposite-side profiles mirror-invariant!
+        v_raw = self._infer_resized(resized)
+        if v_raw is None:
             return None
-        return vec
+        v_flip = self._infer_resized(cv2.flip(resized, 1))
+        if v_flip is not None:
+            return _normalize_vec(v_raw + v_flip)
+        return v_raw
 
     def extract_dual(
         self,
@@ -1996,8 +2007,9 @@ class FaceAttendanceMatcher:
                 st.last_checked_at = now
                 tracks_needing_check.append((tid, bbox_norm, st))
 
-        # Capture any newly dropped verified tracks into occlusion-safe stitch cache before ByteTrack gaps break identity
+        # Capture any newly dropped verified tracks into occlusion-safe stitch & cross-room relocation cache
         stitch_win = max(10.0, min(30.0, max(float(track_stitch_window_seconds), 25.0)))
+        in_room_reloc_win = max(45.0, stitch_win)
         for prev_tid, prev_st in self._track_states.items():
             prev_is_face_lock = not (
                 prev_st.locked_by_body_reid or prev_st.locked_by_torso or prev_st.locked_by_anchor
@@ -2008,7 +2020,7 @@ class FaceAttendanceMatcher:
                 and prev_st.locked_emp_id in profiles
                 and prev_st.last_bbox is not None
                 and (prev_st.strong_face_verified or prev_is_face_lock or prev_st.locked_by_body_reid)
-                and (now - prev_st.last_seen_at) <= stitch_win
+                and (now - prev_st.last_seen_at) <= in_room_reloc_win
             ):
                 if prev_tid not in self._lost_verified_tracks:
                     self._lost_verified_tracks[prev_tid] = {
@@ -2022,7 +2034,7 @@ class FaceAttendanceMatcher:
                         "upper_body_vecs": list(prev_st.last_upper_body_vecs),
                         "lost_at": prev_st.last_seen_at,
                     }
-        for ltid in [k for k, v in self._lost_verified_tracks.items() if (now - float(v["lost_at"])) > stitch_win]:
+        for ltid in [k for k, v in self._lost_verified_tracks.items() if (now - float(v["lost_at"])) > in_room_reloc_win]:
             self._lost_verified_tracks.pop(ltid, None)
 
         def _is_face_claimed_by_other_head(cand_tid: int, fcx_n: float, fcy_n: float, cand_dist: float) -> bool:
@@ -3046,6 +3058,8 @@ class FaceAttendanceMatcher:
                         else 0.0
                     )
                     for lost_tid, info in self._lost_verified_tracks.items():
+                        if (now - float(info["lost_at"])) > stitch_win:
+                            continue
                         emp_id = int(info["emp_id"])
                         if emp_id in active_locked_emps or emp_id not in profiles:
                             continue
@@ -3078,6 +3092,14 @@ class FaceAttendanceMatcher:
                         )
                         if not ref_vecs:
                             continue
+                        # Cross-room jump guard: if track is NOT in the same seat (iou < 0.14 and hdist > 0.16),
+                        # require matching clothing HSV (>= 0.45) so a differently-dressed stranger cannot hijack!
+                        if iou < 0.14 and hdist > 0.16 and profiles[emp_id].torso_signatures:
+                            st_tsig = _extract_bbox_clothing_sig(raw_frame_bgr, bbox_norm, kps_map.get(tid))
+                            if st_tsig is not None:
+                                st_hsv = float(np.max(np.stack(profiles[emp_id].torso_signatures, axis=0) @ st_tsig))
+                                if st_hsv < 0.45:
+                                    continue
                         sim_s = max(float(bv @ rv) for bv in bvecs for rv in ref_vecs)
                         req_stitch_th = max(0.60, stitch_reid_threshold) if is_ov_stitch else stitch_reid_threshold
                         if sim_s >= req_stitch_th and (
@@ -3297,13 +3319,32 @@ class FaceAttendanceMatcher:
                         if self._negative_body_embs
                         else 0.0
                     )
-                    # Cross-room anti-hijack hardening:
+                    # Cross-room anti-hijack hardening + In-Room Seat-Relocation Continuity:
                     # - Genuine back-turned/doorway tracks allow >= 0.69 (blocks 0.642 matching-black-top hijacks!)
-                    # - Non-back seated tracks (e.g. face hidden behind laptop) require >= 0.72 + matching clothing HSV!
+                    # - Pure 90° side-profile with STRONG matching clothing HSV (>=0.56) & clean margin (>=0.10)
+                    #   uses 0.64 instead of punitive 0.76 (fixes side-profile chair-occluded sitting!)
+                    # - In-Room Seat-Relocation Continuity: if a verified employee vanished <=45s ago inside THIS room
+                    #   (NOT Main Door, NOT Inner Room) and re-appears sideways across the room wearing matching clothes
+                    #   (OSNet >= 0.58 + HSV >= 0.52 + margin >= 0.08 + zero face mismatch), keep their identity!
                     # - Inner-Room Emergence Prior: if this track spawned directly at INNER DOOR and the top
                     #   body match is currently known to be inside _inner_room_emps, allow fast 1-hit continuity!
                     single_gallery = len(all_body_profiles) < 2
                     is_true_back_or_door = (tid in back_turned_tids) or is_door_tid
+                    in_room_lost_emps = {
+                        int(info_r["emp_id"])
+                        for info_r in self._lost_verified_tracks.values()
+                        if (now - float(info_r["lost_at"])) <= in_room_reloc_win
+                        and int(info_r["emp_id"]) not in active_locked_emps
+                        and int(info_r["emp_id"]) not in self._departed_main_door_emps
+                        and int(info_r["emp_id"]) not in self._inner_room_emps
+                    }
+                    in_room_reloc_prior = bool(
+                        (not single_gallery)
+                        and (best_b_prof.employee_id in in_room_lost_emps)
+                        and (not st.had_face_mismatch)
+                        and st.face_mismatch_count == 0
+                        and (is_no_face_reid or best_hsv >= 0.54)
+                    )
                     inner_room_prior = bool(
                         spawned_at_inner_door
                         and (best_b_prof.employee_id in self._inner_room_emps)
@@ -3327,14 +3368,32 @@ class FaceAttendanceMatcher:
                             torso_ok = best_hsv >= min_hsv
                         else:
                             torso_ok = best_b >= (0.62 if inner_solo else 0.64)
+                    elif in_room_reloc_prior:
+                        # Cross-room seat move (e.g. Mitali walks from right desk to left chair in 90° side profile)
+                        effective_reid_th = 0.58 if best_hsv >= 0.52 else 0.64
+                        effective_reid_margin = 0.08
+                        margin_ok = (best_fused - second_fused) >= effective_reid_margin
+                        neg_ok = (not self._negative_body_embs) or ((best_b - neg_b) >= effective_reid_margin)
+                        torso_ok = (best_hsv >= 0.52) if best_hsv >= 0.0 else (best_b >= 0.64)
                     else:
+                        pure_side_clothing_consensus = (
+                            (not single_gallery)
+                            and (is_side_unmatched or st.no_face_streak >= 2)
+                            and (not st.had_face_mismatch)
+                            and st.face_mismatch_count == 0
+                            and best_hsv >= 0.56
+                        )
                         effective_reid_th = (
                             max(0.74, float(body_reid_threshold) + 0.12)
                             if single_gallery
                             else (
-                                max(0.69, float(body_reid_threshold))
-                                if is_true_back_or_door
-                                else max(0.72, float(body_reid_threshold) + 0.08)
+                                max(0.64, float(body_reid_threshold) - 0.04)
+                                if pure_side_clothing_consensus
+                                else (
+                                    max(0.69, float(body_reid_threshold))
+                                    if is_true_back_or_door
+                                    else max(0.72, float(body_reid_threshold) + 0.08)
+                                )
                             )
                         )
                         if st.had_face_mismatch:
@@ -3354,7 +3413,7 @@ class FaceAttendanceMatcher:
                             torso_ok = True
 
                     if best_b >= effective_reid_th and margin_ok and neg_ok and torso_ok:
-                        reid_proposals.append((best_b, tid, best_b_prof, neg_b, inner_room_prior, is_fast_walker, best_hsv))
+                        reid_proposals.append((best_b, tid, best_b_prof, neg_b, (inner_room_prior or in_room_reloc_prior), is_fast_walker, best_hsv))
                     else:
                         st.body_reid_emp_id = None
                         st.body_reid_hits = 0

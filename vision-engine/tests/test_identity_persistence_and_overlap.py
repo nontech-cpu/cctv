@@ -2426,3 +2426,114 @@ def test_cross_modal_face_hit1_plus_body_agreement_and_pass2b_steep_side_rescue(
         best_head_crops={22: bright_best_crop},
     )
     assert ids_bs.get(22, {}).get("name") == "Mitali", f"Pass 2B Best-Shot failed to rescue steep-side live face: {ids_bs}"
+
+
+def test_cross_room_seat_relocation_side_profile_keeps_identity_and_blocks_wrong_clothes_stranger(tmp_path):
+    """Mitali moving across the room from Adya's desk to sit sideways behind Meethanshu keeps 'Mitali' (no Visitor 20!), while stranger with mismatched clothes is still blocked."""
+    import math
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _TrackIdentityState, _extract_bbox_clothing_sig
+
+    rng = np.random.default_rng(915)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_mitali = _unit(rng.standard_normal(512))
+    v_adya = _unit(rng.standard_normal(512))
+    b_mitali = _unit(rng.standard_normal(BODY_REID_DIM))
+    raw_o = rng.standard_normal(BODY_REID_DIM)
+    b_adya = _unit(raw_o - float(np.dot(b_mitali, raw_o)) * b_mitali)
+    raw_n = rng.standard_normal(BODY_REID_DIM)
+    b_noise = _unit(raw_n - float(np.dot(b_mitali, raw_n)) * b_mitali - float(np.dot(b_adya, raw_n)) * b_adya)
+
+    # Cross-room chair-occluded side profile OSNet = 0.60 (well below old 0.76!) with huge margin vs Adya
+    b_mitali_across_room = _unit(0.60 * b_mitali + math.sqrt(1.0 - 0.60**2) * b_noise)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees([
+        {"id": 601, "name": "Mitali", "role": "employee", "active": True, "face_embeddings": [v_mitali.tolist()]},
+        {"id": 602, "name": "Adya", "role": "employee", "active": True, "face_embeddings": [v_adya.tolist()]},
+    ])
+    matcher._face_verified_today.update({601, 602})
+    matcher._profiles[601].body_embeddings = [b_mitali]
+    matcher._profiles[602].body_embeddings = [b_adya]
+
+    # Distinct clothing colors: Mitali wears cream/white cardigan (BGR ~ 230,235,240), Adya wears pink (BGR ~ 180,150,235)
+    frame_cream = np.full((360, 640, 3), (225, 232, 238), dtype=np.uint8)
+    frame_pink = np.full((360, 640, 3), (180, 145, 235), dtype=np.uint8)
+    frame_dark = np.full((360, 640, 3), (25, 25, 30), dtype=np.uint8)
+    matcher._profiles[601].torso_signatures = [_extract_bbox_clothing_sig(frame_cream, (0.60, 0.25, 0.78, 0.75))]
+    matcher._profiles[602].torso_signatures = [_extract_bbox_clothing_sig(frame_pink, (0.60, 0.25, 0.78, 0.75))]
+
+    class _NoDet915:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    current_bvec = {"v": b_mitali}
+
+    class _MockReID915:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            # Adya sits at x1=0.52; Mitali sits at x1=0.62 (initial) or x1=0.22 (relocated)
+            if abs(bbox_norm[0] - 0.52) < 0.03:
+                return [b_adya]
+            return [current_bvec["v"]]
+
+    matcher._detector = _NoDet915()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._body_reid = _MockReID915()
+    matcher._reid_init_attempted = True
+
+    # Seed Mitali (tid=1) on right desk & Adya (tid=2) on right desk at t=100s
+    matcher._track_states[1] = _TrackIdentityState(
+        locked_emp_id=601, locked_name="Mitali", locked_role="employee", locked_conf=0.86,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0, last_body_vecs=[b_mitali],
+    )
+    matcher._track_states[2] = _TrackIdentityState(
+        locked_emp_id=602, locked_name="Adya", locked_role="employee", locked_conf=0.86,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0, last_body_vecs=[b_adya],
+    )
+    matcher.identify_tracks(
+        raw_frame_bgr=frame_cream,
+        tracked_norms=[(1, (0.62, 0.28, 0.78, 0.75)), (2, (0.52, 0.28, 0.66, 0.72))],
+        now=100.0,
+        enable_body_reid=False,
+        body_reid_threshold=0.68,
+    )
+    # Restore Adya's pink clothing signature (since single-color test frame was cream)
+    matcher._profiles[602].torso_signatures = [_extract_bbox_clothing_sig(frame_pink, (0.52, 0.28, 0.66, 0.72))]
+
+    # Mitali walks across the room (track #1 lost into _lost_verified_tracks), then sits on left chair at x=0.22..0.36
+    # in pure 90° side profile (one ear visible, nose hidden) at t=115s -> MUST lock as Mitali!
+    current_bvec["v"] = b_mitali_across_room
+    side_kps = np.zeros((17, 3), dtype=np.float32)
+    side_kps[3] = [0.28, 0.45, 0.72]  # single ear visible -> sharp 90° side profile
+    side_kps[5] = [0.27, 0.52, 0.85]
+    side_kps[6] = [0.31, 0.52, 0.85]
+    ids_reloc, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame_cream,
+        tracked_norms=[(2, (0.52, 0.28, 0.66, 0.72)), (20, (0.22, 0.40, 0.36, 0.85))],
+        kps_norms={20: side_kps},
+        now=115.0,
+        enable_body_reid=True,
+        body_reid_threshold=0.68,
+    )
+    assert ids_reloc.get(20, {}).get("name") == "Mitali", f"Cross-room side-profile Mitali fell back to Visitor: {ids_reloc}"
+
+    # Verify anti-hijack: stranger in DARK shirt with same borderline 0.60 OSNet MUST NOT hijack Mitali!
+    matcher._track_states.pop(20, None)
+    matcher._lost_verified_tracks[1] = {
+        "emp_id": 601, "name": "Mitali", "role": "employee", "conf": 0.86,
+        "last_bbox": (0.62, 0.28, 0.78, 0.75), "last_head_xy": (0.70, 0.36),
+        "body_vecs": [b_mitali], "upper_body_vecs": [b_mitali], "lost_at": 120.0,
+    }
+    ids_stranger, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame_dark,
+        tracked_norms=[(2, (0.52, 0.28, 0.66, 0.72)), (25, (0.22, 0.40, 0.36, 0.85))],
+        kps_norms={25: side_kps},
+        now=125.0,
+        enable_body_reid=True,
+        body_reid_threshold=0.68,
+    )
+    assert 25 not in ids_stranger, f"Dark-shirt stranger hijacked Mitali via relocation prior: {ids_stranger}"
