@@ -1023,18 +1023,20 @@ def test_9pm_master_report_overtime_extra_work_and_inner_door_empty_office_escap
         )
         db.commit()
 
-        # At 19:30 with empty office (0 live people) + past Dev's 19:00 shift end + 60m unseen -> escape valve fires Dev's exit!
+        # Sacred Rule: INNER_DOOR (Dev) NEVER fires a false mid-evening "has left the office" alert —
+        # the 9:00 PM Daily Master Report handles Dev's true OUT 18:30 cleanly without false exit spam!
         dep_alerts = dispatch_due_main_door_away_alerts(
             db, now_utc=_u(lt_1930), local_now_override=lt_1930, send_telegram=False, camera_monitors={}
         )
         dev_msgs = [a.message for a in dep_alerts if "Dev" in a.message]
-        assert len(dev_msgs) == 1, f"Empty-office post-shift INNER_DOOR escape valve did not fire for Dev: {dep_alerts}"
+        assert dev_msgs == [], f"INNER_DOOR employee must NOT fire false exit alert: {dev_msgs}"
 
-        # At 21:00: Master report shows Anil's exact 11:00 - 20:30, Worked extra +2h 30m, On Time on arrival!
+        # At 21:00: Master report shows Anil's exact 11:00 - 20:30, Worked extra +2h 30m, On Time on arrival, AND Dev capped at 18:30!
         text, data = build_daily_master_report(db, now_utc=_u(lt_2100), local_now_override=lt_2100, camera_monitors={})
         assert "Worked 11:00 – 20:30" in text, text
         assert "Worked extra: +2h 30m" in text, text
         assert "On Time on arrival" in text, text
+        assert "Worked 11:00 – 18:30 (7h 30m)" in text and "Inner Room (last 18:30)" in text, text
         anil_item = next(p for p in data["present"] if p["name"] == "Anil")
         assert anil_item["overtime_minutes"] == 150
     finally:

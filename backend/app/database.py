@@ -463,6 +463,20 @@ def _ensure_settings_columns() -> None:
                 text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v10_9pm_master_report_only')")
             )
 
+        if not os.environ.get("PYTEST_CURRENT_TEST") and "v11_instant_recognition_tuning" not in applied_migrations:
+            # Tune live overhead CCTV face_match_threshold from 0.40 -> 0.37 while keeping face_match_margin = 0.10
+            # strict so genuine 0.37-0.39 overhead faces enter High-Margin 1-Hit / Cross-Modal lock instead of stalling!
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET "
+                    "face_match_threshold = CASE WHEN ABS(face_match_threshold - 0.40) < 0.005 THEN 0.37 ELSE face_match_threshold END, "
+                    "face_match_margin = CASE WHEN face_match_margin < 0.10 THEN 0.10 ELSE face_match_margin END"
+                )
+            )
+            conn.execute(
+                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v11_instant_recognition_tuning')")
+            )
+
         # Keep deprecated Gemini 2.5 model IDs upgraded and auto-enable Gemini 3.1 Flash Lite from local .env
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             _sync_gemini_env_to_settings(conn, _read_gemini_api_key_from_env())

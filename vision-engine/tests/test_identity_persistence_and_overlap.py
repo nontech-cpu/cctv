@@ -2099,3 +2099,330 @@ def test_chair_standup_and_shoes_crouch_at_main_door_trigger_exit(tmp_path):
     _, departed_main, _ = matcher.get_departure_summary()
     assert 201 in departed_main, f"Deepak standing up from chair at Main Door missed! departed={departed_main}"
     assert 202 in departed_main, f"Dev crouching for shoes at Main Door missed! departed={departed_main}"
+
+
+def test_inner_door_1step_generous_capture_and_physical_main_door_correlator(tmp_path):
+    """Part A: 1-step INNER_DOOR tags silent INNER_DOOR; unlocked back-turned MAIN_DOOR walker correlates to vanished employee; seated drop stays silent."""
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(901)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_dev = _unit(rng.standard_normal(512))
+    v_sunil = _unit(rng.standard_normal(512))
+    v_meeth = _unit(rng.standard_normal(512))
+    b_sunil = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_meeth = _unit(rng.standard_normal(BODY_REID_DIM))
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees([
+        {"id": 301, "name": "Dev", "role": "employee", "active": True, "face_embeddings": [v_dev.tolist()]},
+        {"id": 302, "name": "Sunil", "role": "employee", "active": True, "face_embeddings": [v_sunil.tolist()]},
+        {"id": 303, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]},
+    ])
+    matcher._face_verified_today.update({301, 302, 303})
+    matcher._profiles[302].body_embeddings = [b_sunil]
+    matcher._profiles[303].body_embeddings = [b_meeth]
+
+    class _NoDet901:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    class _MockReID901:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_sunil]
+
+    matcher._detector = _NoDet901()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._body_reid = _MockReID901()
+    matcher._reid_init_attempted = True
+
+    door_zones = [
+        {"zone_type": "inner_door", "points": [[0.02, 0.04], [0.20, 0.04], [0.20, 0.56], [0.02, 0.56]]},
+        {"zone_type": "entry_exit", "points": [[0.44, 0.02], [0.66, 0.02], [0.66, 0.38], [0.44, 0.38]]},
+    ]
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+
+    # Seed Dev right next to INNER DOOR, Sunil at desk, Meethanshu at desk
+    matcher._track_states[1] = _TrackIdentityState(
+        locked_emp_id=301, locked_name="Dev", locked_role="employee", locked_conf=0.85,
+        strong_face_verified=True, last_verified_at=10.0, last_seen_at=10.0,
+    )
+    matcher._track_states[2] = _TrackIdentityState(
+        locked_emp_id=302, locked_name="Sunil", locked_role="employee", locked_conf=0.85,
+        strong_face_verified=True, last_verified_at=10.0, last_seen_at=10.0,
+    )
+    matcher._track_states[3] = _TrackIdentityState(
+        locked_emp_id=303, locked_name="Meethanshu", locked_role="employee", locked_conf=0.85,
+        strong_face_verified=True, last_verified_at=10.0, last_seen_at=10.0,
+    )
+
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[
+            (1, (0.05, 0.18, 0.19, 0.56)),  # Dev standing right next to INNER DOOR
+            (2, (0.28, 0.45, 0.42, 0.85)),  # Sunil at desk
+            (3, (0.68, 0.48, 0.84, 0.88)),  # Meethanshu at desk
+        ],
+        now=10.0,
+        enable_body_reid=False,
+        door_zones=door_zones,
+    )
+    # Dev takes 1 tiny step inside INNER DOOR (disp ~ 0.02); Sunil & Meethanshu still visible
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[
+            (1, (0.04, 0.18, 0.18, 0.55)),
+            (2, (0.28, 0.45, 0.42, 0.85)),
+            (3, (0.68, 0.48, 0.84, 0.88)),
+        ],
+        now=10.6,
+        enable_body_reid=False,
+        door_zones=door_zones,
+    )
+    # Dev disappears into Inner Room; Sunil briefly disappears from desk (occluded while standing up)
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(3, (0.68, 0.48, 0.84, 0.88))],
+        now=11.4,
+        enable_body_reid=False,
+        door_zones=door_zones,
+    )
+    _, departed_1, inner_1 = matcher.get_departure_summary()
+    assert 301 in inner_1 and 301 not in departed_1, f"1-step INNER_DOOR missed for Dev! inner={inner_1}, main={departed_1}"
+    assert 302 not in departed_1, "Sunil should NOT be marked MAIN_EXIT before anyone crosses Main Door"
+
+    # 3s later: an UNLOCKED back-turned track #99 physically walks from floor into M·MAIN DOOR and disappears!
+    matcher._track_states[99] = _TrackIdentityState(first_seen_at=13.0, last_seen_at=13.0, last_body_vecs=[b_sunil])
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(3, (0.68, 0.48, 0.84, 0.88)), (99, (0.32, 0.36, 0.46, 0.72))],
+        now=13.0,
+        enable_body_reid=False,
+        door_zones=door_zones,
+    )
+    matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(3, (0.68, 0.48, 0.84, 0.88)), (99, (0.48, 0.08, 0.62, 0.48))],
+        now=13.8,
+        enable_body_reid=False,
+        door_zones=door_zones,
+    )
+    # Track #99 exits Main Door; Meethanshu (#3) also drops at desk (NO door crossing!)
+    matcher.update_departures_when_empty(now=14.6, door_zones=door_zones)
+    _, departed_2, inner_2 = matcher.get_departure_summary()
+    assert 302 in departed_2, f"Physical Main-Door Crossing Correlator failed to attribute exit to Sunil! departed={departed_2}"
+    assert 303 not in departed_2, f"Seated Meethanshu falsely got MAIN_EXIT! departed={departed_2}"
+    assert 301 in inner_2 and 301 not in departed_2, f"Dev in INNER_DOOR falsely exited! inner={inner_2}, departed={departed_2}"
+
+
+def test_high_margin_instant_1hit_lock_blocks_low_margin_lookalike_swaps(tmp_path):
+    """Part B: Overhead 0.39 face with >=0.14 margin locks INSTANTLY on Hit #1; lookalike 0.39 with 0.05 margin stays blocked."""
+    import math
+    from app.face_attendance import FaceAttendanceMatcher
+
+    rng = np.random.default_rng(902)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_anil = _unit(rng.standard_normal(512))
+    raw_o = rng.standard_normal(512)
+    v_deepak = _unit(raw_o - float(np.dot(v_anil, raw_o)) * v_anil)
+    raw_n = rng.standard_normal(512)
+    v_noise = _unit(raw_n - float(np.dot(v_anil, raw_n)) * v_anil - float(np.dot(v_deepak, raw_n)) * v_deepak)
+
+    # Clear high-margin Anil overhead face: sim(Anil)=0.39, sim(Deepak)=0.00 -> margin=0.39 (>=0.14)!
+    emb_anil_overhead = _unit(0.39 * v_anil + math.sqrt(1.0 - 0.39**2) * v_noise)
+    # Ambiguous lookalike: sim(Anil)=0.39, sim(Deepak)=0.34 -> margin=0.05 (<0.10)!
+    emb_ambiguous = _unit(0.39 * v_anil + 0.34 * v_deepak + math.sqrt(1.0 - 0.39**2 - 0.34**2) * v_noise)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees([
+        {"id": 401, "name": "Anil", "role": "employee", "active": True, "face_embeddings": [v_anil.tolist()]},
+        {"id": 402, "name": "Deepak", "role": "employee", "active": True, "face_embeddings": [v_deepak.tolist()]},
+    ])
+
+    class _MockDet1Hit:
+        def detect(self, img, *args, **kwargs):
+            h, w = img.shape[:2]
+            fx, fy, fw, fh = w * 0.42, h * 0.14, 40.0, 40.0
+            return np.array(
+                [[
+                    fx, fy, fw, fh,
+                    fx + fw * 0.30, fy + fh * 0.35,
+                    fx + fw * 0.70, fy + fh * 0.35,
+                    fx + fw * 0.50, fy + fh * 0.55,
+                    fx + fw * 0.34, fy + fh * 0.76,
+                    fx + fw * 0.66, fy + fh * 0.76,
+                    0.85,
+                ]],
+                dtype=np.float32,
+            )
+
+    current_emb = {"v": emb_anil_overhead}
+
+    class _MockRec1Hit:
+        def align_crop(self, img, face):
+            return np.zeros((112, 112, 3), dtype=np.uint8)
+
+        def feature(self, aligned):
+            return current_emb["v"]
+
+        def feature_tta(self, aligned):
+            return current_emb["v"]
+
+    matcher._detector = _MockDet1Hit()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = _MockRec1Hit()
+    matcher._reid_init_attempted = True
+
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    ids_1, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(10, (0.35, 0.10, 0.58, 0.85))],
+        head_norms={10: (0.46, 0.20)},
+        now=100.0,
+        match_threshold=0.37,
+        face_match_margin=0.10,
+        enable_body_reid=False,
+    )
+    assert ids_1.get(10, {}).get("name") == "Anil", f"High-margin 0.39 overhead face failed instant 1-hit lock: {ids_1}"
+    assert matcher._track_states[10].strong_face_verified is True
+
+    # Now test ambiguous lookalike (0.39 vs 0.34, margin=0.05): MUST NOT lock!
+    current_emb["v"] = emb_ambiguous
+    ids_2, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(11, (0.35, 0.10, 0.58, 0.85))],
+        head_norms={11: (0.46, 0.20)},
+        now=105.0,
+        match_threshold=0.37,
+        face_match_margin=0.10,
+        enable_body_reid=False,
+    )
+    assert 11 not in ids_2, f"Low-margin lookalike falsely locked on Hit #1: {ids_2}"
+
+
+def test_cross_modal_face_hit1_plus_body_agreement_and_pass2b_steep_side_rescue(tmp_path):
+    """Part B: Borderline Face Hit #1 + same-day OSNet body agreement locks on Frame 1; Pass 2B Best-Shot rescues weak steep-side live face."""
+    import math
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher
+
+    rng = np.random.default_rng(903)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_parul = _unit(rng.standard_normal(512))
+    raw_o = rng.standard_normal(512)
+    v_mitali = _unit(raw_o - float(np.dot(v_parul, raw_o)) * v_parul)
+    raw_n = rng.standard_normal(512)
+    v_noise = _unit(raw_n - float(np.dot(v_parul, raw_n)) * v_parul - float(np.dot(v_mitali, raw_n)) * v_mitali)
+
+    # Borderline Hit #1: sim(Parul)=0.375, sim(Mitali)=0.26 -> margin=0.115 (< 0.14 high-margin, < 0.42 standard 1-hit!)
+    emb_parul_borderline = _unit(0.375 * v_parul + 0.26 * v_mitali + math.sqrt(1.0 - 0.375**2 - 0.26**2) * v_noise)
+    b_parul = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_mitali = _unit(rng.standard_normal(BODY_REID_DIM))
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees([
+        {"id": 501, "name": "Parul", "role": "employee", "active": True, "face_embeddings": [v_parul.tolist()]},
+        {"id": 502, "name": "Mitali", "role": "employee", "active": True, "face_embeddings": [v_mitali.tolist()]},
+    ])
+    matcher._face_verified_today.update({501, 502})
+    matcher._profiles[501].body_embeddings = [b_parul]
+    matcher._profiles[502].body_embeddings = [b_mitali]
+
+    class _MockDetCM:
+        def detect(self, img, *args, **kwargs):
+            h, w = img.shape[:2]
+            fw, fh = w * 0.35, h * 0.35
+            fx, fy = w * 0.32, h * 0.14
+            # Steep-side weak face on dark live frame (pixel<100), crisp frontal face on bright best-shot crop (pixel>=180)
+            if int(img[0, 0, 0]) < 100:
+                # Steep side (yaw > 1.2, det = 0.46)
+                return np.array(
+                    [[
+                        fx, fy, fw, fh,
+                        fx + fw * 0.46, fy + fh * 0.35,
+                        fx + fw * 0.54, fy + fh * 0.35,
+                        fx + fw * 0.72, fy + fh * 0.55,
+                        fx + fw * 0.45, fy + fh * 0.76,
+                        fx + fw * 0.55, fy + fh * 0.76,
+                        0.46,
+                    ]],
+                    dtype=np.float32,
+                )
+            return np.array(
+                [[
+                    fx, fy, fw, fh,
+                    fx + fw * 0.30, fy + fh * 0.35,
+                    fx + fw * 0.70, fy + fh * 0.35,
+                    fx + fw * 0.50, fy + fh * 0.55,
+                    fx + fw * 0.34, fy + fh * 0.76,
+                    fx + fw * 0.66, fy + fh * 0.76,
+                    0.88,
+                ]],
+                dtype=np.float32,
+            )
+
+    class _MockRecCM:
+        def align_crop(self, img, face):
+            tag = int(img[0, 0, 0])
+            return np.full((112, 112, 3), tag, dtype=np.uint8)
+
+        def feature(self, aligned):
+            tag = int(aligned[0, 0, 0])
+            if tag < 100:
+                return v_noise  # steep-side live face fails to match
+            if tag >= 180:
+                return v_mitali  # bright best-shot frontal crop matches Mitali cleanly!
+            return emb_parul_borderline
+
+        def feature_tta(self, aligned):
+            return self.feature(aligned)
+
+    class _MockReIDCM:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_parul]
+
+    matcher._detector = _MockDetCM()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = _MockRecCM()
+    matcher._body_reid = _MockReIDCM()
+    matcher._reid_init_attempted = True
+
+    # 1. Cross-Modal Face Hit #1 (0.375) + Today's Body Re-ID agreement -> INSTANT LOCK on Frame 1!
+    mid_frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    ids_cm, _ = matcher.identify_tracks(
+        raw_frame_bgr=mid_frame,
+        tracked_norms=[(21, (0.35, 0.10, 0.58, 0.85))],
+        head_norms={21: (0.46, 0.20)},
+        now=200.0,
+        match_threshold=0.37,
+        face_match_margin=0.10,
+        enable_body_reid=True,
+    )
+    assert ids_cm.get(21, {}).get("name") == "Parul", f"Cross-Modal Face+Body Hit #1 failed to lock instantly: {ids_cm}"
+
+    # 2. Live frame has steep-side face that fails to match; Pass 2B Best-Shot crisp frontal crop locks Mitali in SAME cycle!
+    dark_frame = np.full((360, 640, 3), 60, dtype=np.uint8)
+    bright_best_crop = np.full((96, 96, 3), 210, dtype=np.uint8)
+    ids_bs, _ = matcher.identify_tracks(
+        raw_frame_bgr=dark_frame,
+        tracked_norms=[(22, (0.35, 0.10, 0.58, 0.85))],
+        head_norms={22: (0.46, 0.20)},
+        now=205.0,
+        match_threshold=0.37,
+        face_match_margin=0.10,
+        enable_body_reid=False,
+        best_head_crops={22: bright_best_crop},
+    )
+    assert ids_bs.get(22, {}).get("name") == "Mitali", f"Pass 2B Best-Shot failed to rescue steep-side live face: {ids_bs}"

@@ -1022,9 +1022,9 @@ class CameraZoneAnalyzer:
             pass
         elif "verifying" in id_reason:
             return "Verifying..."
-        elif ("overlap" in id_reason or "back view" in id_reason or "side view" in id_reason) and dwell_s < 2.0:
+        elif ("overlap" in id_reason or "back view" in id_reason or "side view" in id_reason) and dwell_s < 1.2:
             return "Verifying..."
-        elif dwell_s < 0.85:
+        elif dwell_s < 0.50:
             return "Verifying..."
         slot = self._visitor_slot_by_tid.get(tid)
         if slot is None:

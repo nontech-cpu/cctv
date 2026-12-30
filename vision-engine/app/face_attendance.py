@@ -1155,6 +1155,7 @@ class FaceAttendanceMatcher:
         self._emp_last_tid: dict[int, int] = {}
         self._departed_main_door_emps: set[int] = set()
         self._inner_room_emps: set[int] = set()
+        self._processed_unlocked_exit_tids: set[int] = set()
         self._exit_gate_configured: bool = False
         self._dirty_cache_emp_ids: set[int] = set()
         self._recently_cleared_tids: set[int] = set()
@@ -1950,8 +1951,8 @@ class FaceAttendanceMatcher:
             # (confirmed strangers with >=2 clear non-matching faces keep mismatch memory for the life of the track!).
             if st.had_face_mismatch and st.face_mismatch_count < 2 and (now - st.had_face_mismatch_at) > 6.0:
                 st.had_face_mismatch = False
-            # Never leave a track frozen on 'verifying face...' if no follow-up face hit arrives within 4.0s
-            if st.locked_emp_id is None and st.candidate_emp_id is not None and (now - st.candidate_last_at) > 4.0:
+            # Never leave a track frozen on 'verifying face...' if no follow-up face hit arrives within 1.5s
+            if st.locked_emp_id is None and st.candidate_emp_id is not None and (now - st.candidate_last_at) > 1.5:
                 st.candidate_emp_id = None
                 st.candidate_hits = 0
                 st.candidate_misses = 0
@@ -2128,8 +2129,9 @@ class FaceAttendanceMatcher:
             for tid, bbox_norm, st in tracks_needing_check:
                 if st.locked_emp_id is not None:
                     continue
-                eff_roi_cd = min(roi_cd, 0.08) if (now - st.first_seen_at) <= 6.0 else roi_cd
-                if st.last_roi_at >= 0.0 and (now - st.last_roi_at) < eff_roi_cd:
+                is_express_roi = (now - st.first_seen_at) <= 3.0 or st.candidate_hits == 1
+                eff_roi_cd = 0.0 if is_express_roi else (min(roi_cd, 0.08) if (now - st.first_seen_at) <= 6.0 else roi_cd)
+                if eff_roi_cd > 0.0 and st.last_roi_at >= 0.0 and (now - st.last_roi_at) < eff_roi_cd:
                     continue
                 p1 = track_to_face_ctx.get(tid)
                 if p1 is None:
@@ -2224,12 +2226,18 @@ class FaceAttendanceMatcher:
                         track_to_face_ctx[tid] = (roi_work, best_roi_face, up_scale)
 
             # Pass 2B: Per-Track Synchronized Best-Shot Head-Crop Fallback (Hikvision/Verkada pattern)
-            # If an unlocked fast-walker turned away or blurred while _face_executor was busy, test the
-            # synchronized frontal head crop captured from an earlier pose frame of THIS exact track!
+            # If an unlocked fast-walker turned away, blurred, or showed a steep-side face while _face_executor
+            # was busy, test the synchronized frontal head crop captured from an earlier pose frame of THIS track!
+            best_shot_fallback_ctx: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
             if best_head_crops:
                 for tid, _, st_bs in tracks_needing_check:
-                    if st_bs.locked_emp_id is not None or tid in track_to_face_ctx:
+                    if st_bs.locked_emp_id is not None:
                         continue
+                    existing_ctx = track_to_face_ctx.get(tid)
+                    if existing_ctx is not None:
+                        _, _, det_ex, eye_ex, yaw_ex, _ = _face_geometry(existing_ctx[1])
+                        if det_ex >= 0.58 and eye_ex >= 0.14 and yaw_ex <= 1.0:
+                            continue
                     bs_crop = best_head_crops.get(tid)
                     if bs_crop is None or bs_crop.size == 0:
                         continue
@@ -2256,7 +2264,10 @@ class FaceAttendanceMatcher:
                             best_bs_score = float(bf[-1])
                             best_bs_face = bf
                     if best_bs_face is not None:
-                        track_to_face_ctx[tid] = (bs_work, best_bs_face, bs_up)
+                        if existing_ctx is None:
+                            track_to_face_ctx[tid] = (bs_work, best_bs_face, bs_up)
+                        else:
+                            best_shot_fallback_ctx[tid] = (bs_work, best_bs_face, bs_up)
 
             for tid, _, st in tracks_needing_check:
                 ctx = track_to_face_ctx.get(tid)
@@ -2451,6 +2462,28 @@ class FaceAttendanceMatcher:
                         best_eval_emb = emb_tta if sim_t >= sim_r else emb
                         matched_prof, sim, cent, second_max = None, max(sim_r, sim_t), max(cent_r, cent_t), max(sec_r, sec_t)
 
+                # If live face was blurry/steep-side and failed to match cleanly, evaluate synchronized Best-Shot crop now!
+                if (matched_prof is None or sim < max(0.42, eff_match_th)) and tid in best_shot_fallback_ctx:
+                    bs_img_f, bs_face_f, bs_up_f = best_shot_fallback_ctx[tid]
+                    if _is_lockable_face(bs_face_f, scale=bs_up_f, min_face_px=min_face_px):
+                        bs_aligned = self._recognizer.align_crop(bs_img_f, bs_face_f)
+                        bs_emb = self._recognizer.feature(bs_aligned)
+                        _, _, _, _, bs_yaw_f, _ = _face_geometry(bs_face_f)
+                        bs_eff_margin = max(float(face_match_margin), 0.10) if bs_yaw_f > 1.1 else float(face_match_margin)
+                        bs_m, bs_s, bs_c, bs_sec = self._match_embedding_detailed(
+                            bs_emb, profiles, eff_match_th, min_margin=bs_eff_margin
+                        )
+                        if bs_m is None or bs_s < (eff_match_th + 0.08):
+                            bs_emb_t = self._recognizer.feature_tta(bs_aligned)
+                            bs_mt, bs_st, bs_ct, bs_sect = self._match_embedding_detailed(
+                                bs_emb_t, profiles, eff_match_th, min_margin=bs_eff_margin
+                            )
+                            if bs_mt is not None and (bs_m is None or bs_st > bs_s):
+                                bs_emb, bs_m, bs_s, bs_c, bs_sec = bs_emb_t, bs_mt, bs_st, bs_ct, bs_sect
+                        if bs_m is not None and (matched_prof is None or bs_s > sim + 0.01):
+                            best_eval_emb, matched_prof, sim, cent, second_max = bs_emb, bs_m, bs_s, bs_c, bs_sec
+                            best_face, up_scale, eff_margin = bs_face_f, bs_up_f, bs_eff_margin
+
                 if not _is_lockable_face(best_face, scale=up_scale, min_face_px=min_face_px):
                     native_fw_u = float(best_face[2]) / max(1.0, up_scale)
                     _, _, det_u, eye_u, yaw_u, _ = _face_geometry(best_face)
@@ -2525,29 +2558,42 @@ class FaceAttendanceMatcher:
                         (native_fw >= max(min_face_px, 14.0) and det_s >= 0.48 and eye_sp >= 0.12 and yaw_r <= 1.25)
                         or clear_34_desk_face
                     )
-                    # Production Anti-Swap Biometric Gate:
-                    # 1-hit lock requires strong similarity (>=0.44) + strong margin (>=0.10) + verified base match
-                    # so low-res 0.35-0.41 downward/side faces of coworkers NEVER cross-swap!
-                    one_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= max(eff_margin, 0.10))
-                    multi_hit_margin_ok = (len(profiles) < 2) or ((sim - second_max) >= float(eff_margin))
+                    # Production Anti-Swap Margin-Adaptive Biometric Gate:
+                    # - Standard 1-hit lock: sim >= 0.42 + margin >= 0.10 + verified base match
+                    # - High-Margin Instant 1-Hit Lock (multi-employee gallery): sim >= 0.38 + HUGE margin >= 0.14
+                    #   above EVERY other enrolled employee on a clean semi-frontal/3-4 face (zero swap risk!)
+                    sim_margin = (sim - second_max) if len(profiles) >= 2 else 1.0
+                    one_hit_margin_ok = (len(profiles) < 2) or (sim_margin >= max(eff_margin, 0.10))
+                    high_margin_1hit_ok = (len(profiles) >= 2) and (sim_margin >= max(eff_margin + 0.04, 0.14))
+                    multi_hit_margin_ok = (len(profiles) < 2) or (sim_margin >= float(eff_margin))
                     base_max_cand = float(np.max(matched_prof.base_embeddings @ best_eval_emb)) if matched_prof.centroid.shape[0] == best_eval_emb.shape[0] else 0.0
                     # Extreme side profiles (yaw > 1.45, or small yaw > 1.2) require >= 2 hits or high similarity
-                    side_1hit_min = 0.46 if (yaw_r > 1.2 and not clear_34_desk_face) else max(0.43, eff_match_th)
+                    side_1hit_min = 0.46 if (yaw_r > 1.2 and not clear_34_desk_face) else max(0.42, eff_match_th)
                     one_hit_lock = (
-                        one_hit_margin_ok
-                        and base_max_cand >= max(0.36, eff_match_th - 0.02)
-                        and (
-                            (
-                                semi_frontal_1hit
-                                and sim >= side_1hit_min
-                                and cent >= max(0.30, eff_match_th - 0.06)
+                        (
+                            one_hit_margin_ok
+                            and base_max_cand >= max(0.36, eff_match_th - 0.02)
+                            and (
+                                (
+                                    semi_frontal_1hit
+                                    and sim >= side_1hit_min
+                                    and cent >= max(0.29, eff_match_th - 0.06)
+                                )
+                                or (
+                                    native_fw >= max(min_face_px, 16.0)
+                                    and det_s >= 0.46
+                                    and sim >= max(0.42, side_1hit_min)
+                                    and cent >= max(0.30, eff_match_th - 0.05)
+                                )
                             )
-                            or (
-                                native_fw >= max(min_face_px, 16.0)
-                                and det_s >= 0.46
-                                and sim >= max(0.43, side_1hit_min)
-                                and cent >= max(0.31, eff_match_th - 0.05)
-                            )
+                        )
+                        or (
+                            high_margin_1hit_ok
+                            and semi_frontal_1hit
+                            and (yaw_r <= 1.2 or clear_34_desk_face)
+                            and sim >= max(0.38, eff_match_th)
+                            and base_max_cand >= max(0.35, eff_match_th - 0.02)
+                            and cent >= max(0.28, eff_match_th - 0.07)
                         )
                     )
                     two_hit_lock = (
@@ -2601,8 +2647,8 @@ class FaceAttendanceMatcher:
                         base_cent_u = float(_normalize_vec(matched_prof.base_embeddings.mean(axis=0)) @ best_eval_emb) if matched_prof.centroid.shape[0] == best_eval_emb.shape[0] else 0.0
                         strong_1hit = (
                             one_hit_lock
-                            and base_max_u >= max(0.37, match_threshold + 0.03)
-                            and base_cent_u >= max(0.30, match_threshold - 0.04)
+                            and base_max_u >= max(0.35, match_threshold - 0.01)
+                            and base_cent_u >= max(0.28, match_threshold - 0.06)
                         )
                         strong_multihit = (
                             (st.candidate_hits >= 2 or pooled_hit_lock)
@@ -3132,6 +3178,67 @@ class FaceAttendanceMatcher:
                         st.id_reason = "back view · overlap blocked" if is_back_tid else "overlap blocked"
                         continue
                     if st.candidate_emp_id is not None:
+                        # Cross-Modal Face+Body 1-Hit Fusion: if Hit #1 ArcFace candidate ALSO matches today's
+                        # top-1 OSNet body gallery (>=0.65, not vetoed, not active elsewhere), lock IMMEDIATELY
+                        # instead of stalling on 'Verifying...' waiting for Face Hit #2!
+                        cand_eid_cm = int(st.candidate_emp_id)
+                        cand_prof_cm = profiles.get(cand_eid_cm)
+                        if (
+                            cand_prof_cm is not None
+                            and cand_eid_cm in self._face_verified_today
+                            and cand_eid_cm not in active_locked_emps
+                            and cand_prof_cm.body_embeddings
+                            and st.face_vetoed_emps.get(cand_eid_cm, 0) < 2
+                            and tid not in reid_blocked_tids
+                        ):
+                            if tid in overlapping_tids and tid in torso_boxes and tid not in torso_overlapping_tids:
+                                cm_bvecs = self._body_reid.extract_dual(raw_frame_bgr, torso_boxes[tid], kps_norm=None)
+                            elif tid in overlapping_tids:
+                                h_sl_cm = _unoccluded_horizontal_slice(tid, bbox_norm)
+                                cm_box = h_sl_cm if h_sl_cm is not None else _unoccluded_upper_box(tid, bbox_norm)
+                                cm_bvecs = self._body_reid.extract_dual(raw_frame_bgr, cm_box, kps_norm=None)
+                            else:
+                                cm_bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
+                            if cm_bvecs:
+                                cm_scores = sorted(
+                                    (
+                                        (self._score_body_gallery_multi(cm_bvecs, p_cm.body_embeddings), p_cm.employee_id)
+                                        for p_cm in all_body_profiles
+                                    ),
+                                    key=lambda item: item[0],
+                                    reverse=True,
+                                )
+                                cm_neg_b = (
+                                    float(max(float(np.max(np.stack(self._negative_body_embs, axis=0) @ bv)) for bv in cm_bvecs))
+                                    if self._negative_body_embs
+                                    else 0.0
+                                )
+                                if (
+                                    cm_scores
+                                    and cm_scores[0][1] == cand_eid_cm
+                                    and cm_scores[0][0] >= 0.65
+                                    and (not self._negative_body_embs or (cm_scores[0][0] - cm_neg_b) >= 0.06)
+                                ):
+                                    st.locked_emp_id = cand_prof_cm.employee_id
+                                    st.locked_name = cand_prof_cm.name
+                                    st.locked_role = cand_prof_cm.role
+                                    st.locked_conf = round(max(0.65, cm_scores[0][0]), 3)
+                                    st.locked_by_body_reid = False
+                                    st.locked_by_torso = False
+                                    st.locked_by_anchor = False
+                                    st.face_verify_hits = max(1, int(st.candidate_hits))
+                                    st.id_reason = ""
+                                    st.last_verified_at = now
+                                    st.mismatch_strikes = 0
+                                    st.candidate_misses = 0
+                                    active_locked_emps.add(cand_prof_cm.employee_id)
+                                    logger.info(
+                                        "Cross-Modal Face+Body 1-Hit Fusion: locked #%d -> %s (OSNet=%.3f)",
+                                        tid,
+                                        cand_prof_cm.name,
+                                        cm_scores[0][0],
+                                    )
+                                    continue
                         st.id_reason = "verifying face..."
                         continue
                     if kps_norms is not None and not _has_valid_human_pose(
@@ -3466,6 +3573,7 @@ class FaceAttendanceMatcher:
             door_zones=door_zones,
             door_proximity_margin=door_proximity_margin,
             present_emp_ids=set(present_employees.keys()),
+            active_tids=active_tids,
         )
 
         return track_identities, list(present_employees.values())
@@ -3476,6 +3584,7 @@ class FaceAttendanceMatcher:
         door_zones: list[dict[str, Any]] | None,
         door_proximity_margin: float,
         present_emp_ids: set[int],
+        active_tids: Optional[set[int]] = None,
     ) -> None:
         """Classify departed tracks using strict tail trajectory + forward velocity ray (no false Inner Door catch-all)."""
         entry_polys = [
@@ -3623,7 +3732,14 @@ class FaceAttendanceMatcher:
             # Only count stationary-inside-door if moving (disp>=0.04), walked from floor->door, OR top-edge doorway cropped track (e.g. Person 4)
             door_cropped_exit = len(tail) >= 1 and tail[-1][1] <= 0.42 and d_entry_static == 0.0
             moved_into_entry = (disp >= 0.04) or (early_entry_d > margin and d_entry_static <= margin) or door_cropped_exit
-            moved_into_inner = (disp >= 0.04) or (early_inner_d > margin and d_inner_static <= margin)
+            # Generous 1-step INNER_DOOR capture: employees standing right beside the pink INNER DOOR
+            # step straight inside in 1 pace (early_inner_d already ~0, small disp) -> ALWAYS tag INNER_DOOR!
+            inner_margin = margin + 0.04
+            moved_into_inner = (
+                (disp >= 0.01)
+                or (d_inner_static <= inner_margin)
+                or (early_inner_d > margin and d_inner_static <= inner_margin)
+            )
 
             d_entry_ray = (
                 0.0
@@ -3642,7 +3758,7 @@ class FaceAttendanceMatcher:
                 )
             )
             # Prefer INNER_DOOR on explicit ties or moving directly into inner door
-            if moved_into_inner and d_inner_static <= margin and d_inner_static <= d_entry_static + 0.02:
+            if moved_into_inner and d_inner_static <= inner_margin and d_inner_static <= d_entry_static + 0.02:
                 self._inner_room_emps.add(eid)
                 self._departed_main_door_emps.discard(eid)
             elif moved_into_entry and d_entry_static <= margin:
@@ -3659,6 +3775,88 @@ class FaceAttendanceMatcher:
                 self._inner_room_emps.discard(eid)
                 self._departed_main_door_emps.discard(eid)
 
+        # Physical Main-Door Crossing Correlator for Unlocked / Fast Back-Turned Tracks:
+        # If an UNLOCKED track physically walked into M·MAIN DOOR and exited the frame, correlate that real
+        # physical door crossing with a known employee who vanished from the room <=25s ago (NOT in INNER_DOOR!).
+        # Zero false exits when seated at desk because NO physical track crossed M·MAIN DOOR!
+        cur_active = active_tids if active_tids is not None else set()
+        for utid, ust in list(self._track_states.items()):
+            if (
+                utid in cur_active
+                or utid in self._processed_unlocked_exit_tids
+                or ust.locked_emp_id is not None
+                or not ust.foot_history
+            ):
+                continue
+            if (now - ust.last_seen_at) > 8.0:
+                continue
+            utail = [p for p in ust.foot_history if float(p[2]) >= ust.last_seen_at - 8.0][-8:] or ust.foot_history[-2:]
+            if len(utail) < 2:
+                continue
+            udt = float(utail[-1][2]) - float(utail[0][2])
+            if udt < 0.10:
+                continue
+            uf_disp = math.hypot(float(utail[-1][0]) - float(utail[0][0]), float(utail[-1][1]) - float(utail[0][1]))
+            utop_delta = (
+                abs(float(utail[-1][4][1]) - float(utail[0][4][1]))
+                if (len(utail[0]) >= 5 and len(utail[-1]) >= 5 and utail[0][4] is not None and utail[-1][4] is not None)
+                else 0.0
+            )
+            udisp = max(uf_disp, utop_delta)
+            if udisp < 0.04:
+                continue
+            ud_entry = min((_sample_door_distance(utail[-1], p) for p in entry_polys), default=float("inf"))
+            ud_inner = min((_sample_door_distance(utail[-1], p) for p in inner_polys), default=float("inf"))
+            if ud_entry > margin or ud_inner <= ud_entry + 0.02:
+                continue
+
+            # A real physical human track crossed M·MAIN DOOR and left the camera frame!
+            self._processed_unlocked_exit_tids.add(utid)
+            vanished_cands: list[tuple[float, int]] = []
+            for cand_eid, ctraj in self._emp_trajectories.items():
+                if (
+                    cand_eid in present_emp_ids
+                    or cand_eid in self._inner_room_emps
+                    or cand_eid in self._departed_main_door_emps
+                    or not ctraj
+                ):
+                    continue
+                if ust.face_vetoed_emps.get(cand_eid, 0) >= 2:
+                    continue
+                vanish_age = now - float(ctraj[-1][2])
+                if 0.0 <= vanish_age <= 25.0:
+                    prof_c = self._profiles.get(cand_eid)
+                    sim_c = -1.0
+                    if prof_c is not None and prof_c.body_embeddings and ust.last_body_vecs:
+                        sim_c = self._score_body_gallery_multi(ust.last_body_vecs, prof_c.body_embeddings)
+                    vanished_cands.append((sim_c, cand_eid))
+
+            if len(vanished_cands) == 1:
+                sim_only, eid_only = vanished_cands[0]
+                if sim_only < 0.0 or sim_only >= 0.45:
+                    self._departed_main_door_emps.add(eid_only)
+                    self._inner_room_emps.discard(eid_only)
+                    logger.info(
+                        "Physical Main-Door Crossing Correlator: attributed unlocked exit #%d -> employee_id=%d (osnet=%.3f)",
+                        utid,
+                        eid_only,
+                        sim_only,
+                    )
+            elif len(vanished_cands) >= 2:
+                vanished_cands.sort(key=lambda x: x[0], reverse=True)
+                best_s, best_eid = vanished_cands[0]
+                sec_s = vanished_cands[1][0]
+                if best_s >= 0.55 and (best_s - sec_s) >= 0.06:
+                    self._departed_main_door_emps.add(best_eid)
+                    self._inner_room_emps.discard(best_eid)
+                    logger.info(
+                        "Physical Main-Door Crossing Correlator (multi): attributed unlocked exit #%d -> employee_id=%d (osnet=%.3f vs %.3f)",
+                        utid,
+                        best_eid,
+                        best_s,
+                        sec_s,
+                    )
+
     def update_departures_when_empty(
         self,
         now: float,
@@ -3672,6 +3870,7 @@ class FaceAttendanceMatcher:
                 door_zones=door_zones,
                 door_proximity_margin=door_proximity_margin,
                 present_emp_ids=set(),
+                active_tids=set(),
             )
 
     def get_departure_summary(self) -> tuple[bool, list[int], list[int]]:

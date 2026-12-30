@@ -1735,7 +1735,7 @@ class VisionEngineService:
                             self._best_head_crops.pop(key_bs, None)
                             continue
                         active_unlocked_keys.add(key_bs)
-                        if float(p_bs.get("dwell_seconds", 0.0) or 0.0) > 3.0:
+                        if float(p_bs.get("dwell_seconds", 0.0) or 0.0) > 5.0:
                             continue
                         kps_bs = p_bs.get("kps_norm")
                         has_face_kps = bool(

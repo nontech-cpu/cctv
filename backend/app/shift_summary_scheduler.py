@@ -269,13 +269,12 @@ def dispatch_due_main_door_away_alerts(
     send_telegram: bool = True,
     camera_monitors: Optional[dict[int, dict[str, Any]]] = None,
 ) -> list[AlertEvent]:
-    """Send EMPLOYEE_DEPARTED via Dual-Path Guarantee:
+    """Send EMPLOYEE_DEPARTED STRICTLY after confirmed MAIN_EXIT + continuous absence >= main_door_away_alert_minutes.
 
-    - Path 1 (MAIN_EXIT): fires once after confirmed MAIN_EXIT + absent >= main_door_away_alert_minutes (60s prod).
-    - Path 2 (Missing-From-Office Safety Net): if employee did NOT enter INNER_DOOR (last_departure_route == ''),
-      is NOT live-visible on any camera, and has been continuously absent >= max(away_thresh_sec, 180s) (3m),
-      fires EMPLOYEE_DEPARTED so occluded/back-turned exits NEVER silently go missing!
-    - INNER_DOOR employees remain 100% silent until seen exiting via Main Door.
+    SACRED ZERO-FALSE-EXIT GUARANTEE:
+    - NEVER alerts on unclassified absences (last_departure_route == '') where nobody physically crossed Main Door!
+    - NEVER alerts on INNER_DOOR employees (100% silent IN until seen exiting Main Door).
+    - NEVER alerts if employee is currently visible in live camera_monitors.
     """
     settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
     if not settings:
@@ -285,34 +284,7 @@ def dispatch_due_main_door_away_alerts(
     today_str = local_now.strftime("%Y-%m-%d")
     away_thresh_min = max(1.0, float(getattr(settings, "main_door_away_alert_minutes", 20.0) or 20.0))
     away_thresh_sec = away_thresh_min * 60.0
-    fallback_thresh_sec = max(away_thresh_sec, 180.0)
     live_visible_ids = collect_live_visible_employee_ids(camera_monitors)
-
-    # Empty-Office Post-Shift Escape Valve for INNER_DOOR (e.g. Dev exits fast from Inner Room -> Main Door before closing):
-    # During active work hours or while anyone is visible on camera, INNER_DOOR stays 100% silent IN.
-    # ONLY when camera_monitors is active/empty (0 live people) AND past shift_end AND unseen >= 30m -> close & notify!
-    if camera_monitors is not None and len(live_visible_ids) == 0:
-        inner_rows = (
-            db.query(AttendanceLog, Employee)
-            .join(Employee, AttendanceLog.employee_id == Employee.id)
-            .filter(
-                AttendanceLog.date_str == today_str,
-                AttendanceLog.is_currently_present.is_(True),
-                AttendanceLog.last_departure_route == "INNER_DOOR",
-                AttendanceLog.exit_alert_sent.is_(False),
-                Employee.active.is_(True),
-            )
-            .all()
-        )
-        for ilog, iemp in inner_rows:
-            shift_end_dt_i = _parse_shift_dt(iemp.shift_end_time, local_now, fallback_hour=19)
-            unseen_i = max(0.0, (now_utc - ilog.last_seen_at).total_seconds())
-            if local_now >= shift_end_dt_i and unseen_i >= 1800.0:
-                ilog.accumulated_seconds += max(0.0, (ilog.last_seen_at - ilog.active_session_start).total_seconds())
-                ilog.is_currently_present = False
-                ilog.exit_at = ilog.last_seen_at
-                ilog.last_departure_route = ""
-                db.commit()
 
     rows = (
         db.query(AttendanceLog, Employee)
@@ -320,7 +292,7 @@ def dispatch_due_main_door_away_alerts(
         .filter(
             AttendanceLog.date_str == today_str,
             AttendanceLog.is_currently_present.is_(False),
-            AttendanceLog.last_departure_route != "INNER_DOOR",
+            AttendanceLog.last_departure_route == "MAIN_EXIT",
             AttendanceLog.exit_alert_sent.is_(False),
             Employee.active.is_(True),
         )
@@ -336,31 +308,19 @@ def dispatch_due_main_door_away_alerts(
             continue
         exit_dt = log.exit_at or log.last_seen_at
         away_sec = max(0.0, (now_utc - exit_dt).total_seconds())
-        dep_route = str(getattr(log, "last_departure_route", "") or "")
-        req_sec = away_thresh_sec if dep_route == "MAIN_EXIT" else fallback_thresh_sec
-        if away_sec < req_sec:
+        if away_sec < away_thresh_sec:
             continue
         log.exit_alert_sent = True
         exit_local = exit_dt.replace(tzinfo=timezone.utc).astimezone()
         exit_time_str = _fmt_hhmm_24h(exit_local)
         away_txt = _fmt_span(away_sec)
-        if dep_route == "MAIN_EXIT":
-            msg = (
-                f"{emp.name} has left via Main Door at {exit_time_str} "
-                f"(outside for {away_txt} — last seen {exit_time_str})."
-            )
-            zone_label = "Main Door Exit"
-            tg_header = "🚪 Office Exit (Main Door)"
-        else:
-            msg = (
-                f"{emp.name} has left the office at {exit_time_str} "
-                f"(absent for {away_txt} — last seen {exit_time_str})."
-            )
-            zone_label = "Office Exit"
-            tg_header = "🚪 Office Exit"
+        msg = (
+            f"{emp.name} has left via Main Door at {exit_time_str} "
+            f"(outside for {away_txt} — last seen {exit_time_str})."
+        )
         alert = AlertEvent(
             zone_id=None,
-            zone_name=zone_label,
+            zone_name="Main Door Exit",
             camera_id=log.camera_id,
             event_type="EMPLOYEE_DEPARTED",
             severity="info",
@@ -373,13 +333,13 @@ def dispatch_due_main_door_away_alerts(
         if send_telegram and emp.notify_owner_on_arrival and enabled and token and chat_id:
             ok, info = False, ""
             for attempt in range(2):
-                ok, info = send_telegram_message_sync(token, chat_id, f"{tg_header}\n{msg}")
+                ok, info = send_telegram_message_sync(token, chat_id, f"🚪 Office Exit (Main Door)\n{msg}")
                 if ok:
                     break
                 if attempt == 0:
                     time.sleep(1.0)
             if not ok:
-                logger.warning("Office exit Telegram failed for %s: %s", emp.name, info)
+                logger.warning("Main door exit Telegram failed for %s: %s", emp.name, info)
     if created:
         db.commit()
         for a in created:

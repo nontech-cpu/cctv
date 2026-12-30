@@ -1045,27 +1045,27 @@ def test_dual_path_exit_safety_net_retroactive_main_door_and_return_alert():
         parul_log = db.query(AttendanceLog).filter(AttendanceLog.employee_id == emp_parul.id).first()
         assert parul_log.last_departure_route == "MAIN_EXIT"
 
-        # At 16:51:10 (+70s since 16:50): Parul fires fast Path-1 Main Door exit; Sunil waits for 3m safety net; Anil stays silent!
+        # At 16:51:10 (+70s since 16:50): Parul fires fast Main Door exit; Sunil (seated unclassified) & Anil (INNER_DOOR) stay silent!
         t_70s, lt_70s = _t(16, 51, 10)
         alerts_1m = dispatch_due_main_door_away_alerts(db, now_utc=t_70s, local_now_override=lt_70s, send_telegram=False, camera_monitors={})
         assert len(alerts_1m) == 1
         assert "Parul" in alerts_1m[0].message and "Main Door" in alerts_1m[0].message
 
-        # At 16:53:30 (+3.5m since 16:50): Sunil (unclassified occluded exit) fires Path-2 Safety Net exit; Anil (INNER_DOOR) STILL silent!
-        t_3m, lt_3m = _t(16, 53, 30)
-        alerts_3m = dispatch_due_main_door_away_alerts(db, now_utc=t_3m, local_now_override=lt_3m, send_telegram=False, camera_monitors={})
-        assert len(alerts_3m) == 1
-        assert "Sunil" in alerts_3m[0].message and "has left the office" in alerts_3m[0].message
+        # At 17:00:00 (+10m since 16:50): Sacred Rule — ZERO false "has left the office" alert for seated unclassified
+        # Sunil OR INNER_DOOR Anil when nobody physically crossed M · MAIN DOOR!
+        t_10m, lt_10m = _t(17, 0, 0)
+        alerts_10m = dispatch_due_main_door_away_alerts(db, now_utc=t_10m, local_now_override=lt_10m, send_telegram=False, camera_monitors={})
+        assert alerts_10m == [], f"False exit alert fired without MAIN_EXIT: {alerts_10m}"
 
-        # At 17:05: Sunil returns -> EMPLOYEE_RETURNED fires cleanly even after Path-2 safety-net exit!
+        # At 17:05: Parul returns after Main Door exit -> EMPLOYEE_RETURNED fires cleanly!
         t_ret, lt_ret = _t(17, 5, 0)
         _, ret_alerts = process_attendance_observations(
             db, cam.id,
-            [AttendanceObservation(employee_id=emp_sunil.id, track_id=99, confidence=0.92)],
+            [AttendanceObservation(employee_id=emp_parul.id, track_id=99, confidence=0.92)],
             settings, now=t_ret, local_now_override=lt_ret, exit_gate_configured=True,
         )
         assert len(ret_alerts) == 1
         assert ret_alerts[0].event_type == "EMPLOYEE_RETURNED"
-        assert "Sunil" in ret_alerts[0].message
+        assert "Parul" in ret_alerts[0].message
     finally:
         db.close()
