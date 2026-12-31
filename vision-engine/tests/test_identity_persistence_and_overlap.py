@@ -2537,3 +2537,135 @@ def test_cross_room_seat_relocation_side_profile_keeps_identity_and_blocks_wrong
         body_reid_threshold=0.68,
     )
     assert 25 not in ids_stranger, f"Dark-shirt stranger hijacked Mitali via relocation prior: {ids_stranger}"
+
+
+def test_fast_inner_door_to_main_door_instant_lock_and_unlocked_correlator(tmp_path):
+    """Fast INNER_DOOR -> MAIN_DOOR walkers MUST lock instantly (even overlapping desk) & attribute MAIN_EXIT even after 90m."""
+    from app.face_attendance import (
+        BODY_REID_DIM,
+        FaceAttendanceMatcher,
+        _TrackIdentityState,
+        _extract_bbox_clothing_sig,
+    )
+
+    rng = np.random.default_rng(920)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_anil = _unit(rng.standard_normal(512))
+    v_meeth = _unit(rng.standard_normal(512))
+    b_anil = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_meeth = _unit(rng.standard_normal(BODY_REID_DIM))
+    # Back-turned fast walker from INNER_DOOR (~0.56 OSNet with Anil, well below generic 0.69 threshold!)
+    b_anil_back = _unit(0.56 * b_anil + np.sqrt(1.0 - 0.56**2) * _unit(rng.standard_normal(BODY_REID_DIM)))
+
+    frame_blue = np.full((360, 640, 3), (180, 90, 40), dtype=np.uint8)
+    frame_dark = np.full((360, 640, 3), (35, 35, 35), dtype=np.uint8)
+
+    door_zones = [
+        {"zone_type": "inner_door", "points": [[0.06, 0.08], [0.22, 0.08], [0.22, 0.45], [0.06, 0.45]]},
+        {"zone_type": "entry_exit", "points": [[0.42, 0.05], [0.60, 0.05], [0.60, 0.36], [0.42, 0.36]]},
+    ]
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees(
+        [
+            {"id": 701, "name": "Anil", "role": "employee", "active": True, "face_embeddings": [v_anil.tolist()]},
+            {"id": 702, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]},
+        ]
+    )
+    matcher._face_verified_today.update({701, 702})
+    matcher._profiles[701].body_embeddings = [b_anil]
+    matcher._profiles[702].body_embeddings = [b_meeth]
+    matcher._profiles[701].torso_signatures = [_extract_bbox_clothing_sig(frame_blue, (0.20, 0.15, 0.34, 0.60))]
+    matcher._profiles[702].torso_signatures = [_extract_bbox_clothing_sig(frame_dark, (0.22, 0.38, 0.40, 0.72))]
+
+    class _NoDet920:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    class _MockReID920:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            if bbox_norm[1] >= 0.35:
+                return [b_meeth]
+            return [b_anil_back]
+
+    matcher._detector = _NoDet920()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._body_reid = _MockReID920()
+    matcher._reid_init_attempted = True
+
+    # Scenario A: Meethanshu (#4) is seated right beside INNER_DOOR; Anil (#701) is inside _inner_room_emps.
+    # Anil emerges fast from INNER_DOOR (tid=30) overlapping Meethanshu (#4) in back-turned pose -> MUST instant-lock as Anil!
+    matcher._inner_room_emps.add(701)
+    matcher._track_states[4] = _TrackIdentityState(
+        locked_emp_id=702, locked_name="Meethanshu", locked_role="employee", locked_conf=0.88,
+        strong_face_verified=True, last_verified_at=100.0, last_seen_at=100.0, last_body_vecs=[b_meeth],
+    )
+    back_kps = np.zeros((17, 3), dtype=np.float32)
+    back_kps[5] = [0.22, 0.24, 0.85]
+    back_kps[6] = [0.30, 0.24, 0.85]
+    ids_a, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame_blue,
+        tracked_norms=[
+            (4, (0.20, 0.36, 0.38, 0.74)),
+            (30, (0.14, 0.14, 0.30, 0.56)),  # spawned at pink INNER_DOOR overlapping Meethanshu!
+        ],
+        kps_norms={30: back_kps},
+        door_zones=door_zones,
+        now=100.0,
+        enable_body_reid=True,
+        body_reid_threshold=0.68,
+    )
+    assert ids_a.get(30, {}).get("name") == "Anil", f"Fast inner-room walker stuck on Verifying/Visitor: {ids_a}"
+
+    # Anil walks fast into MAIN_DOOR and disappears -> MUST fire MAIN_EXIT!
+    matcher.identify_tracks(
+        raw_frame_bgr=frame_blue,
+        tracked_norms=[(4, (0.20, 0.36, 0.38, 0.74)), (30, (0.45, 0.10, 0.58, 0.42))],
+        kps_norms={30: back_kps},
+        door_zones=door_zones,
+        now=101.0,
+        enable_body_reid=True,
+    )
+    matcher.identify_tracks(
+        raw_frame_bgr=frame_blue,
+        tracked_norms=[(4, (0.20, 0.36, 0.38, 0.74))],
+        door_zones=door_zones,
+        now=102.0,
+        enable_body_reid=True,
+    )
+    _, main_exits_a, inner_a = matcher.get_departure_summary()
+    assert 701 in main_exits_a and 701 not in inner_a, f"Anil fast Inner->Main exit missed: exits={main_exits_a} inner={inner_a}"
+
+    # Scenario B: Anil worked in INNER_ROOM for 90 minutes (5400s >> 25s), then sprints out INNER_DOOR -> MAIN_DOOR
+    # WITHOUT ever locking (unlocked track #55) -> Inner-Room->Main-Door Correlator MUST still attribute MAIN_EXIT!
+    matcher._departed_main_door_emps.clear()
+    matcher._inner_room_emps.clear()
+    matcher._inner_room_emps.add(701)
+    matcher._emp_trajectories[701] = [(0.14, 0.42, 100.0, 0.25, (0.08, 0.12, 0.20, 0.42))]
+    # Track #55 unlocked: started at INNER_DOOR at t=5500.0, reached MAIN_DOOR at t=5501.2, then exited!
+    ust = _TrackIdentityState(
+        first_seen_at=5500.0,
+        last_seen_at=5501.2,
+        emerged_from_inner_door=True,
+        last_body_vecs=[b_anil_back],
+        last_torso_sig=_extract_bbox_clothing_sig(frame_blue, (0.20, 0.15, 0.34, 0.60)),
+        foot_history=[
+            (0.18, 0.42, 5500.0, 0.24, (0.12, 0.12, 0.24, 0.42)),
+            (0.50, 0.34, 5501.2, 0.18, (0.44, 0.08, 0.56, 0.34)),
+        ],
+    )
+    matcher._track_states[55] = ust
+    matcher._classify_departures(
+        now=5502.0,
+        door_zones=door_zones,
+        door_proximity_margin=0.08,
+        present_emp_ids={702},
+        active_tids={4},
+    )
+    _, main_exits_b, inner_b = matcher.get_departure_summary()
+    assert 701 in main_exits_b and 701 not in inner_b, f"90-min Inner->Main unlocked correlator failed: exits={main_exits_b} inner={inner_b}"

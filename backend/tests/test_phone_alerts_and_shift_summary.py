@@ -411,3 +411,111 @@ def test_phone_timer_does_not_inflate_across_long_off_phone_flickers(tmp_path: P
     assert p["phone_seconds"] < 30.0, f"Phone timer inflated across off-phone gaps: {p['phone_seconds']}"
     assert p["current_phone_started_at"] is None
     assert SystemSettings.phone_session_merge_seconds.default.arg == 15.0
+
+
+def test_inner_door_to_main_exit_timestamp_and_missed_9pm_report_catchup(tmp_path: Path, monkeypatch):
+    """Verify INNER_DOOR->MAIN_EXIT updates exit_at to actual exit (17:15), startup sends missed yesterday 9PM report, and evening shutdown flushes."""
+    from datetime import timezone
+    import app.shift_summary_scheduler as sched_mod
+    from app.models import AttendanceLog, Camera, Zone
+    from app.rule_engine import process_attendance_observations
+    from app.schemas import AttendanceObservation
+    from app.shift_summary_scheduler import (
+        dispatch_missed_daily_reports,
+        dispatch_shutdown_daily_report_if_ready,
+    )
+
+    _, db, settings = _make_db(tmp_path)
+    settings.telegram_enabled = True
+    settings.telegram_bot_token = "DUMMY_TOKEN"
+    settings.telegram_chat_id = "1234828592"
+    settings.daily_report_enabled = True
+    settings.daily_report_time = "21:00"
+    settings.daily_report_sent_date = ""
+    cam = Camera(name="office", source="0", location="office", enabled=True)
+    db.add(cam)
+    db.flush()
+    db.add(Zone(camera_id=cam.id, name="Main Door", zone_type="entry_exit", points_json="[[0.4,0.05],[0.6,0.05],[0.6,0.35],[0.4,0.35]]"))
+    db.add(Zone(camera_id=cam.id, name="Inner Door", zone_type="inner_door", points_json="[[0.05,0.08],[0.2,0.08],[0.2,0.45],[0.05,0.45]]"))
+    emp_a = Employee(name="Anil", role="employee", shift_start_time="10:00", shift_end_time="18:00")
+    emp_b = Employee(name="Dev", role="employee", shift_start_time="10:00", shift_end_time="18:00")
+    db.add_all([emp_a, emp_b])
+    db.commit()
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    # 1. Dec 30: Anil arrives 10:00 IST, enters INNER_DOOR at 15:00 IST, then walks straight out MAIN_DOOR at 17:15 IST!
+    t_arr_local = datetime(2026, 12, 30, 10, 0, 0, tzinfo=ist)
+    t_arr_utc = t_arr_local.astimezone(timezone.utc).replace(tzinfo=None)
+    process_attendance_observations(
+        db, cam.id, [AttendanceObservation(employee_id=emp_a.id, track_id=1, confidence=0.85)],
+        settings, now=t_arr_utc, local_now_override=t_arr_local, exit_gate_configured=True,
+    )
+    t_in_inner_local = datetime(2026, 12, 30, 15, 0, 0, tzinfo=ist)
+    t_in_inner_utc = t_in_inner_local.astimezone(timezone.utc).replace(tzinfo=None)
+    process_attendance_observations(
+        db, cam.id, [AttendanceObservation(employee_id=emp_a.id, track_id=1, confidence=0.85)],
+        settings, now=t_in_inner_utc, local_now_override=t_in_inner_local, exit_gate_configured=True,
+    )
+    process_attendance_observations(
+        db, cam.id, [], settings, now=t_in_inner_utc + timedelta(seconds=30),
+        local_now_override=t_in_inner_local + timedelta(seconds=30),
+        exit_gate_configured=True, inner_room_emp_ids=[emp_a.id],
+    )
+    # 17:15 IST: Anil walks fast INNER_DOOR -> MAIN_DOOR!
+    t_exit_local = datetime(2026, 12, 30, 17, 15, 0, tzinfo=ist)
+    t_exit_utc = t_exit_local.astimezone(timezone.utc).replace(tzinfo=None)
+    process_attendance_observations(
+        db, cam.id, [], settings, now=t_exit_utc,
+        local_now_override=t_exit_local,
+        exit_gate_configured=True, departed_via_main_door_emp_ids=[emp_a.id],
+    )
+    process_attendance_observations(
+        db, cam.id, [], settings, now=t_exit_utc + timedelta(seconds=20),
+        local_now_override=t_exit_local + timedelta(seconds=20),
+        exit_gate_configured=True, departed_via_main_door_emp_ids=[emp_a.id],
+    )
+    log_a = db.query(AttendanceLog).filter(AttendanceLog.employee_id == emp_a.id, AttendanceLog.date_str == "2026-12-30").first()
+    assert log_a is not None and log_a.is_currently_present is False
+    assert log_a.last_departure_route == "MAIN_EXIT"
+    # Exit time MUST be 17:15 (NOT stale 15:00!) and worked hours ~7h 15m!
+    assert abs((log_a.exit_at - t_exit_utc).total_seconds()) <= 5.0
+    assert log_a.accumulated_seconds >= 7 * 3600
+
+    # 2. PC was shut down before 21:00 on Dec 30 and turns ON at 10:00 AM on Dec 31 -> MUST deliver Dec 30 report once!
+    sent_msgs: list[str] = []
+    monkeypatch.setattr(sched_mod, "send_telegram_message_sync", lambda tok, cid, txt: (sent_msgs.append(txt) or True, "ok"))
+
+    t_boot_local = datetime(2026, 12, 31, 10, 0, 0, tzinfo=ist)
+    t_boot_utc = t_boot_local.astimezone(timezone.utc).replace(tzinfo=None)
+    delivered = dispatch_missed_daily_reports(db, now_utc=t_boot_utc, local_now_override=t_boot_local)
+    assert delivered == ["2026-12-30"]
+    assert len(sent_msgs) == 1
+    assert "2026-12-30" in sent_msgs[0]
+    assert "Anil" in sent_msgs[0] and "OUT 17:15" in sent_msgs[0]
+    assert "Dev" in sent_msgs[0]  # absent section
+    # Second tick MUST NOT double-send Dec 30!
+    assert dispatch_missed_daily_reports(db, now_utc=t_boot_utc, local_now_override=t_boot_local) == []
+
+    # 3. Dec 31 evening graceful shutdown at 18:30 (office empty) flushes today's report; stays silent at 14:00 or when staff visible!
+    t_arr31_local = datetime(2026, 12, 31, 10, 5, 0, tzinfo=ist)
+    t_arr31_utc = t_arr31_local.astimezone(timezone.utc).replace(tzinfo=None)
+    process_attendance_observations(
+        db, cam.id, [AttendanceObservation(employee_id=emp_b.id, track_id=2, confidence=0.88)],
+        settings, now=t_arr31_utc, local_now_override=t_arr31_local, exit_gate_configured=True,
+    )
+    t_1400 = datetime(2026, 12, 31, 14, 0, 0, tzinfo=ist)
+    assert dispatch_shutdown_daily_report_if_ready(db, camera_monitors={}, now_utc=t_1400.astimezone(timezone.utc).replace(tzinfo=None), local_now_override=t_1400) is False
+    t_1830 = datetime(2026, 12, 31, 18, 30, 0, tzinfo=ist)
+    t_1830_utc = t_1830.astimezone(timezone.utc).replace(tzinfo=None)
+    # Still visible on camera -> do NOT flush prematurely!
+    assert dispatch_shutdown_daily_report_if_ready(
+        db,
+        camera_monitors={cam.id: {"timestamp": t_1830_utc.isoformat(), "persons": [{"employee_id": emp_b.id}]}},
+        now_utc=t_1830_utc,
+        local_now_override=t_1830,
+    ) is False
+    # Empty office at 18:30 shutdown -> flush cleanly!
+    assert dispatch_shutdown_daily_report_if_ready(db, camera_monitors={}, now_utc=t_1830_utc, local_now_override=t_1830) is True
+    assert len(sent_msgs) == 2 and "Sent at PC shutdown" in sent_msgs[1] and "Dev" in sent_msgs[1]
+    # Idempotent: cannot double-send!
+    assert dispatch_shutdown_daily_report_if_ready(db, camera_monitors={}, now_utc=t_1830_utc, local_now_override=t_1830) is False

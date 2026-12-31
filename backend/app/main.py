@@ -102,6 +102,7 @@ from app.schemas import (
 )
 from app.shift_summary_scheduler import (
     build_daily_master_report,
+    dispatch_shutdown_daily_report_if_ready,
     evaluate_shift_summaries,
     run_shift_summary_loop,
 )
@@ -493,6 +494,15 @@ async def lifespan(_: FastAPI):
                     await task
                 except asyncio.CancelledError:
                     pass
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                db_sd = SessionLocal()
+                try:
+                    dispatch_shutdown_daily_report_if_ready(db_sd, camera_monitors=ws_manager.camera_monitors)
+                finally:
+                    db_sd.close()
+            except Exception:
+                pass
 
 
 app = FastAPI(

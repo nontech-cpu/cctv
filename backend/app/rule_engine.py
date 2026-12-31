@@ -868,6 +868,10 @@ def process_attendance_observations(
             # Cross-camera isolation: only apply this camera's door tags to employees tracked on this camera
             if row.camera_id == camera_id:
                 if row.employee_id in main_door_set:
+                    if row.last_departure_route == "INNER_DOOR":
+                        # Employee worked in Inner Room then walked straight out Main Door:
+                        # stamp actual Main-Door exit time (now) so worked hours & exit time are 100% accurate!
+                        row.last_seen_at = now
                     row.last_departure_route = "MAIN_EXIT"
                 elif row.employee_id in inner_door_set:
                     row.last_departure_route = "INNER_DOOR"

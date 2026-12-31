@@ -6,9 +6,10 @@ import asyncio
 import json
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
@@ -347,22 +348,57 @@ def dispatch_due_main_door_away_alerts(
     return created
 
 
+def _is_daily_report_sent_for_date(db: Session, settings: SystemSettings, date_str: str) -> bool:
+    """Return True if the daily attendance report for date_str was already delivered."""
+    if (getattr(settings, "daily_report_sent_date", "") or "") == date_str:
+        return True
+    try:
+        db.execute(text("CREATE TABLE IF NOT EXISTS schema_migrations (key TEXT PRIMARY KEY)"))
+        row = db.execute(
+            text("SELECT 1 FROM schema_migrations WHERE key = :k"),
+            {"k": f"daily_report_sent_{date_str}"},
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
+def _mark_daily_report_sent_for_date(db: Session, settings: SystemSettings, date_str: str) -> None:
+    """Persist per-date idempotency marker without rolling settings.daily_report_sent_date backwards."""
+    try:
+        db.execute(text("CREATE TABLE IF NOT EXISTS schema_migrations (key TEXT PRIMARY KEY)"))
+        db.execute(
+            text("INSERT OR IGNORE INTO schema_migrations (key) VALUES (:k)"),
+            {"k": f"daily_report_sent_{date_str}"},
+        )
+    except Exception:
+        pass
+    prev = str(getattr(settings, "daily_report_sent_date", "") or "")
+    if date_str >= prev:
+        settings.daily_report_sent_date = date_str
+    db.commit()
+
+
 def build_daily_master_report(
     db: Session,
     now_utc: Optional[datetime] = None,
     local_now_override: Optional[datetime] = None,
     camera_monitors: Optional[dict[int, dict[str, Any]]] = None,
+    target_date_str: Optional[str] = None,
+    header_note: str = "",
 ) -> tuple[str, dict[str, Any]]:
-    """Build the 21:00 (9 PM) daily master attendance report listing ALL present & absent employees.
+    """Build the consolidated daily attendance report listing ALL present & absent employees.
 
-    Guarantees true worked hours: if an employee has not been seen for >=20 minutes and is NOT
-    currently visible in live camera monitors, caps worked time at `last_seen_at` (never inflating
-    hours to 21:00 or printing fake 'Still In' after the office emptied!).
+    Supports BOTH live 21:00 today reports AND historical missed-day catch-up reports (`target_date_str`):
+    - Anchors shift_start/shift_end cleanly onto `target_date_str` so overtime math is always exact.
+    - Caps worked time at `last_seen_at` whenever an employee is absent >=20m or on a completed past day.
     """
     now_utc = now_utc or utcnow()
     local_now = local_now_override or now_utc.replace(tzinfo=timezone.utc).astimezone()
     today_str = local_now.strftime("%Y-%m-%d")
-    live_visible_ids = collect_live_visible_employee_ids(camera_monitors)
+    report_date_str = (target_date_str or "").strip() or today_str
+    is_past_day = report_date_str < today_str
+    live_visible_ids = set() if is_past_day else collect_live_visible_employee_ids(camera_monitors)
 
     all_emps = (
         db.query(Employee)
@@ -372,10 +408,10 @@ def build_daily_master_report(
     )
     logs_by_emp = {
         int(l.employee_id): l
-        for l in db.query(AttendanceLog).filter(AttendanceLog.date_str == today_str).all()
+        for l in db.query(AttendanceLog).filter(AttendanceLog.date_str == report_date_str).all()
     }
     phone_by_emp: dict[int, float] = {}
-    for pr in db.query(PhoneUsageSession).filter(PhoneUsageSession.date_str == today_str).all():
+    for pr in db.query(PhoneUsageSession).filter(PhoneUsageSession.date_str == report_date_str).all():
         if pr.employee_id is not None:
             phone_by_emp[int(pr.employee_id)] = phone_by_emp.get(int(pr.employee_id), 0.0) + max(0.0, float(pr.duration_seconds))
 
@@ -393,22 +429,27 @@ def build_daily_master_report(
             continue
         first_local = log.first_seen_at.replace(tzinfo=timezone.utc).astimezone()
         last_local = log.last_seen_at.replace(tzinfo=timezone.utc).astimezone()
-        ref_local = local_now if local_now.tzinfo is not None else local_now.replace(tzinfo=last_local.tzinfo)
-        shift_start_dt = _parse_shift_dt(emp.shift_start_time, ref_local, fallback_hour=10)
-        shift_end_dt = _parse_shift_dt(emp.shift_end_time, ref_local, fallback_hour=19)
+        # Anchor shift boundaries onto the attendance record's own calendar day (critical for past-day catch-up!)
+        shift_ref_local = last_local
+        shift_start_dt = _parse_shift_dt(emp.shift_start_time, shift_ref_local, fallback_hour=10)
+        shift_end_dt = _parse_shift_dt(emp.shift_end_time, shift_ref_local, fallback_hour=19)
         in_str = _fmt_hhmm_24h(first_local)
         last_str = _fmt_hhmm_24h(last_local)
         unseen_sec = max(0.0, (now_utc - log.last_seen_at).total_seconds())
         is_stale_present = bool(
-            log.is_currently_present and (eid not in live_visible_ids) and (unseen_sec >= 1200.0)
+            log.is_currently_present and (is_past_day or ((eid not in live_visible_ids) and (unseen_sec >= 1200.0)))
         )
         total_sec = float(log.accumulated_seconds)
         if log.is_currently_present:
             session_end_dt = log.last_seen_at if is_stale_present else now_utc
             total_sec += max(0.0, (session_end_dt - log.active_session_start).total_seconds())
         dep_route = str(getattr(log, "last_departure_route", "") or "")
-        if dep_route == "INNER_DOOR" and log.is_currently_present:
+        if is_past_day:
+            out_label = f"OUT {last_str}"
+        elif dep_route == "INNER_DOOR" and log.is_currently_present and not is_stale_present:
             out_label = f"Inner Room (last {last_str})"
+        elif dep_route == "INNER_DOOR" and log.is_currently_present and is_stale_present:
+            out_label = f"OUT {last_str} (last Inner Room)"
         elif log.is_currently_present and not is_stale_present:
             out_label = f"Still In (last {last_str})"
         else:
@@ -446,8 +487,9 @@ def build_daily_master_report(
             }
         )
 
+    note_suffix = f" ({header_note})" if header_note else f" ({_fmt_hhmm_24h(local_now)})"
     lines = [
-        f"📊 Daily Attendance Report — {today_str} ({_fmt_hhmm_24h(local_now)})",
+        f"📊 Daily Attendance Report — {report_date_str}{note_suffix}",
         f"✅ Present ({len(present_items)}/{len(all_emps)}):",
         *(present_lines or ["• None"]),
         "",
@@ -455,7 +497,7 @@ def build_daily_master_report(
         *(absent_lines or ["• None (Full Attendance!)"]),
     ]
     return "\n".join(lines), {
-        "date_str": today_str,
+        "date_str": report_date_str,
         "generated_at": _fmt_hhmm_24h(local_now),
         "total_employees": len(all_emps),
         "present_count": len(present_items),
@@ -463,6 +505,17 @@ def build_daily_master_report(
         "present": present_items,
         "absent": absent_items,
     }
+
+
+def _send_with_retry(token: str, chat_id: str, text_msg: str, attempts: int = 3) -> tuple[bool, str]:
+    ok, info = False, ""
+    for attempt in range(max(1, attempts)):
+        ok, info = send_telegram_message_sync(token, chat_id, text_msg)
+        if ok:
+            return True, info
+        if attempt < attempts - 1:
+            time.sleep(1.5)
+    return False, info
 
 
 def dispatch_due_daily_master_report(
@@ -478,7 +531,7 @@ def dispatch_due_daily_master_report(
     now_utc = now_utc or utcnow()
     local_now = local_now_override or now_utc.replace(tzinfo=timezone.utc).astimezone()
     today_str = local_now.strftime("%Y-%m-%d")
-    if (getattr(settings, "daily_report_sent_date", "") or "") == today_str:
+    if _is_daily_report_sent_for_date(db, settings, today_str):
         return False
     report_dt = _parse_shift_dt(str(getattr(settings, "daily_report_time", "21:00") or "21:00"), local_now, fallback_hour=21)
     if local_now < report_dt:
@@ -486,25 +539,103 @@ def dispatch_due_daily_master_report(
     enabled, token, chat_id, _ = resolve_telegram_config(settings)
     if not enabled or not token or not chat_id:
         return False
-    text, _ = build_daily_master_report(
+    text_msg, _ = build_daily_master_report(
         db,
         now_utc=now_utc,
         local_now_override=local_now,
         camera_monitors=camera_monitors,
+        target_date_str=today_str,
     )
-    ok, info = False, ""
-    for attempt in range(3):
-        ok, info = send_telegram_message_sync(token, chat_id, text)
-        if ok:
-            break
-        if attempt < 2:
-            time.sleep(1.5)
+    ok, info = _send_with_retry(token, chat_id, text_msg, attempts=3)
     if ok:
-        settings.daily_report_sent_date = today_str
-        db.commit()
+        _mark_daily_report_sent_for_date(db, settings, today_str)
         logger.info("Daily 21:00 master attendance report delivered for %s", today_str)
         return True
     logger.warning("Daily master report delivery failed after 3 attempts: %s", info)
+    return False
+
+
+def dispatch_missed_daily_reports(
+    db: Session,
+    now_utc: Optional[datetime] = None,
+    local_now_override: Optional[datetime] = None,
+    lookback_days: int = 3,
+) -> list[str]:
+    """Zero-Loss Startup Catch-Up: send any unsent past-day 9 PM attendance reports (e.g., if PC was off at 21:00)."""
+    settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+    if not settings or not bool(getattr(settings, "daily_report_enabled", True)):
+        return []
+    enabled, token, chat_id, _ = resolve_telegram_config(settings)
+    if not enabled or not token or not chat_id:
+        return []
+
+    now_utc = now_utc or utcnow()
+    local_now = local_now_override or now_utc.replace(tzinfo=timezone.utc).astimezone()
+    delivered_dates: list[str] = []
+    for days_ago in range(max(1, int(lookback_days)), 0, -1):
+        d_str = (local_now - timedelta(days=days_ago)).strftime("%Y-%m-%d")
+        if _is_daily_report_sent_for_date(db, settings, d_str):
+            continue
+        has_logs = db.query(AttendanceLog.id).filter(AttendanceLog.date_str == d_str).first() is not None
+        if not has_logs:
+            continue
+        text_msg, _ = build_daily_master_report(
+            db,
+            now_utc=now_utc,
+            local_now_override=local_now,
+            camera_monitors=None,
+            target_date_str=d_str,
+            header_note="Delayed — PC was offline at 21:00",
+        )
+        ok, info = _send_with_retry(token, chat_id, text_msg, attempts=3)
+        if ok:
+            _mark_daily_report_sent_for_date(db, settings, d_str)
+            delivered_dates.append(d_str)
+            logger.info("Missed daily master attendance report delivered on boot for %s", d_str)
+        else:
+            logger.warning("Missed daily report delivery failed for %s: %s", d_str, info)
+    return delivered_dates
+
+
+def dispatch_shutdown_daily_report_if_ready(
+    db: Session,
+    camera_monitors: Optional[dict[int, dict[str, Any]]] = None,
+    now_utc: Optional[datetime] = None,
+    local_now_override: Optional[datetime] = None,
+) -> bool:
+    """Graceful Evening Shutdown Flush: if PC shuts down >=17:00 after office empties, send today's report now."""
+    settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+    if not settings or not bool(getattr(settings, "daily_report_enabled", True)):
+        return False
+    now_utc = now_utc or utcnow()
+    local_now = local_now_override or now_utc.replace(tzinfo=timezone.utc).astimezone()
+    if local_now.hour < 17:
+        return False
+    today_str = local_now.strftime("%Y-%m-%d")
+    if _is_daily_report_sent_for_date(db, settings, today_str):
+        return False
+    if collect_live_visible_employee_ids(camera_monitors):
+        return False
+    has_logs = db.query(AttendanceLog.id).filter(AttendanceLog.date_str == today_str).first() is not None
+    if not has_logs:
+        return False
+    enabled, token, chat_id, _ = resolve_telegram_config(settings)
+    if not enabled or not token or not chat_id:
+        return False
+    text_msg, _ = build_daily_master_report(
+        db,
+        now_utc=now_utc,
+        local_now_override=local_now,
+        camera_monitors=camera_monitors,
+        target_date_str=today_str,
+        header_note=f"Sent at PC shutdown — {_fmt_hhmm_24h(local_now)}",
+    )
+    ok, info = _send_with_retry(token, chat_id, text_msg, attempts=2)
+    if ok:
+        _mark_daily_report_sent_for_date(db, settings, today_str)
+        logger.info("Evening shutdown daily master attendance report delivered for %s", today_str)
+        return True
+    logger.warning("Evening shutdown daily report failed: %s", info)
     return False
 
 
@@ -520,11 +651,21 @@ def _run_isolated_scheduler_job(job_name: str, fn, *args) -> None:
 
 
 async def run_shift_summary_loop(get_camera_monitors_fn) -> None:
-    """Periodic 30s background task evaluating Main Door exits, shift summaries, and 9PM daily report in isolation."""
+    """Periodic 30s background task evaluating missed past-day reports, Main Door exits, shift summaries, and 9PM report."""
+    # Immediate startup catch-up (3s delay for network/DB settle) so yesterday's unsent 9PM report delivers right away!
+    try:
+        await asyncio.sleep(3.0)
+        await asyncio.to_thread(_run_isolated_scheduler_job, "missed_daily_reports", dispatch_missed_daily_reports)
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:
+        logger.warning("Startup missed daily report catch-up failed: %s", exc)
+
     while True:
         try:
             await asyncio.sleep(30.0)
             monitors = get_camera_monitors_fn() if get_camera_monitors_fn else {}
+            await asyncio.to_thread(_run_isolated_scheduler_job, "missed_daily_reports", dispatch_missed_daily_reports)
             await asyncio.to_thread(
                 _run_isolated_scheduler_job,
                 "main_door_exits",
