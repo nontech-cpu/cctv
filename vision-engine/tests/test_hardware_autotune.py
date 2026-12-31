@@ -95,6 +95,35 @@ def test_recommend_preset_for_pc_specs_and_camera_scaling():
     assert gpu.capture_fps == 15.0
     assert gpu.stream_max_width == 1024
 
+    # Intel UHD Graphics 770 (32-EU iGPU) MUST get smooth lag-free 6 FPS / 480px / yolo11n-pose preset,
+    # while high-EU Intel Iris Xe keeps 9 FPS / 640px / yolo11s-pose!
+    uhd = AdaptiveModelManager.recommend_preset_for_specs(
+        backend="openvino_igpu",
+        total_ram_gb=16.0,
+        cpu_logical_cores=16,
+        gpu_name="Intel(R) UHD Graphics 770 (iGPU)",
+        num_cameras=1,
+        available_ram_gb=6.0,
+    )
+    assert uhd.tier == "intel_igpu"
+    assert uhd.target_fps == 6.0
+    assert uhd.inference_imgsz == 480
+    assert uhd.pose_model_name == "yolo11n-pose"
+    assert uhd.stream_max_width == 960
+    assert uhd.jpeg_quality == 78
+
+    iris = AdaptiveModelManager.recommend_preset_for_specs(
+        backend="openvino_igpu",
+        total_ram_gb=16.0,
+        cpu_logical_cores=12,
+        gpu_name="Intel(R) Iris(R) Xe Graphics",
+        num_cameras=1,
+        available_ram_gb=9.0,
+    )
+    assert iris.target_fps == 9.0
+    assert iris.inference_imgsz == 640
+    assert iris.pose_model_name == "yolo11s-pose"
+
 
 def test_vlm_never_downloads_silently_at_runtime_without_opt_in(tmp_path, monkeypatch):
     monkeypatch.delenv("VLM_ALLOW_RUNTIME_DOWNLOAD", raising=False)

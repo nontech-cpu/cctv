@@ -292,18 +292,31 @@ class AdaptiveModelManager:
         low_free_ram = avail < 6.5
 
         if backend == "openvino_igpu" and total_ram_gb >= 12.0:
-            # Intel Iris Xe / Arc iGPU: yolo11s-pose (28ms) runs smoothly at 8-9 FPS while rfdetr-small (186ms)
-            # runs asynchronously every ~0.35s (~3 Hz, 0ms pose stall, 0% CPU saturation!)
+            # Differentiate 24-32 EU Intel UHD Graphics (620/630/730/750/770) from 80-96 EU Iris Xe / Arc!
+            # UHD 770 hits ~122ms at 640px/yolo11s-pose (stutters at 9 FPS), so tuning it to 6 FPS + 480px + yolo11n-pose
+            # keeps latency ~60-75ms with zero queue lag while Face Recognition still crops full native 3K pixels!
             tier = "intel_igpu"
-            tight_ram = avail < 2.5
-            base_fps = 7.0 if tight_ram else 9.0
-            inf_sz = 640
-            obj_sz = 512 if cams == 1 else 640
-            cap_w, cap_h, cap_fps = 1280, 720, 12.0
-            obj_model = "rfdetr-small" if cams == 1 else "yolo11s"
-            pose_model = "yolo11n-pose" if (tight_ram or cams >= 2) else "yolo11s-pose"
-            stream_w, jpeg_q = (832 if tight_ram else 960), 78
-            vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
+            tight_ram = avail < 3.0
+            gpu_low = (gpu_name or "").lower()
+            is_uhd_igpu = ("uhd" in gpu_low) or ("hd graphics" in gpu_low)
+            if is_uhd_igpu:
+                base_fps = 5.0 if tight_ram else 6.0
+                inf_sz = 480
+                obj_sz = 512
+                cap_w, cap_h, cap_fps = 1280, 720, 10.0
+                obj_model = "rfdetr-small" if cams == 1 else "yolo11n"
+                pose_model = "yolo11n-pose"
+                stream_w, jpeg_q = (832 if tight_ram else 960), 78
+                vlm_backend, vlm_on, vlm_int = "clip_fast", True, 3.5
+            else:
+                base_fps = 7.0 if tight_ram else 9.0
+                inf_sz = 640
+                obj_sz = 512 if cams == 1 else 640
+                cap_w, cap_h, cap_fps = 1280, 720, 12.0
+                obj_model = "rfdetr-small" if cams == 1 else "yolo11s"
+                pose_model = "yolo11n-pose" if (tight_ram or cams >= 2) else "yolo11s-pose"
+                stream_w, jpeg_q = (832 if tight_ram else 960), 78
+                vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         elif low_free_ram:
             tier = "lite"
             base_fps, inf_sz, obj_sz = 4.0, 640, (512 if cams == 1 else 480)

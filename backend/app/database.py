@@ -477,6 +477,38 @@ def _ensure_settings_columns() -> None:
                 text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v11_instant_recognition_tuning')")
             )
 
+        if not os.environ.get("PYTEST_CURRENT_TEST") and "v12_smooth_igpu_and_clean_alerts" not in applied_migrations:
+            # Auto-apply zero-lag smooth Intel iGPU / office PC settings on next update_office_pc.bat run
+            # and clear stale >24h active alerts so browser UI stays fast & responsive!
+            conn.execute(
+                text(
+                    "UPDATE system_settings SET "
+                    "auto_hardware_tune = 1, "
+                    "target_fps = CASE WHEN target_fps > 6.5 THEN 6.0 ELSE target_fps END, "
+                    "inference_imgsz = 480, "
+                    "pose_model_name = 'yolo11n-pose', "
+                    "live_stream_max_dim = 960, "
+                    "max_stream_width = 960, "
+                    "live_stream_jpeg_quality = 78, "
+                    "live_stream_sharpening = 0, "
+                    "rtsp_low_latency_drain = 1, "
+                    "object_detect_interval_seconds = CASE WHEN object_detect_interval_seconds < 2.0 THEN 2.0 ELSE object_detect_interval_seconds END, "
+                    "vlm_interval_seconds = CASE WHEN vlm_interval_seconds < 4.0 THEN 4.0 ELSE vlm_interval_seconds END, "
+                    "enable_clutter_detection = 0, "
+                    "enable_waiter_call_alerts = 0"
+                )
+            )
+            if "alert_events" in inspector.get_table_names():
+                conn.execute(
+                    text(
+                        "UPDATE alert_events SET status = 'RESOLVED', resolved_by = 'Auto-Clean' "
+                        "WHERE status = 'ACTIVE' AND created_at < datetime('now', '-1 day')"
+                    )
+                )
+            conn.execute(
+                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v12_smooth_igpu_and_clean_alerts')")
+            )
+
         # Keep deprecated Gemini 2.5 model IDs upgraded and auto-enable Gemini 3.1 Flash Lite from local .env
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             _sync_gemini_env_to_settings(conn, _read_gemini_api_key_from_env())

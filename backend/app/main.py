@@ -1819,12 +1819,22 @@ def _probe_host_hardware_preset(active_cameras: int = 1) -> dict:
         stream_w, jpeg_q = 1024, 82
     elif has_intel_igpu and ram_gb >= 12.0:
         tier = "intel_igpu"
-        base_fps, base_inf, base_obj = 7.0, 640, (512 if cams == 1 else 640)
-        cap_w, cap_h, cap_fps = 1280, 720, 10.0
-        obj_model = "rfdetr-small" if cams == 1 else "yolo11s"
-        pose_model = "yolo11s-pose" if cams == 1 else "yolo11n-pose"
-        vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
-        stream_w, jpeg_q = 960, 78
+        gpu_low = (gpu_name or "").lower()
+        is_uhd_igpu = ("uhd" in gpu_low) or ("hd graphics" in gpu_low)
+        if is_uhd_igpu:
+            base_fps, base_inf, base_obj = 6.0, 480, 512
+            cap_w, cap_h, cap_fps = 1280, 720, 10.0
+            obj_model = "rfdetr-small" if cams == 1 else "yolo11n"
+            pose_model = "yolo11n-pose"
+            vlm_backend, vlm_on, vlm_int = "clip_fast", True, 3.5
+            stream_w, jpeg_q = 960, 78
+        else:
+            base_fps, base_inf, base_obj = 7.0, 640, (512 if cams == 1 else 640)
+            cap_w, cap_h, cap_fps = 1280, 720, 10.0
+            obj_model = "rfdetr-small" if cams == 1 else "yolo11s"
+            pose_model = "yolo11s-pose" if cams == 1 else "yolo11n-pose"
+            vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
+            stream_w, jpeg_q = 960, 78
     elif ram_gb >= 12.0 and cpu_cores >= 4:
         tier = "balanced"
         base_fps, base_inf, base_obj = 6.0, 640, 640
