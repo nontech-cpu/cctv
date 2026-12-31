@@ -113,6 +113,7 @@ from app.telegram_notifier import (
     resolve_telegram_config,
     send_telegram_message_sync,
 )
+from app.telegram_qa_bot import run_telegram_qa_loop
 from app.ws_manager import ws_manager
 
 
@@ -458,6 +459,7 @@ async def lifespan(_: FastAPI):
         db_up.close()
     summary_task = None
     wal_task = None
+    tg_qa_task = None
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         # One-time startup backfill of today's previous alerts to 1234828592
         def _run_startup_backfill() -> None:
@@ -481,13 +483,16 @@ async def lifespan(_: FastAPI):
         summary_task = asyncio.create_task(
             run_shift_summary_loop(lambda: ws_manager.camera_monitors)
         )
+        tg_qa_task = asyncio.create_task(
+            run_telegram_qa_loop(lambda: ws_manager.camera_monitors)
+        )
         wal_task = asyncio.create_task(_sqlite_wal_checkpoint_loop())
         asyncio.create_task(asyncio.to_thread(_run_startup_backfill))
     try:
         yield
     finally:
         _set_windows_stay_awake(False)
-        for task in (summary_task, wal_task):
+        for task in (summary_task, tg_qa_task, wal_task):
             if task is not None:
                 task.cancel()
                 try:
