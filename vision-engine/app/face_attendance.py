@@ -3800,12 +3800,20 @@ class FaceAttendanceMatcher:
                 traj.append((cx_t, foot_y_t, now, torso_y_t, b))
                 self._emp_trajectories[eid] = [p for p in traj if p[2] >= now - 8.0][-16:]
 
+        active_unlocked_boxes = [
+            bbox_map[tid]
+            for tid in active_tids
+            if tid in bbox_map
+            and (self._track_states.get(tid) is None or self._track_states[tid].locked_emp_id is None)
+        ]
+
         self._classify_departures(
             now=now,
             door_zones=door_zones,
             door_proximity_margin=door_proximity_margin,
             present_emp_ids=set(present_employees.keys()),
             active_tids=active_tids,
+            active_unlocked_boxes=active_unlocked_boxes,
         )
 
         return track_identities, list(present_employees.values())
@@ -3817,6 +3825,7 @@ class FaceAttendanceMatcher:
         door_proximity_margin: float,
         present_emp_ids: set[int],
         active_tids: Optional[set[int]] = None,
+        active_unlocked_boxes: Optional[list[tuple[float, float, float, float]]] = None,
     ) -> None:
         """Classify departed tracks using strict tail trajectory + forward velocity ray (no false Inner Door catch-all)."""
         entry_polys = [
@@ -3870,6 +3879,13 @@ class FaceAttendanceMatcher:
         margin = max(0.02, float(door_proximity_margin))
         # Corridor momentum ray (0.13 catches people occluded 1 step before M·MAIN DOOR without cross-room false hits!)
         ray_margin = min(0.14, max(margin, 0.13))
+
+        def _poly_cx(poly: list[list[float]]) -> float:
+            xs = [float(pt[0]) for pt in poly]
+            return 0.5 * (min(xs) + max(xs))
+
+        entry_cxs = [_poly_cx(p) for p in entry_polys]
+        inner_cxs = [_poly_cx(p) for p in inner_polys]
         for eid, traj in list(self._emp_trajectories.items()):
             if eid in present_emp_ids or not traj:
                 continue
@@ -3989,17 +4005,67 @@ class FaceAttendanceMatcher:
                     default=float("inf"),
                 )
             )
-            # Prefer INNER_DOOR on explicit ties or moving directly into inner door
+            # Directional Heading-Toward-Inner-Door Guard (fixes Parul seated under green MAIN DOOR walking LEFT to INNER DOOR!):
+            # When a track starts overlapping MAIN DOOR and moves horizontally toward INNER DOOR (away from MAIN DOOR center)
+            # or shoots a velocity ray straight into INNER DOOR, NEVER let stale static MAIN DOOR proximity stamp MAIN_EXIT!
+            heading_toward_inner = False
+            lateral_walk_away_from_entry = False
+            if len(tail) >= 2:
+                fx_h, lx_h = float(tail[0][0]), float(tail[-1][0])
+                if inner_polys and disp >= 0.04:
+                    d_inner_closer = (early_inner_d - d_inner_last) >= 0.02
+                    moved_to_inner_x = any(abs(lx_h - icx) < abs(fx_h - icx) - 0.03 for icx in inner_cxs)
+                    moved_away_from_entry_x = any(abs(lx_h - ecx) > abs(fx_h - ecx) + 0.02 for ecx in entry_cxs)
+                    if d_inner_closer and (
+                        d_inner_ray <= ray_margin or (moved_to_inner_x and moved_away_from_entry_x)
+                    ):
+                        heading_toward_inner = True
+                if early_entry_d <= margin and abs(lx_h - fx_h) >= 0.04 and d_entry_last > early_entry_d + 0.015:
+                    lateral_walk_away_from_entry = True
+
+            # Same-Seat Occupancy Guard: if employee started seated overlapping MAIN DOOR and an unlocked active track
+            # is STILL sitting right in their chair (track briefly reset to Visitor), NEVER stamp MAIN_EXIT!
+            chair_still_occupied = False
+            if (
+                early_entry_d <= margin
+                and active_unlocked_boxes
+                and len(tail[-1]) >= 5
+                and tail[-1][4] is not None
+            ):
+                last_eb = tail[-1][4]
+                last_ecx = 0.5 * (last_eb[0] + last_eb[2])
+                last_ecy = 0.5 * (last_eb[1] + last_eb[3])
+                for ub in active_unlocked_boxes:
+                    ucx = 0.5 * (ub[0] + ub[2])
+                    ucy = 0.5 * (ub[1] + ub[3])
+                    if _bbox_norm_iou(last_eb, ub) >= 0.35 or math.hypot(ucx - last_ecx, ucy - last_ecy) <= 0.08:
+                        chair_still_occupied = True
+                        break
+
+            # Prefer INNER_DOOR on explicit ties, heading toward inner door, or moving directly into inner door
             if moved_into_inner and d_inner_static <= inner_margin and d_inner_static <= d_entry_static + 0.02:
                 self._inner_room_emps.add(eid)
                 self._departed_main_door_emps.discard(eid)
-            elif moved_into_entry and d_entry_static <= margin:
+            elif heading_toward_inner:
+                self._inner_room_emps.add(eid)
+                self._departed_main_door_emps.discard(eid)
+            elif (
+                moved_into_entry
+                and d_entry_static <= margin
+                and (not chair_still_occupied)
+                and (not lateral_walk_away_from_entry)
+            ):
                 self._departed_main_door_emps.add(eid)
                 self._inner_room_emps.discard(eid)
             elif disp >= 0.05 and d_inner_ray <= ray_margin and d_inner_ray <= d_entry_ray:
                 self._inner_room_emps.add(eid)
                 self._departed_main_door_emps.discard(eid)
-            elif disp >= 0.05 and d_entry_ray <= ray_margin and (d_entry_ray < early_entry_d - 0.03):
+            elif (
+                disp >= 0.05
+                and d_entry_ray <= ray_margin
+                and (d_entry_ray < early_entry_d - 0.03)
+                and (not chair_still_occupied)
+            ):
                 self._departed_main_door_emps.add(eid)
                 self._inner_room_emps.discard(eid)
             else:
@@ -4039,6 +4105,58 @@ class FaceAttendanceMatcher:
                 continue
             ud_entry = min((_sample_door_distance(utail[-1], p) for p in entry_polys), default=float("inf"))
             ud_inner = min((_sample_door_distance(utail[-1], p) for p in inner_polys), default=float("inf"))
+
+            # Physical INNER_DOOR Crossing Correlator for Unlocked Tracks:
+            # If an unlocked fragment (e.g. Parul after mid-walk occlusion behind Sunil) physically enters
+            # pink INNER_DOOR and vanishes, attribute to recently vanished employee (<=25s) AND clear any stale MAIN_EXIT!
+            if inner_polys and ud_inner <= (margin + 0.04) and ud_inner < ud_entry:
+                self._processed_unlocked_exit_tids.add(utid)
+                inner_vanished_cands: list[tuple[Optional[float], int]] = []
+                for cand_eid, ctraj in self._emp_trajectories.items():
+                    if (
+                        cand_eid in present_emp_ids
+                        or cand_eid in self._inner_room_emps
+                        or not ctraj
+                    ):
+                        continue
+                    if ust.face_vetoed_emps.get(cand_eid, 0) >= 2:
+                        continue
+                    vanish_age = now - float(ctraj[-1][2])
+                    if 0.0 <= vanish_age <= 25.0:
+                        prof_c = self._profiles.get(cand_eid)
+                        sim_c: Optional[float] = None
+                        if prof_c is not None and prof_c.body_embeddings and ust.last_body_vecs:
+                            sim_c = self._score_body_gallery_multi(ust.last_body_vecs, prof_c.body_embeddings)
+                        inner_vanished_cands.append((sim_c, cand_eid))
+                if len(inner_vanished_cands) == 1:
+                    sim_only, eid_only = inner_vanished_cands[0]
+                    if sim_only is None or sim_only >= 0.40:
+                        self._inner_room_emps.add(eid_only)
+                        self._departed_main_door_emps.discard(eid_only)
+                        self._emp_trajectories.pop(eid_only, None)
+                        logger.info(
+                            "Physical Inner-Door Crossing Correlator: attributed unlocked entry #%d -> employee_id=%d (osnet=%s)",
+                            utid,
+                            eid_only,
+                            f"{sim_only:.3f}" if sim_only is not None else "n/a",
+                        )
+                elif len(inner_vanished_cands) >= 2:
+                    scored_ic = [(s, eid_i) for s, eid_i in inner_vanished_cands if s is not None]
+                    scored_ic.sort(key=lambda x: x[0], reverse=True)
+                    if len(scored_ic) >= 2 and scored_ic[0][0] >= 0.50 and (scored_ic[0][0] - scored_ic[1][0]) >= 0.05:
+                        best_eid = scored_ic[0][1]
+                        self._inner_room_emps.add(best_eid)
+                        self._departed_main_door_emps.discard(best_eid)
+                        self._emp_trajectories.pop(best_eid, None)
+                        logger.info(
+                            "Physical Inner-Door Crossing Correlator (multi): attributed unlocked entry #%d -> employee_id=%d (osnet=%.3f vs %.3f)",
+                            utid,
+                            best_eid,
+                            scored_ic[0][0],
+                            scored_ic[1][0],
+                        )
+                continue
+
             if ud_entry > margin or ud_inner <= ud_entry + 0.02:
                 continue
 

@@ -2759,3 +2759,105 @@ def test_foreground_depth_unblock_and_restart_safe_seat_continuity(tmp_path):
         body_reid_threshold=0.68,
     )
     assert ids_fg.get(159, {}).get("name") == "Meethanshu", f"Foreground Meethanshu blocked by rear overlap: {ids_fg}"
+
+
+def test_parul_seated_under_main_door_walking_left_to_inner_door_never_fires_main_exit(tmp_path):
+    """Parul seated overlapping green MAIN DOOR walking LEFT to pink INNER DOOR (mid-walk occlusion, unlocked fragment, or chair reset) MUST NEVER fire MAIN_EXIT, while real Main-Door exit still works."""
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _TrackIdentityState
+
+    rng = np.random.default_rng(940)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_parul = _unit(rng.standard_normal(512))
+    v_sunil = _unit(rng.standard_normal(512))
+    b_parul = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_sunil = _unit(rng.standard_normal(BODY_REID_DIM))
+
+    # Real office polygon geometry from live CP Plus screenshot:
+    # pink INNER DOOR on left (0.04..0.16, 0.03..0.60), green MAIN DOOR top-center (0.39..0.53, 0.03..0.36)
+    door_zones = [
+        {"zone_type": "inner_door", "points": [[0.04, 0.03], [0.16, 0.03], [0.16, 0.60], [0.04, 0.60]]},
+        {"zone_type": "entry_exit", "points": [[0.39, 0.03], [0.53, 0.03], [0.53, 0.36], [0.39, 0.36]]},
+    ]
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+
+    class _NoDet940:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    def _make_matcher():
+        m = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+        m.reload_employees(
+            [
+                {"id": 901, "name": "Parul", "role": "employee", "active": True, "face_embeddings": [v_parul.tolist()]},
+                {"id": 902, "name": "Sunil", "role": "employee", "active": True, "face_embeddings": [v_sunil.tolist()]},
+            ]
+        )
+        m._face_verified_today.update({901, 902})
+        m._profiles[901].body_embeddings = [b_parul]
+        m._profiles[902].body_embeddings = [b_sunil]
+        m._detector = _NoDet940()
+        m._roi_detector = m._detector
+        m._recognizer = object()
+        m._reid_init_attempted = True
+        return m
+
+    # Scenario A: Parul sits under green MAIN DOOR (0.37..0.48, 0.28..0.52), stands up, walks LEFT toward pink INNER DOOR,
+    # and drops behind Sunil while still within 0.08 of MAIN DOOR's left edge -> MUST be INNER_DOOR, NEVER MAIN_EXIT!
+    m_a = _make_matcher()
+    m_a._track_states[1] = _TrackIdentityState(
+        locked_emp_id=901, locked_name="Parul", locked_role="employee", locked_conf=0.90,
+        strong_face_verified=True, last_verified_at=10.0, last_seen_at=10.0,
+    )
+    m_a.identify_tracks(raw_frame_bgr=frame, tracked_norms=[(1, (0.37, 0.28, 0.48, 0.52))], now=10.0, enable_body_reid=False, door_zones=door_zones)
+    m_a.identify_tracks(raw_frame_bgr=frame, tracked_norms=[(1, (0.30, 0.22, 0.40, 0.50))], now=10.6, enable_body_reid=False, door_zones=door_zones)
+    m_a.update_departures_when_empty(now=11.4, door_zones=door_zones)
+    _, dep_a, inner_a = m_a.get_departure_summary()
+    assert 901 in inner_a and 901 not in dep_a, f"Scenario A: Parul walking left toward INNER DOOR falsely fired MAIN_EXIT! inner={inner_a}, dep={dep_a}"
+
+    # Scenario B: Parul drops near her desk (even if momentarily put in MAIN_EXIT), then unlocked fragment #77 walks into pink INNER DOOR
+    # -> Physical INNER_DOOR Crossing Correlator MUST move Parul to INNER_DOOR and clear MAIN_EXIT permanently across next frames!
+    m_b = _make_matcher()
+    m_b._track_states[1] = _TrackIdentityState(
+        locked_emp_id=901, locked_name="Parul", locked_role="employee", locked_conf=0.90,
+        strong_face_verified=True, last_verified_at=20.0, last_seen_at=20.0,
+    )
+    m_b.identify_tracks(raw_frame_bgr=frame, tracked_norms=[(1, (0.39, 0.28, 0.50, 0.52))], now=20.0, enable_body_reid=False, door_zones=door_zones)
+    m_b.identify_tracks(raw_frame_bgr=frame, tracked_norms=[(1, (0.39, 0.20, 0.50, 0.50))], now=20.5, enable_body_reid=False, door_zones=door_zones)
+    # Unlocked fragment #77 walks into pink INNER DOOR (0.04..0.16)
+    m_b._track_states[77] = _TrackIdentityState(first_seen_at=21.0, last_seen_at=21.0, last_body_vecs=[b_parul])
+    m_b.identify_tracks(raw_frame_bgr=frame, tracked_norms=[(77, (0.20, 0.20, 0.30, 0.52))], now=21.0, enable_body_reid=False, door_zones=door_zones)
+    m_b.identify_tracks(raw_frame_bgr=frame, tracked_norms=[(77, (0.06, 0.16, 0.16, 0.52))], now=21.6, enable_body_reid=False, door_zones=door_zones)
+    m_b.update_departures_when_empty(now=22.4, door_zones=door_zones)
+    # Run another empty tick to verify stale trajectory NEVER flips Parul back to MAIN_EXIT!
+    m_b.update_departures_when_empty(now=23.2, door_zones=door_zones)
+    _, dep_b, inner_b = m_b.get_departure_summary()
+    assert 901 in inner_b and 901 not in dep_b, f"Scenario B: Unlocked INNER_DOOR fragment failed to override MAIN_EXIT! inner={inner_b}, dep={dep_b}"
+
+    # Scenario C: Parul shifts in chair under MAIN DOOR and track resets to unlocked Visitor #88 in EXACT same chair -> NO MAIN_EXIT!
+    m_c = _make_matcher()
+    m_c._track_states[1] = _TrackIdentityState(
+        locked_emp_id=901, locked_name="Parul", locked_role="employee", locked_conf=0.90,
+        strong_face_verified=True, last_verified_at=30.0, last_seen_at=30.0,
+    )
+    m_c.identify_tracks(raw_frame_bgr=frame, tracked_norms=[(1, (0.38, 0.29, 0.49, 0.52))], now=30.0, enable_body_reid=False, door_zones=door_zones)
+    m_c.identify_tracks(raw_frame_bgr=frame, tracked_norms=[(1, (0.38, 0.23, 0.49, 0.52))], now=30.5, enable_body_reid=False, door_zones=door_zones)
+    # Parul track #1 resets to unlocked #88 still seated in the exact same chair!
+    m_c.identify_tracks(raw_frame_bgr=frame, tracked_norms=[(88, (0.38, 0.25, 0.49, 0.52))], now=31.2, enable_body_reid=False, door_zones=door_zones)
+    _, dep_c, _ = m_c.get_departure_summary()
+    assert 901 not in dep_c, f"Scenario C: Same-chair unlocked reset under MAIN DOOR falsely fired MAIN_EXIT! dep={dep_c}"
+
+    # Scenario D: Parul ACTUALLY stands up and steps UP/BACK out green MAIN DOOR -> MUST still fire MAIN_EXIT!
+    m_d = _make_matcher()
+    m_d._track_states[1] = _TrackIdentityState(
+        locked_emp_id=901, locked_name="Parul", locked_role="employee", locked_conf=0.90,
+        strong_face_verified=True, last_verified_at=40.0, last_seen_at=40.0,
+    )
+    m_d.identify_tracks(raw_frame_bgr=frame, tracked_norms=[(1, (0.39, 0.28, 0.50, 0.52))], now=40.0, enable_body_reid=False, door_zones=door_zones)
+    m_d.identify_tracks(raw_frame_bgr=frame, tracked_norms=[(1, (0.41, 0.12, 0.52, 0.46))], now=40.8, enable_body_reid=False, door_zones=door_zones)
+    m_d.update_departures_when_empty(now=41.6, door_zones=door_zones)
+    _, dep_d, inner_d = m_d.get_departure_summary()
+    assert 901 in dep_d and 901 not in inner_d, f"Scenario D: Real MAIN_DOOR exit for Parul failed! dep={dep_d}, inner={inner_d}"

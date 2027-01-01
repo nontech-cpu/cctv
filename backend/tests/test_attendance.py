@@ -723,7 +723,7 @@ def test_door_aware_main_exit_vs_inner_door_and_clothes_clutter_alert():
         db.refresh(log2)
         assert log2.is_currently_present is True
 
-        # Once Sunil actually leaves via Main Exit Door, clocks OUT after grace
+        # Once Sunil actually leaves via Main Exit Door, stamps actual exit time & clocks OUT after 15s grace
         t_exit = t_3h + timedelta(minutes=2)
         process_attendance_observations(
             db,
@@ -732,6 +732,16 @@ def test_door_aware_main_exit_vs_inner_door_and_clothes_clutter_alert():
             settings,
             now=t_exit,
             local_now_override=lt_3h + timedelta(minutes=2),
+            exit_gate_configured=True,
+            departed_via_main_door_emp_ids=[e2.id],
+        )
+        process_attendance_observations(
+            db,
+            cam.id,
+            [],
+            settings,
+            now=t_exit + timedelta(seconds=16),
+            local_now_override=lt_3h + timedelta(minutes=2, seconds=16),
             exit_gate_configured=True,
             departed_via_main_door_emp_ids=[e2.id],
         )
@@ -1067,5 +1077,85 @@ def test_dual_path_exit_safety_net_retroactive_main_door_and_return_alert():
         assert len(ret_alerts) == 1
         assert ret_alerts[0].event_type == "EMPLOYEE_RETURNED"
         assert "Parul" in ret_alerts[0].message
+    finally:
+        db.close()
+
+
+def test_retroactive_inner_door_override_cancels_pending_main_exit_before_alert():
+    """If Parul is transiently paused as MAIN_EXIT and INNER_DOOR confirmation arrives before alert dispatch, cancel MAIN_EXIT and send zero Telegram exit."""
+    from app.models import Zone
+    from app.shift_summary_scheduler import dispatch_due_main_door_away_alerts
+
+    db = SessionLocal()
+    try:
+        db.query(AttendanceLog).delete()
+        db.query(Employee).delete()
+        db.query(Zone).delete()
+        db.query(Camera).delete()
+        db.commit()
+
+        cam = Camera(name="Office Cam Override", source="0", location="Main", enabled=True)
+        db.add(cam)
+        db.commit()
+        db.refresh(cam)
+
+        settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+        if settings is None:
+            settings = SystemSettings(id=1)
+            db.add(settings)
+        settings.attendance_enabled = True
+        settings.attendance_exit_grace_seconds = 45.0
+        settings.main_door_away_alert_minutes = 1.0
+        settings.inner_room_grace_seconds = 0.0
+
+        emp_parul = Employee(name="Parul", role="employee", shift_start_time="10:00", shift_end_time="19:00", notify_owner_on_arrival=True, active=True)
+        db.add(emp_parul)
+        db.add_all([
+            Zone(camera_id=cam.id, name="Main Door", zone_type="entry_exit", points_json='[[0.39,0.03],[0.53,0.03],[0.53,0.36],[0.39,0.36]]'),
+            Zone(camera_id=cam.id, name="Inner Door", zone_type="inner_door", points_json='[[0.04,0.03],[0.16,0.03],[0.16,0.60],[0.04,0.60]]'),
+        ])
+        db.commit()
+        db.refresh(emp_parul)
+
+        local_tz = datetime.now().astimezone().tzinfo
+
+        def _t(hh: int, mm: int, ss: int = 0):
+            lt = datetime(2027, 1, 1, hh, mm, ss, tzinfo=local_tz)
+            return lt.astimezone(timezone.utc).replace(tzinfo=None), lt
+
+        # 13:40:00 — Parul present at desk
+        t0, lt0 = _t(13, 40, 0)
+        process_attendance_observations(
+            db, cam.id,
+            [AttendanceObservation(employee_id=emp_parul.id, track_id=2, confidence=0.92)],
+            settings, now=t0, local_now_override=lt0, exit_gate_configured=True,
+        )
+
+        # 13:40:20 (+20s) — Transient false MAIN_EXIT pauses session before 60s alert fires
+        t1, lt1 = _t(13, 40, 20)
+        process_attendance_observations(
+            db, cam.id, [], settings,
+            now=t1, local_now_override=lt1, exit_gate_configured=True,
+            departed_via_main_door_emp_ids=[emp_parul.id],
+        )
+        log_mid = db.query(AttendanceLog).filter(AttendanceLog.employee_id == emp_parul.id).first()
+        assert log_mid.is_currently_present is False and log_mid.last_departure_route == "MAIN_EXIT"
+
+        # 13:40:25 (+25s) — Vision Engine confirms Parul entered INNER_DOOR -> MUST cancel MAIN_EXIT and restore Present!
+        t2, lt2 = _t(13, 40, 25)
+        process_attendance_observations(
+            db, cam.id, [], settings,
+            now=t2, local_now_override=lt2, exit_gate_configured=True,
+            inner_room_emp_ids=[emp_parul.id],
+        )
+        db.refresh(log_mid)
+        assert log_mid.last_departure_route == "INNER_DOOR"
+        assert log_mid.is_currently_present is True
+        assert log_mid.exit_at is None
+
+        # 13:45:00 (+5m later) — ZERO false Telegram "Parul has left via Main Door" alert!
+        t3, lt3 = _t(13, 45, 0)
+        alerts = dispatch_due_main_door_away_alerts(db, now_utc=t3, local_now_override=lt3, send_telegram=False, camera_monitors={})
+        assert alerts == [], f"False Main Door exit fired after INNER_DOOR override: {alerts}"
     finally:
         db.close()

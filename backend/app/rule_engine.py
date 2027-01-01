@@ -952,6 +952,44 @@ def process_attendance_observations(
                 prow.updated_at = now
                 changed = True
 
+    # Retroactive INNER_DOOR Override: if Vision Engine confirmed an employee entered INNER_DOOR
+    # (e.g. via Physical Inner-Door Crossing Correlator after a mid-walk drop near Main Door),
+    # immediately cancel any pending un-alerted MAIN_EXIT and keep them Present (zero false Telegram exit!).
+    if effective_exit_gate and inner_door_set:
+        inner_override_rows = (
+            db.query(AttendanceLog)
+            .filter(
+                AttendanceLog.date_str == date_str,
+                AttendanceLog.camera_id == camera_id,
+                AttendanceLog.exit_alert_sent.is_(False),
+                AttendanceLog.employee_id.in_(list(inner_door_set)),
+            )
+            .all()
+        )
+        for irow in inner_override_rows:
+            if irow.employee_id in seen_emp_ids or irow.employee_id in main_door_set:
+                continue
+            if irow.last_departure_route != "INNER_DOOR" or not irow.is_currently_present:
+                irow.last_departure_route = "INNER_DOOR"
+                if not irow.is_currently_present:
+                    irow.is_currently_present = True
+                    irow.exit_at = None
+                    irow.active_session_start = now
+                    db.add(
+                        AttendanceSession(
+                            attendance_log_id=irow.id,
+                            employee_id=irow.employee_id,
+                            date_str=irow.date_str,
+                            camera_id=irow.camera_id,
+                            in_at=now,
+                            out_at=None,
+                            duration_seconds=0.0,
+                            status="ACTIVE",
+                        )
+                    )
+                irow.updated_at = now
+                changed = True
+
     if created_alerts or changed or seen_emp_ids:
         db.commit()
         for alert in created_alerts:
