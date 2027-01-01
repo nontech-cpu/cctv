@@ -7,6 +7,7 @@ from datetime import datetime
 import logging
 import math
 import threading
+import time
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
@@ -1189,6 +1190,8 @@ class FaceAttendanceMatcher:
         self._employee_anchors: dict[
             int, tuple[float, float, tuple[float, float, float, float], float, float]
         ] = {}
+        self._persisted_seat_memory: dict[int, tuple[tuple[float, float, float, float], float]] = {}
+        self._seat_persist_last_ts: dict[int, float] = {}
         self._anchor_empty_since: dict[int, float] = {}
         self._negative_torso_sigs: list[np.ndarray] = []
         self._negative_body_embs: list[np.ndarray] = []
@@ -1304,6 +1307,14 @@ class FaceAttendanceMatcher:
 
             if preserved_session or preserved_bodies:
                 self._face_verified_today.add(emp_id)
+
+            raw_seat = item.get("last_seat_bbox") or []
+            raw_seat_ts = float(item.get("last_seat_ts") or 0.0)
+            if isinstance(raw_seat, (list, tuple)) and len(raw_seat) == 4 and raw_seat_ts > 0.0:
+                self._persisted_seat_memory[emp_id] = (
+                    (float(raw_seat[0]), float(raw_seat[1]), float(raw_seat[2]), float(raw_seat[3])),
+                    raw_seat_ts,
+                )
 
             all_vecs = (
                 np.vstack([base_stacked, np.stack(preserved_session, axis=0)])
@@ -1545,6 +1556,8 @@ class FaceAttendanceMatcher:
         with self._lock:
             self._cache_date_str = today_str
             self._employee_anchors.clear()
+            self._persisted_seat_memory.clear()
+            self._seat_persist_last_ts.clear()
             self._anchor_empty_since.clear()
             self._negative_torso_sigs.clear()
             self._negative_body_embs.clear()
@@ -1561,17 +1574,22 @@ class FaceAttendanceMatcher:
                 prof.centroid = _normalize_vec(prof.base_embeddings.mean(axis=0))
 
     def export_daily_cache(self, emp_id: int) -> Optional[dict[str, Any]]:
-        """Serialize today-only learned face, torso & 360 body embeddings for an employee."""
+        """Serialize today-only learned face, torso, 360 body embeddings & last seat for an employee."""
         with self._lock:
             prof = self._profiles.get(emp_id)
             if prof is None:
                 return None
+            seat_rec = self._persisted_seat_memory.get(emp_id)
+            seat_box = [round(float(x), 4) for x in seat_rec[0]] if seat_rec is not None else []
+            seat_ts = round(float(seat_rec[1]), 1) if seat_rec is not None else 0.0
             return {
                 "employee_id": emp_id,
                 "date_str": self._cache_date_str,
                 "daily_face_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.session_embeddings[-10:]],
                 "daily_torso_signatures": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.torso_signatures[-6:]],
                 "daily_body_embeddings": [[round(float(v), 5) for v in vec.tolist()] for vec in prof.body_embeddings[-24:]],
+                "last_seat_bbox": seat_box,
+                "last_seat_ts": seat_ts,
             }
 
     def pop_dirty_daily_caches(self) -> list[dict[str, Any]]:
@@ -1908,6 +1926,7 @@ class FaceAttendanceMatcher:
             if tb is not None
         }
         overlapping_tids: set[int] = set()
+        occluded_by_fg_tids: set[int] = set()
         torso_overlapping_tids: set[int] = set()
         reid_blocked_tids: set[int] = set()
         for idx_a, (tid_a, box_a) in enumerate(tracked_norms):
@@ -1942,8 +1961,17 @@ class FaceAttendanceMatcher:
                 )
                 a_is_side_clean = (tid_a in side_profile_tids or (st_a_ov is not None and st_a_ov.is_steep_side_face)) and (ov_iou < 0.28 and torso_ov < 0.12)
                 b_is_side_clean = (tid_b in side_profile_tids or (st_b_ov is not None and st_b_ov.is_steep_side_face)) and (ov_iou < 0.28 and torso_ov < 0.12)
-                a_fg_back = a_is_no_face and (box_a[3] > box_b[3] + 0.035)
-                b_fg_back = b_is_no_face and (box_b[3] > box_a[3] + 0.035)
+                # Foreground Depth-Priority Rule (camera perspective): a person clearly closer to the camera
+                # (lower y2 by >=0.05 AND lower top y1 by >=0.02) is NEVER occluded by a coworker behind them!
+                a_clear_fg = (box_a[3] > box_b[3] + 0.05) and (box_a[1] > box_b[1] + 0.02)
+                b_clear_fg = (box_b[3] > box_a[3] + 0.05) and (box_b[1] > box_a[1] + 0.02)
+                if ov_iou >= 0.05:
+                    if not a_clear_fg:
+                        occluded_by_fg_tids.add(tid_a)
+                    if not b_clear_fg:
+                        occluded_by_fg_tids.add(tid_b)
+                a_fg_back = a_clear_fg or (a_is_no_face and (box_a[3] > box_b[3] + 0.035))
+                b_fg_back = b_clear_fg or (b_is_no_face and (box_b[3] > box_a[3] + 0.035))
                 # Horizontal side-by-side non-overlapping slice check (e.g. Mitali standing right of seated Pari):
                 # if >=48% of a person's width sits cleanly outside the neighbor (width >= 0.08), we can extract
                 # pure OSNet from that unoccluded side slice without mixing the neighbor's jacket!
@@ -1965,14 +1993,28 @@ class FaceAttendanceMatcher:
                         reid_blocked_tids.add(tid_a)
                     if not b_fg_back and not b_is_side_clean and not b_horiz_slice_ok and (not b_is_no_face or ov_iou >= 0.34 or torso_ov >= 0.18):
                         reid_blocked_tids.add(tid_b)
+        clear_foreground_tids: set[int] = overlapping_tids - occluded_by_fg_tids
         track_to_face_ctx: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
+
+        entry_polys_all = [
+            dz.get("points", [])
+            for dz in (door_zones or [])
+            if dz.get("zone_type") == "entry_exit" and len(dz.get("points") or []) >= 3
+        ]
+        main_door_tids: set[int] = set()
+        if entry_polys_all:
+            md_margin = max(0.02, float(door_proximity_margin)) + 0.06
+            for tid_md, b_md in tracked_norms:
+                sm_md = ((b_md[0] + b_md[2]) * 0.5, b_md[3], now, b_md[1] + 0.32 * max(0.02, b_md[3] - b_md[1]), b_md)
+                if min((_sample_box_door_distance(sm_md, ep) for ep in entry_polys_all), default=float("inf")) <= md_margin:
+                    main_door_tids.add(tid_md)
 
         inner_polys_all = [
             dz.get("points", [])
             for dz in (door_zones or [])
             if dz.get("zone_type") == "inner_door" and len(dz.get("points") or []) >= 3
         ]
-        inner_emerge_margin = max(0.02, float(door_proximity_margin)) + 0.12
+        inner_emerge_margin = max(0.02, float(door_proximity_margin)) + 0.02
 
         for tid, bbox_norm in tracked_norms:
             active_tids.add(tid)
@@ -2225,13 +2267,17 @@ class FaceAttendanceMatcher:
                     else 0.0
                 )
                 st_roi.prev_anchor_xy = (cur_ax, cur_ay)
+                is_main_door_boost = (st_roi.locked_emp_id is None) and (tid in main_door_tids)
                 stationary_retry = bool(
-                    st_roi.locked_emp_id is None
-                    and (now - st_roi.first_seen_at) >= 1.5
-                    and moved_dist < 0.03
-                    and (now - st_roi.last_hires_head_retry_at) >= 2.0
+                    is_main_door_boost
+                    or (
+                        st_roi.locked_emp_id is None
+                        and (now - st_roi.first_seen_at) >= 1.5
+                        and moved_dist < 0.03
+                        and (now - st_roi.last_hires_head_retry_at) >= 2.0
+                    )
                 )
-                if stationary_retry:
+                if stationary_retry and not is_main_door_boost:
                     st_roi.last_hires_head_retry_at = now
                 pad_x_n = 0.08 * bw_n
                 x0 = max(0, int(math.floor((nx1 - pad_x_n) * rw)))
@@ -3022,7 +3068,8 @@ class FaceAttendanceMatcher:
                 )
                 if tid in overlapping_tids and not is_bio_face_ok:
                     continue
-                sample_cd = 0.35 if (tid in back_turned_tids or tid in doorway_cropped_tids) else 0.70
+                is_walkin_learn = is_bio_face_ok and (now - st.first_seen_at) <= 12.0
+                sample_cd = 0.25 if is_walkin_learn else (0.35 if (tid in back_turned_tids or tid in doorway_cropped_tids) else 0.70)
                 if (now - st.last_body_sample_at) < sample_cd:
                     continue
                 st.last_body_sample_at = now
@@ -3281,7 +3328,9 @@ class FaceAttendanceMatcher:
                             and st.face_vetoed_emps.get(cand_eid_cm, 0) < 2
                             and (tid not in reid_blocked_tids or spawned_at_inner_door)
                         ):
-                            if tid in overlapping_tids and tid in torso_boxes and tid not in torso_overlapping_tids:
+                            if tid in clear_foreground_tids:
+                                cm_bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
+                            elif tid in overlapping_tids and tid in torso_boxes and tid not in torso_overlapping_tids:
                                 cm_bvecs = self._body_reid.extract_dual(raw_frame_bgr, torso_boxes[tid], kps_norm=None)
                             elif tid in overlapping_tids or tid in reid_blocked_tids:
                                 h_sl_cm = _unoccluded_horizontal_slice(tid, bbox_norm)
@@ -3344,7 +3393,10 @@ class FaceAttendanceMatcher:
                     ):
                         st.id_reason = "partial pose"
                         continue
-                    if tid in overlapping_tids and tid in torso_boxes and tid not in torso_overlapping_tids:
+                    if tid in clear_foreground_tids:
+                        bvecs = self._body_reid.extract_dual(raw_frame_bgr, bbox_norm, kps_norm=kps_map.get(tid))
+                        track_tsig_reid = _extract_bbox_clothing_sig(raw_frame_bgr, bbox_norm, kps_map.get(tid))
+                    elif tid in overlapping_tids and tid in torso_boxes and tid not in torso_overlapping_tids:
                         bvecs = self._body_reid.extract_dual(raw_frame_bgr, torso_boxes[tid], kps_norm=None)
                         track_tsig_reid = _extract_bbox_clothing_sig(raw_frame_bgr, bbox_norm, kps_map.get(tid))
                     elif tid in overlapping_tids or tid in reid_blocked_tids:
@@ -3436,6 +3488,28 @@ class FaceAttendanceMatcher:
                         and (best_b_prof.employee_id in self._inner_room_emps)
                         and (not st.had_face_mismatch)
                     )
+                    # Restart-Safe Seat + Clothing Continuity: if server just restarted (<=6m ago) and an unlocked
+                    # person sits in the exact chair where best_b_prof was verified today wearing matching clothes,
+                    # restore their name cleanly without requiring them to look up at the corner camera!
+                    seat_mem_rec = self._persisted_seat_memory.get(best_b_prof.employee_id)
+                    seat_continuity_prior = False
+                    if (
+                        seat_mem_rec is not None
+                        and (not st.had_face_mismatch)
+                        and st.face_mismatch_count == 0
+                        and best_b_prof.employee_id not in active_locked_emps
+                        and best_b_prof.employee_id not in self._departed_main_door_emps
+                    ):
+                        s_box, s_ts = seat_mem_rec
+                        wall_now = time.time()
+                        if 0.0 <= (wall_now - s_ts) <= 360.0:
+                            s_iou = _bbox_norm_iou(bbox_norm, s_box)
+                            s_dist = math.hypot(
+                                (bbox_norm[0] + bbox_norm[2]) * 0.5 - (s_box[0] + s_box[2]) * 0.5,
+                                (bbox_norm[1] + bbox_norm[3]) * 0.5 - (s_box[1] + s_box[3]) * 0.5,
+                            )
+                            if s_iou >= 0.25 or s_dist <= 0.12:
+                                seat_continuity_prior = True
                     if inner_room_prior:
                         inner_solo = len(self._inner_room_emps) == 1
                         effective_reid_th = 0.52 if inner_solo else 0.56
@@ -3454,6 +3528,12 @@ class FaceAttendanceMatcher:
                                 effective_reid_th = 0.44
                         else:
                             torso_ok = best_b >= (0.52 if inner_solo else 0.58)
+                    elif seat_continuity_prior:
+                        effective_reid_th = 0.56 if best_hsv >= 0.48 else 0.64
+                        effective_reid_margin = 0.06
+                        margin_ok = single_gallery or (best_fused - second_fused) >= effective_reid_margin
+                        neg_ok = (not self._negative_body_embs) or ((best_b - neg_b) >= effective_reid_margin)
+                        torso_ok = (best_hsv >= 0.48) if best_hsv >= 0.0 else (best_b >= 0.64)
                     elif in_room_reloc_prior:
                         # Cross-room seat move (e.g. Mitali walks from right desk to left chair in 90° side profile)
                         effective_reid_th = 0.58 if best_hsv >= 0.52 else 0.64
@@ -3499,7 +3579,7 @@ class FaceAttendanceMatcher:
                             torso_ok = True
 
                     if best_b >= effective_reid_th and margin_ok and neg_ok and torso_ok:
-                        reid_proposals.append((best_b, tid, best_b_prof, neg_b, (inner_room_prior or in_room_reloc_prior), is_fast_walker, best_hsv))
+                        reid_proposals.append((best_b, tid, best_b_prof, neg_b, (inner_room_prior or in_room_reloc_prior or seat_continuity_prior), is_fast_walker, best_hsv))
                     else:
                         st.body_reid_emp_id = None
                         st.body_reid_hits = 0
@@ -3644,6 +3724,13 @@ class FaceAttendanceMatcher:
                         now,
                         st.locked_conf,
                     )
+                if st.strong_face_verified or st.face_verify_hits >= 1 or st.locked_by_body_reid:
+                    wall_now_s = time.time()
+                    prev_p_ts = self._seat_persist_last_ts.get(st.locked_emp_id, 0.0)
+                    self._persisted_seat_memory[st.locked_emp_id] = (bbox_norm, wall_now_s)
+                    if (wall_now_s - prev_p_ts) >= 45.0:
+                        self._seat_persist_last_ts[st.locked_emp_id] = wall_now_s
+                        self._dirty_cache_emp_ids.add(st.locked_emp_id)
                 track_identities[tid] = {
                     "employee_id": st.locked_emp_id,
                     "name": st.locked_name,
@@ -3965,28 +4052,28 @@ class FaceAttendanceMatcher:
                 ust.emerged_from_inner_door
                 or (
                     inner_polys
-                    and min((_sample_door_distance(utail[0], p) for p in inner_polys), default=float("inf")) <= (margin + 0.14)
+                    and min((_sample_door_distance(utail[0], p) for p in inner_polys), default=float("inf")) <= (margin + 0.04)
                 )
             )
             if originated_from_inner and self._inner_room_emps:
-                inner_exit_cands: list[tuple[float, float, float, int]] = []
+                inner_exit_cands: list[tuple[float, Optional[float], Optional[float], int]] = []
                 for cand_eid in sorted(self._inner_room_emps):
                     if cand_eid in present_emp_ids or cand_eid in self._departed_main_door_emps:
                         continue
                     if ust.face_vetoed_emps.get(cand_eid, 0) >= 2:
                         continue
                     prof_c = self._profiles.get(cand_eid)
-                    osnet_c = -1.0
-                    hsv_c = -1.0
+                    osnet_c: Optional[float] = None
+                    hsv_c: Optional[float] = None
                     if prof_c is not None and prof_c.body_embeddings and ust.last_body_vecs:
                         osnet_c = self._score_body_gallery_multi(ust.last_body_vecs, prof_c.body_embeddings)
                     if prof_c is not None and prof_c.torso_signatures and ust.last_torso_sig is not None:
                         hsv_c = float(np.max(np.stack(prof_c.torso_signatures, axis=0) @ ust.last_torso_sig))
-                    if osnet_c >= 0.0 and hsv_c >= 0.0:
+                    if osnet_c is not None and hsv_c is not None:
                         fused_c = 0.75 * osnet_c + 0.25 * hsv_c
-                    elif osnet_c >= 0.0:
+                    elif osnet_c is not None:
                         fused_c = osnet_c
-                    elif hsv_c >= 0.0:
+                    elif hsv_c is not None:
                         fused_c = hsv_c
                     else:
                         fused_c = -1.0
@@ -3994,16 +4081,16 @@ class FaceAttendanceMatcher:
 
                 if len(inner_exit_cands) == 1:
                     fused_only, osnet_only, hsv_only, eid_only = inner_exit_cands[0]
-                    strong_contradiction = (osnet_only >= 0.0 and osnet_only < 0.35) and (hsv_only >= 0.0 and hsv_only < 0.30)
+                    strong_contradiction = (osnet_only is not None and osnet_only < 0.35) and (hsv_only is None or hsv_only < 0.30)
                     if not strong_contradiction:
                         self._departed_main_door_emps.add(eid_only)
                         self._inner_room_emps.discard(eid_only)
                         logger.info(
-                            "Inner-Room->Main-Door Correlator (solo): attributed fast exit #%d -> employee_id=%d (osnet=%.3f, hsv=%.3f)",
+                            "Inner-Room->Main-Door Correlator (solo): attributed fast exit #%d -> employee_id=%d (osnet=%s, hsv=%s)",
                             utid,
                             eid_only,
-                            osnet_only,
-                            hsv_only,
+                            f"{osnet_only:.3f}" if osnet_only is not None else "n/a",
+                            f"{hsv_only:.3f}" if hsv_only is not None else "n/a",
                         )
                         continue
                 elif len(inner_exit_cands) >= 2:

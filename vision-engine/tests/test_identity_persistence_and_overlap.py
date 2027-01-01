@@ -2669,3 +2669,93 @@ def test_fast_inner_door_to_main_door_instant_lock_and_unlocked_correlator(tmp_p
     )
     _, main_exits_b, inner_b = matcher.get_departure_summary()
     assert 701 in main_exits_b and 701 not in inner_b, f"90-min Inner->Main unlocked correlator failed: exits={main_exits_b} inner={inner_b}"
+
+
+def test_foreground_depth_unblock_and_restart_safe_seat_continuity(tmp_path):
+    """Verify foreground seated employee stays unlocked-free when coworker stands behind, and seat+clothing survives restart."""
+    import time as _t
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _extract_bbox_clothing_sig
+
+    rng = np.random.default_rng(930)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_meeth = _unit(rng.standard_normal(512))
+    v_deepak = _unit(rng.standard_normal(512))
+    b_meeth = _unit(rng.standard_normal(BODY_REID_DIM))
+    b_deepak = _unit(rng.standard_normal(BODY_REID_DIM))
+    # Post-restart bent-down view of Deepak (~0.60 OSNet with today's gallery, below generic 0.72!)
+    b_deepak_bent = _unit(0.60 * b_deepak + np.sqrt(1.0 - 0.60**2) * _unit(rng.standard_normal(BODY_REID_DIM)))
+    b_meeth_fg = _unit(0.75 * b_meeth + np.sqrt(1.0 - 0.75**2) * _unit(rng.standard_normal(BODY_REID_DIM)))
+
+    frame_white_vest = np.full((360, 640, 3), (225, 225, 225), dtype=np.uint8)
+    frame_black = np.full((360, 640, 3), (30, 30, 30), dtype=np.uint8)
+
+    # Simulate fresh FaceAttendanceMatcher after server restart with daily_reid_json + last_seat_bbox loaded!
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    now_wall = _t.time()
+    deepak_seat = [0.34, 0.30, 0.50, 0.76]
+    deepak_tsig = _extract_bbox_clothing_sig(frame_white_vest, tuple(deepak_seat))
+    meeth_tsig = _extract_bbox_clothing_sig(frame_black, (0.16, 0.48, 0.36, 0.88))
+
+    matcher.reload_employees(
+        [
+            {
+                "id": 801, "name": "Meethanshu", "role": "employee", "active": True,
+                "face_embeddings": [v_meeth.tolist()],
+                "daily_body_embeddings": [b_meeth.tolist()],
+                "daily_torso_signatures": [meeth_tsig.tolist()],
+                "last_seat_bbox": [0.16, 0.48, 0.36, 0.88],
+                "last_seat_ts": now_wall - 60.0,
+            },
+            {
+                "id": 802, "name": "Deepak", "role": "employee", "active": True,
+                "face_embeddings": [v_deepak.tolist()],
+                "daily_body_embeddings": [b_deepak.tolist()],
+                "daily_torso_signatures": [deepak_tsig.tolist()],
+                "last_seat_bbox": deepak_seat,
+                "last_seat_ts": now_wall - 45.0,
+            },
+        ]
+    )
+
+    class _NoDet930:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    class _MockReID930:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            if bbox_norm[0] < 0.25:
+                return [b_meeth_fg]
+            return [b_deepak_bent]
+
+    matcher._detector = _NoDet930()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._body_reid = _MockReID930()
+    matcher._reid_init_attempted = True
+
+    # 1. Post-restart Deepak (#5) sits bent 90° down in his exact saved seat wearing matching white-sleeve vest -> MUST restore Deepak!
+    ids_r, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame_white_vest,
+        tracked_norms=[(5, tuple(deepak_seat))],
+        now=100.0,
+        enable_body_reid=True,
+        body_reid_threshold=0.68,
+    )
+    assert ids_r.get(5, {}).get("name") == "Deepak", f"Post-restart Deepak bent in saved chair became Visitor: {ids_r}"
+
+    # 2. Foreground Meethanshu (#159, y2=0.88) overlapped by a rear coworker (#170, y2=0.70, IoU~0.38!) -> Foreground MUST NOT be blocked!
+    ids_fg, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame_black,
+        tracked_norms=[
+            (170, (0.14, 0.40, 0.28, 0.70)),  # rear coworker
+            (159, (0.16, 0.48, 0.36, 0.88)),  # foreground Meethanshu (y2=0.88 >> 0.70, y1=0.48 > 0.40!)
+        ],
+        now=102.0,
+        enable_body_reid=True,
+        body_reid_threshold=0.68,
+    )
+    assert ids_fg.get(159, {}).get("name") == "Meethanshu", f"Foreground Meethanshu blocked by rear overlap: {ids_fg}"

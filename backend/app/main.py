@@ -1577,6 +1577,8 @@ def get_vision_employees(date_str: Optional[str] = Query(default=None), db: Sess
         daily_faces: list[list[float]] = []
         daily_torsos: list[list[float]] = []
         daily_bodies: list[list[float]] = []
+        last_seat_bbox: list[float] = []
+        last_seat_ts: float = 0.0
         if emp.daily_reid_date == today_str and emp.daily_reid_json:
             try:
                 cached = json.loads(emp.daily_reid_json)
@@ -1584,7 +1586,11 @@ def get_vision_employees(date_str: Optional[str] = Query(default=None), db: Sess
                     daily_faces = list(cached.get("daily_face_embeddings") or [])[:10]
                     daily_torsos = list(cached.get("daily_torso_signatures") or [])[:6]
                     daily_bodies = list(cached.get("daily_body_embeddings") or [])[:24]
-            except (TypeError, json.JSONDecodeError):
+                    raw_sb = cached.get("last_seat_bbox") or []
+                    if isinstance(raw_sb, list) and len(raw_sb) == 4:
+                        last_seat_bbox = [float(x) for x in raw_sb]
+                    last_seat_ts = float(cached.get("last_seat_ts") or 0.0)
+            except (TypeError, json.JSONDecodeError, ValueError):
                 pass
         out.append(
             VisionEmployeeOut(
@@ -1597,6 +1603,8 @@ def get_vision_employees(date_str: Optional[str] = Query(default=None), db: Sess
                 daily_face_embeddings=daily_faces,
                 daily_torso_signatures=daily_torsos,
                 daily_body_embeddings=daily_bodies,
+                last_seat_bbox=last_seat_bbox,
+                last_seat_ts=last_seat_ts,
             )
         )
     return out
@@ -1608,7 +1616,7 @@ def save_vision_employee_daily_cache(
     payload: DailyReidUpdateBody,
     db: Session = Depends(get_db),
 ):
-    """Persist today-only learned CCTV face angles, torso & OSNet 360 body embeddings across restarts."""
+    """Persist today-only learned CCTV face angles, torso, OSNet 360 body & last seat across restarts."""
     emp = db.query(Employee).filter(Employee.id == employee_id, Employee.active.is_(True)).first()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
@@ -1616,6 +1624,8 @@ def save_vision_employee_daily_cache(
         "daily_face_embeddings": payload.daily_face_embeddings[-10:],
         "daily_torso_signatures": payload.daily_torso_signatures[-6:],
         "daily_body_embeddings": payload.daily_body_embeddings[-24:],
+        "last_seat_bbox": [round(float(x), 4) for x in payload.last_seat_bbox[:4]] if len(payload.last_seat_bbox) == 4 else [],
+        "last_seat_ts": round(float(payload.last_seat_ts or 0.0), 1),
     }
     emp.daily_reid_date = payload.date_str.strip()
     emp.daily_reid_json = json.dumps(cache_obj)

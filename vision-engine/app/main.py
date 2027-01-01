@@ -450,6 +450,8 @@ class VisionEngineService:
                             "daily_face_embeddings": item["daily_face_embeddings"],
                             "daily_torso_signatures": item["daily_torso_signatures"],
                             "daily_body_embeddings": item.get("daily_body_embeddings", []),
+                            "last_seat_bbox": item.get("last_seat_bbox", []),
+                            "last_seat_ts": float(item.get("last_seat_ts", 0.0) or 0.0),
                         },
                         headers=headers,
                         timeout=3.0,

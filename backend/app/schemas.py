@@ -671,13 +671,17 @@ class VisionEmployeeOut(BaseModel):
     daily_face_embeddings: list[list[float]] = Field(default_factory=list)
     daily_torso_signatures: list[list[float]] = Field(default_factory=list)
     daily_body_embeddings: list[list[float]] = Field(default_factory=list)
+    last_seat_bbox: list[float] = Field(default_factory=list)
+    last_seat_ts: float = 0.0
 
 
 class DailyReidUpdateBody(BaseModel):
     date_str: str = Field(..., min_length=8, max_length=16)
-    daily_face_embeddings: list[list[float]] = Field(default_factory=list, max_length=6)
+    daily_face_embeddings: list[list[float]] = Field(default_factory=list, max_length=10)
     daily_torso_signatures: list[list[float]] = Field(default_factory=list, max_length=6)
-    daily_body_embeddings: list[list[float]] = Field(default_factory=list, max_length=12)
+    daily_body_embeddings: list[list[float]] = Field(default_factory=list, max_length=24)
+    last_seat_bbox: list[float] = Field(default_factory=list, max_length=4)
+    last_seat_ts: float = 0.0
 
 
 class AttendanceSessionOut(BaseModel):
