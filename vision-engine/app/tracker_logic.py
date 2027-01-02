@@ -796,6 +796,22 @@ class _ByteTrackWrapper:
             self._frame_rate = fps_int
             self._init_tracker(fps_int)
 
+    def retire_track_ids(self, tids: set[int]) -> None:
+        """Immediately evict departed door track IDs from BoT-SORT lost_stracks so IDs never recycle onto coworkers."""
+        if not tids or self._ul_tracker is None:
+            return
+        try:
+            if hasattr(self._ul_tracker, "lost_stracks"):
+                self._ul_tracker.lost_stracks = [
+                    t for t in self._ul_tracker.lost_stracks if int(getattr(t, "track_id", -1)) not in tids
+                ]
+            if hasattr(self._ul_tracker, "removed_stracks"):
+                self._ul_tracker.removed_stracks = [
+                    t for t in self._ul_tracker.removed_stracks if int(getattr(t, "track_id", -1)) not in tids
+                ]
+        except Exception:
+            pass
+
     def update_with_detections(
         self,
         dets: sv.Detections,
@@ -1065,6 +1081,18 @@ class CameraZoneAnalyzer:
 
     def update_tracker_fps(self, target_fps: float) -> None:
         self.byte_tracker.update_frame_rate(target_fps)
+
+    def retire_track_ids(self, tids: set[int]) -> None:
+        """Retire track IDs that physically exited through a door across BoT-SORT & verified seat caches."""
+        if not tids:
+            return
+        self.byte_tracker.retire_track_ids(tids)
+        for rtid in tids:
+            self._verified_seated_tracks.pop(int(rtid), None)
+            self._track_confirmed.discard(int(rtid))
+            self._track_seen_frames.pop(int(rtid), None)
+            self._track_first_seen_ts.pop(int(rtid), None)
+            self._track_motion_peak.pop(int(rtid), None)
 
     def apply_attend_cooldown(
         self,

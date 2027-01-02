@@ -3088,3 +3088,95 @@ def test_absent_employee_never_falsely_marked_present_on_masked_or_side_face(tmp
     state["emb"] = emb_pari_frontal_56
     ids_4, att_4 = matcher.identify_tracks(frame, [(4, (0.35, 0.10, 0.58, 0.85))], head_norms={4: (0.46, 0.20)}, now=40.0, enable_body_reid=False)
     assert ids_4.get(4, {}).get("name") == "Pari" and len(att_4) == 1, f"Real Pari 0.56 frontal 1-hit failed: {ids_4}"
+
+
+def test_meethanshu_inner_door_never_transfers_to_parul_in_his_chair_or_falsely_exits(tmp_path):
+    """Exact 13:52 screenshot scenario: Meethanshu walks into INNER DOOR -> his track ID & seat memory MUST retire immediately; Parul (dark sweater) sitting in his chair MUST NEVER steal Meethanshu via recycled tid, stitcher, seat_continuity_prior, or Body Re-ID; and an unrelated coworker exiting Main Door MUST NEVER mark inner-room Meethanshu as MAIN_EXIT."""
+    import math
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _TrackIdentityState, _extract_bbox_clothing_sig
+
+    rng = np.random.default_rng(960)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_meeth = _unit(rng.standard_normal(512))
+    v_parul = _unit(rng.standard_normal(512))
+    b_meeth = _unit(rng.standard_normal(BODY_REID_DIM))
+    raw_p = rng.standard_normal(BODY_REID_DIM)
+    v_ortho = _unit(raw_p - float(np.dot(b_meeth, raw_p)) * b_meeth)
+    # Parul dark grey sweater has 0.64 OSNet similarity to Meethanshu's dark jacket!
+    b_parul_dark = _unit(0.64 * b_meeth + math.sqrt(1.0 - 0.64**2) * v_ortho)
+    # Unrelated dark-jacket visitor walking near left desk out Main Door (exact 0.40 OSNet to Meethanshu)
+    raw_s = rng.standard_normal(BODY_REID_DIM)
+    v_ortho_s = _unit(raw_s - float(np.dot(b_meeth, raw_s)) * b_meeth)
+    b_stranger_dark = _unit(0.40 * b_meeth + math.sqrt(1.0 - 0.40**2) * v_ortho_s)
+
+    door_zones = [
+        {"zone_type": "inner_door", "points": [[0.24, 0.02], [0.33, 0.02], [0.33, 0.48], [0.24, 0.48]]},
+        {"zone_type": "entry_exit", "points": [[0.48, 0.02], [0.58, 0.02], [0.58, 0.28], [0.48, 0.28]]},
+    ]
+    frame_dark = np.full((360, 640, 3), (45, 45, 48), dtype=np.uint8)
+    chair_box = (0.35, 0.32, 0.47, 0.60)
+    dark_tsig = _extract_bbox_clothing_sig(frame_dark, chair_box)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees([
+        {"id": 601, "name": "Meethanshu", "role": "employee", "active": True, "face_embeddings": [v_meeth.tolist()]},
+        {"id": 602, "name": "Parul", "role": "employee", "active": True, "face_embeddings": [v_parul.tolist()]},
+    ])
+    matcher._face_verified_today.update({601, 602})
+    matcher._profiles[601].body_embeddings = [b_meeth]
+    matcher._profiles[601].torso_signatures = [dark_tsig]
+    # Parul has empty/sparse body gallery (was occluded earlier) — worst-case swap pressure!
+    matcher._profiles[602].body_embeddings = []
+
+    class _NoDet960:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    cur_b = {"v": b_meeth}
+
+    class _MockReID960:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [cur_b["v"]]
+
+    matcher._detector = _NoDet960()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._body_reid = _MockReID960()
+    matcher._reid_init_attempted = True
+
+    # 1. Meethanshu (#5, strong face lock) sits in left chair, then walks LEFT into pink INNER DOOR and vanishes!
+    matcher._track_states[5] = _TrackIdentityState(
+        locked_emp_id=601, locked_name="Meethanshu", locked_role="employee", locked_conf=0.90,
+        strong_face_verified=True, last_verified_at=10.0, last_seen_at=10.0, last_body_vecs=[b_meeth],
+    )
+    matcher.identify_tracks(frame_dark, [(5, chair_box)], now=10.0, enable_body_reid=True, door_zones=door_zones)
+    matcher.identify_tracks(frame_dark, [(5, (0.25, 0.16, 0.34, 0.48))], now=10.8, enable_body_reid=True, door_zones=door_zones)
+    matcher.update_departures_when_empty(now=11.6, door_zones=door_zones)
+    _, dep_1, inner_1 = matcher.get_departure_summary()
+    retired_1 = matcher.pop_retired_door_tids()
+    assert 601 in inner_1 and 601 not in dep_1, f"Meethanshu should be in INNER_DOOR: inner={inner_1}, dep={dep_1}"
+    assert 5 in retired_1, f"Departed track #5 was NOT retired for BoT-SORT purge: {retired_1}"
+    assert 5 not in matcher._track_states, "Departed track #5 lock remained alive in _track_states!"
+    assert 601 not in matcher._persisted_seat_memory, "Departed seat memory for Meethanshu was not cleared!"
+
+    # 2. 3 seconds later: Parul (dark sweater, b_parul_dark ~0.64 to Meethanshu) sits in Meethanshu's EXACT chair!
+    # Even if BoT-SORT somehow reused tid=5 OR gave a new tid=88, Parul MUST NEVER be labeled Meethanshu!
+    cur_b["v"] = b_parul_dark
+    ids_p5, _ = matcher.identify_tracks(frame_dark, [(5, chair_box)], now=14.0, enable_body_reid=True, door_zones=door_zones)
+    ids_p88, _ = matcher.identify_tracks(frame_dark, [(88, chair_box)], now=14.5, enable_body_reid=True, door_zones=door_zones)
+    assert ids_p5.get(5, {}).get("name") != "Meethanshu", f"Recycled tid=5 falsely labeled Parul as Meethanshu: {ids_p5}"
+    assert ids_p88.get(88, {}).get("name") != "Meethanshu", f"Body Re-ID / Stitcher falsely labeled Parul as Meethanshu while he is in INNER DOOR: {ids_p88}"
+
+    # 3. An unrelated unlocked dark-jacket person (#99, OSNet=0.40) walks from near left desk out MAIN DOOR:
+    # MUST NOT steal Meethanshu out of INNER_DOOR and mark him MAIN_EXIT!
+    matcher._track_states[99] = _TrackIdentityState(first_seen_at=16.0, last_seen_at=16.0, last_body_vecs=[b_stranger_dark])
+    cur_b["v"] = b_stranger_dark
+    matcher.identify_tracks(frame_dark, [(88, chair_box), (99, (0.28, 0.16, 0.36, 0.48))], now=16.0, enable_body_reid=False, door_zones=door_zones)
+    matcher.identify_tracks(frame_dark, [(88, chair_box), (99, (0.49, 0.06, 0.57, 0.32))], now=16.8, enable_body_reid=False, door_zones=door_zones)
+    matcher.identify_tracks(frame_dark, [(88, chair_box)], now=17.6, enable_body_reid=False, door_zones=door_zones)
+    _, dep_3, inner_3 = matcher.get_departure_summary()
+    assert 601 in inner_3 and 601 not in dep_3, f"Unrelated dark-jacket Main-Door exit falsely marked Inner-Room Meethanshu as LEFT! dep={dep_3}, inner={inner_3}"

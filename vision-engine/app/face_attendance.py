@@ -1192,6 +1192,8 @@ class FaceAttendanceMatcher:
             int, tuple[float, float, tuple[float, float, float, float], float, float]
         ] = {}
         self._persisted_seat_memory: dict[int, tuple[tuple[float, float, float, float], float]] = {}
+        self._reloaded_seat_emp_ids: set[int] = set()
+        self._startup_wall_ts: float = time.time()
         self._seat_persist_last_ts: dict[int, float] = {}
         self._anchor_empty_since: dict[int, float] = {}
         self._negative_torso_sigs: list[np.ndarray] = []
@@ -1207,6 +1209,7 @@ class FaceAttendanceMatcher:
         self._exit_gate_configured: bool = False
         self._dirty_cache_emp_ids: set[int] = set()
         self._recently_cleared_tids: set[int] = set()
+        self._retired_door_tids: set[int] = set()
         self._cache_date_str: str = datetime.now().strftime("%Y-%m-%d")
         self._detector: Any = None
         self._roi_detector: Any = None
@@ -1316,6 +1319,7 @@ class FaceAttendanceMatcher:
                     (float(raw_seat[0]), float(raw_seat[1]), float(raw_seat[2]), float(raw_seat[3])),
                     raw_seat_ts,
                 )
+                self._reloaded_seat_emp_ids.add(emp_id)
 
             all_vecs = (
                 np.vstack([base_stacked, np.stack(preserved_session, axis=0)])
@@ -1795,6 +1799,13 @@ class FaceAttendanceMatcher:
             self._recently_cleared_tids.clear()
             return out
 
+    def pop_retired_door_tids(self) -> set[int]:
+        """Return and clear track IDs retired upon exiting via INNER_DOOR or MAIN_DOOR (purges BoT-SORT lost_stracks)."""
+        with self._lock:
+            out = set(self._retired_door_tids)
+            self._retired_door_tids.clear()
+            return out
+
     def _record_negative_torso(self, tsig: Optional[np.ndarray]) -> None:
         """Cache torso appearance of verified un-enrolled coworkers so Re-ID never hijacks them."""
         if tsig is None:
@@ -2016,7 +2027,10 @@ class FaceAttendanceMatcher:
             for dz in (door_zones or [])
             if dz.get("zone_type") == "inner_door" and len(dz.get("points") or []) >= 3
         ]
-        inner_emerge_margin = max(0.02, float(door_proximity_margin)) + 0.02
+        # Strict Physical Doorway Contact (0.01): a track ONLY counts as 'emerged_from_inner_door'
+        # when it physically touches/overlaps the pink INNER DOOR frame — NEVER when someone sits
+        # in the adjacent desk chair 2-10% beside the door (stops Parul stealing inner-room Meethanshu)!
+        inner_emerge_margin = 0.01
 
         for tid, bbox_norm in tracked_norms:
             active_tids.add(tid)
@@ -3220,7 +3234,14 @@ class FaceAttendanceMatcher:
                         if (now - float(info["lost_at"])) > stitch_win:
                             continue
                         emp_id = int(info["emp_id"])
-                        if emp_id in active_locked_emps or emp_id not in profiles:
+                        # Room-Physics Guard: an employee who physically left into INNER_DOOR or MAIN_DOOR
+                        # can NEVER be stitched onto a desk track in the main room!
+                        if (
+                            emp_id in active_locked_emps
+                            or emp_id in self._inner_room_emps
+                            or emp_id in self._departed_main_door_emps
+                            or emp_id not in profiles
+                        ):
                             continue
                         if st.face_vetoed_emps.get(emp_id, 0) >= 2:
                             continue
@@ -3260,6 +3281,19 @@ class FaceAttendanceMatcher:
                                 if st_hsv < 0.45:
                                     continue
                         sim_s = max(float(bv @ rv) for bv in bvecs for rv in ref_vecs)
+                        # ALL-Gallery Anti-Swap Guard: if another today-verified employee's clothing/body
+                        # matches nearly as well (within 0.08 — e.g. Parul dark sweater vs Meethanshu dark jacket),
+                        # REFUSE to stitch instead of swapping names!
+                        other_best_s = max(
+                            (
+                                self._score_body_gallery_multi(bvecs, op.body_embeddings)
+                                for oeid, op in profiles.items()
+                                if oeid != emp_id and oeid in self._face_verified_today and op.body_embeddings
+                            ),
+                            default=0.0,
+                        )
+                        if other_best_s > 0.0 and (sim_s - other_best_s) < max(0.08, body_reid_margin):
+                            continue
                         req_stitch_th = max(0.60, stitch_reid_threshold) if is_ov_stitch else stitch_reid_threshold
                         if sim_s >= req_stitch_th and (
                             not self._negative_body_embs or (sim_s - neg_b) >= body_reid_margin
@@ -3317,7 +3351,7 @@ class FaceAttendanceMatcher:
                 for dz in (door_zones or [])
                 if dz.get("zone_type") == "inner_door" and len(dz.get("points") or []) >= 3
             ]
-            inner_spawn_margin = max(0.02, float(door_proximity_margin)) + 0.06
+            inner_spawn_margin = 0.01
             if reid_candidates:
                 for tid, bbox_norm in tracked_norms:
                     st = self._track_states.get(tid)
@@ -3493,9 +3527,15 @@ class FaceAttendanceMatcher:
                         second_fused = inner_only_scores[1][0] if len(inner_only_scores) >= 2 else 0.0
                     else:
                         best_fused, best_b, best_hsv, best_b_prof = all_scores[0]
-                        # If the closest body match in the entire office is ALREADY seated elsewhere, or face-vetoed -> reject!
+                        # Room-Physics & Anti-Swap Guard:
+                        # - If closest body match is ALREADY seated elsewhere, face-vetoed,
+                        #   departed via MAIN_DOOR, OR inside INNER_DOOR (when this track did NOT emerge
+                        #   from INNER_DOOR!) -> STRICTLY REJECT so an inner-room employee (e.g. Meethanshu)
+                        #   can NEVER be slapped onto a coworker sitting in the main room (e.g. Parul)!
                         if (
                             best_b_prof.employee_id in active_locked_emps
+                            or best_b_prof.employee_id in self._departed_main_door_emps
+                            or (best_b_prof.employee_id in self._inner_room_emps and not spawned_at_inner_door)
                             or st.face_vetoed_emps.get(best_b_prof.employee_id, 0) >= 2
                         ):
                             st.body_reid_emp_id = None
@@ -3537,16 +3577,19 @@ class FaceAttendanceMatcher:
                         and (best_b_prof.employee_id in self._inner_room_emps)
                         and (not st.had_face_mismatch)
                     )
-                    # Restart-Safe Seat + Clothing Continuity: if server just restarted (<=6m ago) and an unlocked
-                    # person sits in the exact chair where best_b_prof was verified today wearing matching clothes,
-                    # restore their name cleanly without requiring them to look up at the corner camera!
+                    # Restart-ONLY Seat + Clothing Continuity: ONLY active during the first 120s after server restart
+                    # for seats loaded from DB (`_reloaded_seat_emp_ids`), NEVER live during the workday when Coworker B
+                    # (e.g. Parul) sits in Coworker A's (e.g. Meethanshu's) warm chair after A walks into INNER DOOR!
                     seat_mem_rec = self._persisted_seat_memory.get(best_b_prof.employee_id)
                     seat_continuity_prior = False
                     if (
                         seat_mem_rec is not None
+                        and best_b_prof.employee_id in self._reloaded_seat_emp_ids
+                        and (time.time() - self._startup_wall_ts) <= 120.0
                         and (not st.had_face_mismatch)
                         and st.face_mismatch_count == 0
                         and best_b_prof.employee_id not in active_locked_emps
+                        and best_b_prof.employee_id not in self._inner_room_emps
                         and best_b_prof.employee_id not in self._departed_main_door_emps
                     ):
                         s_box, s_ts = seat_mem_rec
@@ -3694,6 +3737,7 @@ class FaceAttendanceMatcher:
                         st.last_verified_at = now
                         st.mismatch_strikes = 0
                         active_locked_emps.add(best_b_prof.employee_id)
+                        self._reloaded_seat_emp_ids.discard(best_b_prof.employee_id)
                         logger.info(
                             "360 OSNet Body Re-ID: re-locked track #%d -> %s (sim=%.3f, neg=%.3f, back=%s, door=%s, inner_prior=%s, fast=%s)",
                             tid,
@@ -3933,6 +3977,26 @@ class FaceAttendanceMatcher:
             xs = [float(pt[0]) for pt in poly]
             return 0.5 * (min(xs) + max(xs))
 
+        cur_active_set = active_tids if active_tids is not None else set()
+
+        def _retire_departed_emp_tracks(dep_eid: int) -> None:
+            """Purge inactive track locks, stitch cache, and seat memory when an employee exits into a door.
+
+            Prevents BoT-SORT lost-track recycling or seat/stitch caches from ever transferring a departed
+            employee's face lock (e.g. Meethanshu walking into INNER_DOOR) onto a coworker (Parul) who sits in their chair!
+            """
+            for rt_tid, rt_st in list(self._track_states.items()):
+                if rt_st.locked_emp_id == dep_eid and rt_tid not in cur_active_set:
+                    self._track_states.pop(rt_tid, None)
+                    self._recently_cleared_tids.add(rt_tid)
+                    self._retired_door_tids.add(rt_tid)
+            for l_tid, l_info in list(self._lost_verified_tracks.items()):
+                if int(l_info.get("emp_id", -1)) == dep_eid:
+                    self._lost_verified_tracks.pop(l_tid, None)
+                    self._retired_door_tids.add(l_tid)
+            self._persisted_seat_memory.pop(dep_eid, None)
+            self._reloaded_seat_emp_ids.discard(dep_eid)
+
         entry_cxs = [_poly_cx(p) for p in entry_polys]
         inner_cxs = [_poly_cx(p) for p in inner_polys]
         for eid, traj in list(self._emp_trajectories.items()):
@@ -4095,9 +4159,11 @@ class FaceAttendanceMatcher:
             if moved_into_inner and d_inner_static <= inner_margin and d_inner_static <= d_entry_static + 0.02:
                 self._inner_room_emps.add(eid)
                 self._departed_main_door_emps.discard(eid)
+                _retire_departed_emp_tracks(eid)
             elif heading_toward_inner:
                 self._inner_room_emps.add(eid)
                 self._departed_main_door_emps.discard(eid)
+                _retire_departed_emp_tracks(eid)
             elif (
                 moved_into_entry
                 and d_entry_static <= margin
@@ -4106,9 +4172,11 @@ class FaceAttendanceMatcher:
             ):
                 self._departed_main_door_emps.add(eid)
                 self._inner_room_emps.discard(eid)
+                _retire_departed_emp_tracks(eid)
             elif disp >= 0.05 and d_inner_ray <= ray_margin and d_inner_ray <= d_entry_ray:
                 self._inner_room_emps.add(eid)
                 self._departed_main_door_emps.discard(eid)
+                _retire_departed_emp_tracks(eid)
             elif (
                 disp >= 0.05
                 and d_entry_ray <= ray_margin
@@ -4117,6 +4185,7 @@ class FaceAttendanceMatcher:
             ):
                 self._departed_main_door_emps.add(eid)
                 self._inner_room_emps.discard(eid)
+                _retire_departed_emp_tracks(eid)
             else:
                 # Never fabricate an exit when employee disappeared stationary in front of door or mid-room!
                 self._inner_room_emps.discard(eid)
@@ -4183,6 +4252,7 @@ class FaceAttendanceMatcher:
                         self._inner_room_emps.add(eid_only)
                         self._departed_main_door_emps.discard(eid_only)
                         self._emp_trajectories.pop(eid_only, None)
+                        _retire_departed_emp_tracks(eid_only)
                         logger.info(
                             "Physical Inner-Door Crossing Correlator: attributed unlocked entry #%d -> employee_id=%d (osnet=%s)",
                             utid,
@@ -4197,6 +4267,7 @@ class FaceAttendanceMatcher:
                         self._inner_room_emps.add(best_eid)
                         self._departed_main_door_emps.discard(best_eid)
                         self._emp_trajectories.pop(best_eid, None)
+                        _retire_departed_emp_tracks(best_eid)
                         logger.info(
                             "Physical Inner-Door Crossing Correlator (multi): attributed unlocked entry #%d -> employee_id=%d (osnet=%.3f vs %.3f)",
                             utid,
@@ -4219,7 +4290,7 @@ class FaceAttendanceMatcher:
                 ust.emerged_from_inner_door
                 or (
                     inner_polys
-                    and min((_sample_door_distance(utail[0], p) for p in inner_polys), default=float("inf")) <= (margin + 0.04)
+                    and min((_sample_door_distance(utail[0], p) for p in inner_polys), default=float("inf")) <= (margin + 0.02)
                 )
             )
             if originated_from_inner and self._inner_room_emps:
@@ -4248,10 +4319,17 @@ class FaceAttendanceMatcher:
 
                 if len(inner_exit_cands) == 1:
                     fused_only, osnet_only, hsv_only, eid_only = inner_exit_cands[0]
-                    strong_contradiction = (osnet_only is not None and osnet_only < 0.35) and (hsv_only is None or hsv_only < 0.30)
+                    # Reject random dark-clothes coworker exits (<0.46 OSNet even if both wear black/dark jackets!):
+                    # stops a different coworker walking near left desk out Main Door from falsely marking
+                    # an Inner-Room employee (e.g. Meethanshu) as 'has left via Main Door'!
+                    strong_contradiction = (
+                        (osnet_only is not None and osnet_only < 0.46)
+                        or (osnet_only is None and hsv_only is not None and hsv_only < 0.45)
+                    )
                     if not strong_contradiction:
                         self._departed_main_door_emps.add(eid_only)
                         self._inner_room_emps.discard(eid_only)
+                        _retire_departed_emp_tracks(eid_only)
                         logger.info(
                             "Inner-Room->Main-Door Correlator (solo): attributed fast exit #%d -> employee_id=%d (osnet=%s, hsv=%s)",
                             utid,

@@ -1672,7 +1672,9 @@ class VisionEngineService:
                 if pending_future is not None and pending_future.done():
                     self._face_futures.pop(cid, None)
                     try:
-                        f_identities, f_att_obs, f_dirty, f_cleared_tids, f_reasons, f_unk_clusters, f_face_ok = pending_future.result()
+                        f_identities, f_att_obs, f_dirty, f_cleared_tids, f_reasons, f_unk_clusters, f_face_ok, f_retired_door_tids = pending_future.result()
+                        if f_retired_door_tids:
+                            analyzer.retire_track_ids(f_retired_door_tids)
                         act_by_tid = {
                             int(p["tid"]): str(p.get("activity_tag") or "")
                             for p in analyzer.last_overlay_persons
@@ -1847,7 +1849,7 @@ class VisionEngineService:
                         dz=door_zones_snapshot,
                         dm=m_door_margin,
                         bhc=best_head_crops_snap,
-                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int], dict[int, str], dict[int, str], set[int]]:
+                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int], dict[int, str], dict[int, str], set[int], set[int]]:
                         ids_out, att_out = fm.identify_tracks(
                             raw_frame_bgr=fr,
                             tracked_norms=tn,
@@ -1871,7 +1873,7 @@ class VisionEngineService:
                             door_proximity_margin=dm,
                             best_head_crops=bhc,
                         )
-                        return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids(), fm.get_track_id_reasons(), fm.get_track_unknown_clusters(), fm.get_face_confirmed_tids()
+                        return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids(), fm.get_track_id_reasons(), fm.get_track_unknown_clusters(), fm.get_face_confirmed_tids(), fm.pop_retired_door_tids()
 
                     self._face_futures[cid] = self._face_executor.submit(_run_face_job)
                 elif (
@@ -1892,6 +1894,9 @@ class VisionEngineService:
                         door_zones=door_zones_snapshot,
                         door_proximity_margin=float(thresholds.door_proximity_margin),
                     )
+                    retired_empty = face_matcher.pop_retired_door_tids()
+                    if retired_empty:
+                        analyzer.retire_track_ids(retired_empty)
 
                 exit_gate_cfg = False
                 main_door_emps: list[int] = []
