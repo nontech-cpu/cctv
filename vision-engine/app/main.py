@@ -812,12 +812,15 @@ class VisionEngineService:
 
                 t0 = time.perf_counter()
                 pose_dev = getattr(self.model_manager.profile, "infer_device", self.model_manager.profile.device)
+                # Pass low-conf (0.18) occluded rear-person candidates into tracker_logic.py so BoT-SORT
+                # Stage 2 can keep ALREADY-VERIFIED rear-seated staff alive (new births still require pose_confidence!)
+                pose_raw_conf = min(0.18, float(thresholds.pose_confidence))
                 with self._infer_lock:
                     try:
                         pose_results = self.model_manager.pose_model.predict(
                             inf_frame,
                             imgsz=thresholds.inference_imgsz,
-                            conf=thresholds.pose_confidence,
+                            conf=pose_raw_conf,
                             device=pose_dev,
                             half=self.model_manager.profile.use_fp16,
                             verbose=False,
@@ -830,7 +833,7 @@ class VisionEngineService:
                             pose_results = self.model_manager.pose_model.predict(
                                 inf_frame,
                                 imgsz=thresholds.inference_imgsz,
-                                conf=thresholds.pose_confidence,
+                                conf=pose_raw_conf,
                                 device="cpu",
                                 half=False,
                                 verbose=False,

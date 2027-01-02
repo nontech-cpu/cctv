@@ -951,6 +951,7 @@ class CameraZoneAnalyzer:
         self._unassigned_raise_last: dict[int, float] = {}
         self._quarantined_non_human_boxes: list[tuple[tuple[float, float, float, float], float]] = []
         self._visitor_slot_by_tid: dict[int, int] = {}
+        self._verified_seated_tracks: dict[int, dict[str, Any]] = {}
         self.last_unassigned_calls: list[dict[str, Any]] = []
         self.action_classifier = ActionSequenceClassifier(
             onnx_path=action_onnx_path,
@@ -1037,6 +1038,27 @@ class CameraZoneAnalyzer:
                 slot += 1
             self._visitor_slot_by_tid[tid] = slot
         return f"Visitor {slot}"
+
+    def _matches_verified_recent_seat(
+        self,
+        box_norm: tuple[float, float, float, float],
+        now: float,
+        max_age_seconds: float = 10.0,
+    ) -> bool:
+        """Return True when box_norm overlaps an already-verified employee's recent seated spot."""
+        if not self._verified_seated_tracks:
+            return False
+        cx = 0.5 * (box_norm[0] + box_norm[2])
+        cy = 0.5 * (box_norm[1] + box_norm[3])
+        for rec in self._verified_seated_tracks.values():
+            if (now - float(rec["last_real_det_ts"])) > max_age_seconds:
+                continue
+            sb = rec["bbox_norm"]
+            scx = 0.5 * (sb[0] + sb[2])
+            scy = 0.5 * (sb[1] + sb[3])
+            if self._norm_box_iou(box_norm, sb) >= 0.25 or math.hypot(cx - scx, cy - scy) <= 0.08:
+                return True
+        return False
 
     def reload_action_model(self) -> None:
         self.action_classifier.reload_model()
@@ -2282,13 +2304,46 @@ class CameraZoneAnalyzer:
                 )
                 bag_centers_norm.append(((bx1_n + bx2_n) * 0.5, (by1_n + by2_n) * 0.5))
 
+        # Refresh verified seated track memory from prior frame + latest async face identities (zero 1-frame lag!)
+        id_map_start = dict(track_identities or {})
+        face_ok_start = set(face_confirmed_tids or ())
+        for prev_op in self.last_overlay_persons:
+            p_tid = int(prev_op.get("tid", -1))
+            if p_tid < 0:
+                continue
+            id_info = id_map_start.get(p_tid) or {}
+            emp_id_s = id_info.get("employee_id")
+            if emp_id_s is not None or p_tid in face_ok_start:
+                bn_s = prev_op.get("bbox_norm")
+                if bn_s and len(bn_s) == 4:
+                    bn_t = (float(bn_s[0]), float(bn_s[1]), float(bn_s[2]), float(bn_s[3]))
+                    if p_tid not in self._verified_seated_tracks:
+                        self._verified_seated_tracks[p_tid] = {
+                            "emp_id": emp_id_s,
+                            "bbox_norm": bn_t,
+                            "bbox_px": np.array(
+                                [bn_t[0] * frame_w, bn_t[1] * frame_h, bn_t[2] * frame_w, bn_t[3] * frame_h],
+                                dtype=np.float32,
+                            ),
+                            "last_real_det_ts": now,
+                            "conf": 0.65,
+                        }
+                    elif emp_id_s is not None:
+                        self._verified_seated_tracks[p_tid]["emp_id"] = emp_id_s
+        for stale_vt in [
+            vt for vt, vrec in list(self._verified_seated_tracks.items())
+            if (now - float(vrec["last_real_det_ts"])) > 12.0
+        ]:
+            self._verified_seated_tracks.pop(stale_vt, None)
+
         # 2. Extract pose detections, run 4-Signal Person Authenticity Gate (Chair/Bag/Anatomy Veto), and fuse unmatched obj boxes
         pose_sv = sv.Detections.empty()
         filtered_pose_boxes = np.empty((0, 4), dtype=np.float32)
         filtered_pose_kps: Optional[np.ndarray] = None
         if pose_result is not None and pose_result.boxes is not None and len(pose_result.boxes) > 0:
             sv_pose_all = sv.Detections.from_ultralytics(pose_result)
-            mask = (sv_pose_all.class_id == 0) & (sv_pose_all.confidence >= thresholds.pose_confidence)
+            low_pose_floor = min(0.16, float(thresholds.pose_confidence))
+            mask = (sv_pose_all.class_id == 0) & (sv_pose_all.confidence >= low_pose_floor)
             raw_boxes = pose_result.boxes.xyxy.cpu().numpy()
             raw_kps = (
                 pose_result.keypoints.data.cpu().numpy()
@@ -2322,6 +2377,12 @@ class CameraZoneAnalyzer:
                         float(pb[2]) / max(1, frame_w),
                         float(pb[3]) / max(1, frame_h),
                     )
+                    matches_verified_seat = self._matches_verified_recent_seat(pb_norm, now)
+                    # Stage-2 Low-Conf Continuation Gate: low-conf (0.16..pose_confidence) boxes ONLY survive
+                    # inside an already-verified employee's recent seated spot (zero empty-chair ghosts!)
+                    if p_conf_i < float(thresholds.pose_confidence) and not matches_verified_seat:
+                        keep_pose_mask[idx] = False
+                        continue
                     bw_p = pb_norm[2] - pb_norm[0]
                     bh_p = pb_norm[3] - pb_norm[1]
                     p_area_n = max(1e-6, bw_p * bh_p)
@@ -2379,8 +2440,9 @@ class CameraZoneAnalyzer:
                         pose_is_corroborated[idx] = corroborated_by_obj
                         if not corroborated_by_obj:
                             # Sub-rule 1a: ANY non-person 80-class semantic detection (chair, bag, plant, tv,
-                            # suitcase, monitor, etc.) overlapping an uncorroborated pose immediately vetoes it!
-                            if p_conf_i < 0.78 and non_person_objs_live:
+                            # suitcase, monitor, etc.) overlapping an uncorroborated pose immediately vetoes it
+                            # (except an already-verified seated employee whose clear head/face is visible above chair!)
+                            if p_conf_i < 0.78 and non_person_objs_live and not (matches_verified_seat and head_max >= 0.26):
                                 veto_by_non_person = False
                                 for np_o in non_person_objs_live:
                                     np_b = np_o["bbox_norm"]
@@ -2394,13 +2456,15 @@ class CameraZoneAnalyzer:
                                     keep_pose_mask[idx] = False
                                     continue
                             # Sub-rule 1b: Uncorroborated nano-pose ghost (e.g. Christmas tree 0.467, empty chair,
-                            # chair backrest behind seated person) below 0.58 is rejected on Frame 1!
-                            if p_conf_i < 0.58:
-                                keep_pose_mask[idx] = False
-                                continue
-                            if p_conf_i < 0.68 and n_kp35 < 5:
-                                keep_pose_mask[idx] = False
-                                continue
+                            # chair backrest behind seated person) below 0.58 is rejected on Frame 1 —
+                            # NEVER assassinate an already-verified rear-seated employee peeking behind a coworker!
+                            if not matches_verified_seat:
+                                if p_conf_i < 0.58:
+                                    keep_pose_mask[idx] = False
+                                    continue
+                                if p_conf_i < 0.68 and n_kp35 < 5:
+                                    keep_pose_mask[idx] = False
+                                    continue
                 # Suppress split duplicate lower-body fragment overlapping a higher-conf full-body pose
                 valid_indices = [i for i in range(len(raw_boxes)) if keep_pose_mask[i]]
                 p_confs = sv_pose_all.confidence if sv_pose_all.confidence is not None else np.ones(len(raw_boxes))
@@ -2448,44 +2512,80 @@ class CameraZoneAnalyzer:
         extra_xyxy: list[np.ndarray] = []
         extra_conf: list[float] = []
         extra_cls: list[int] = []
+        obj_fusion_pairs: list[tuple[np.ndarray, float]] = []
         if len(obj_person_sv) > 0:
             for idx, o_box in enumerate(obj_person_sv.xyxy):
                 c_val = float(obj_person_sv.confidence[idx]) if obj_person_sv.confidence is not None else thresholds.object_confidence
-                max_iou = 0.0
-                max_contain = 0.0
-                best_contain_p_idx = -1
-                for p_idx, p_box in enumerate(pose_sv.xyxy):
-                    iou_val = _bbox_iou(o_box, p_box)
-                    if iou_val > max_iou:
-                        max_iou = iou_val
-                    cont_val = _bbox_containment(o_box, p_box)
-                    if cont_val > max_contain:
-                        max_contain = cont_val
-                        best_contain_p_idx = p_idx
-                distinct_rear_head = False
-                if max_iou < 0.35 and max_contain >= 0.55 and c_val >= 0.52 and best_contain_p_idx >= 0:
-                    # Distinct-Head Rescue: when foreground Meethanshu's pose box stretches upward over rear Parul
-                    # (containment=1.0, IoU~0.22), preserve RF-DETR's strong rear person box if heads are >=0.10 apart!
-                    if filtered_pose_kps is not None and best_contain_p_idx < len(filtered_pose_kps):
-                        pkp = filtered_pose_kps[best_contain_p_idx]
-                        ph_pts = [
-                            (float(pkp[hi, 0]) / max(1, frame_w), float(pkp[hi, 1]) / max(1, frame_h))
-                            for hi in range(min(5, len(pkp)))
-                            if float(pkp[hi, 2]) >= 0.30
-                        ]
-                        if ph_pts:
-                            phx = sum(p[0] for p in ph_pts) / len(ph_pts)
-                            phy = sum(p[1] for p in ph_pts) / len(ph_pts)
-                            ocx = ((float(o_box[0]) + float(o_box[2])) * 0.5) / max(1, frame_w)
-                            ohy = (float(o_box[1]) + 0.18 * max(1.0, float(o_box[3]) - float(o_box[1]))) / max(1, frame_h)
-                            # Strictly ABOVE foreground pose head (phy - ohy >= 0.08) so lap/leg fragments below
-                            # a seated person's head are NEVER rescued, while rear seated staff (Parul behind Meethanshu) ARE!
-                            if (phy - ohy) >= 0.08 and math.hypot(ocx - phx, ohy - phy) >= 0.10:
-                                distinct_rear_head = True
-                if (max_iou < 0.35 and max_contain < 0.55) or distinct_rear_head:
-                    extra_xyxy.append(o_box)
-                    extra_conf.append(c_val)
-                    extra_cls.append(0)
+                obj_fusion_pairs.append((o_box, c_val))
+        elif (
+            detect_result is None
+            and has_fresh_obj_scan
+            and (now - self._cached_objects_at) <= 0.65
+            and obj_persons_live
+            and self._verified_seated_tracks
+        ):
+            # Inter-scan async continuity (iGPU): reuse fresh (<0.65s) cached obj_person boxes ONLY at
+            # already-verified seated spots so rear-seated staff never blink off on 2 of every 3 frames!
+            for op in obj_persons_live:
+                obn = op.get("bbox_norm")
+                if not obn or len(obn) != 4:
+                    continue
+                obn_t = (float(obn[0]), float(obn[1]), float(obn[2]), float(obn[3]))
+                if not self._matches_verified_recent_seat(obn_t, now):
+                    continue
+                o_px = np.array(
+                    [obn_t[0] * frame_w, obn_t[1] * frame_h, obn_t[2] * frame_w, obn_t[3] * frame_h],
+                    dtype=np.float32,
+                )
+                obj_fusion_pairs.append((o_px, float(op.get("conf", thresholds.object_confidence))))
+
+        for o_box, c_val in obj_fusion_pairs:
+            o_norm_f = (
+                float(o_box[0]) / max(1, frame_w),
+                float(o_box[1]) / max(1, frame_h),
+                float(o_box[2]) / max(1, frame_w),
+                float(o_box[3]) / max(1, frame_h),
+            )
+            is_verified_rear = self._matches_verified_recent_seat(o_norm_f, now)
+            max_iou = 0.0
+            max_contain = 0.0
+            best_contain_p_idx = -1
+            for p_idx, p_box in enumerate(pose_sv.xyxy):
+                iou_val = _bbox_iou(o_box, p_box)
+                if iou_val > max_iou:
+                    max_iou = iou_val
+                cont_val = _bbox_containment(o_box, p_box)
+                if cont_val > max_contain:
+                    max_contain = cont_val
+                    best_contain_p_idx = p_idx
+            distinct_rear_head = False
+            req_iou_cap = 0.48 if is_verified_rear else 0.35
+            req_c_min = 0.36 if is_verified_rear else 0.52
+            req_dy = 0.06 if is_verified_rear else 0.08
+            req_dist = 0.08 if is_verified_rear else 0.10
+            if max_iou < req_iou_cap and max_contain >= 0.50 and c_val >= req_c_min and best_contain_p_idx >= 0:
+                # Distinct-Head Rescue: when foreground Meethanshu's pose box stretches upward over rear Parul
+                # (containment=1.0, IoU~0.22), preserve rear person box if heads are distinctly separated!
+                if filtered_pose_kps is not None and best_contain_p_idx < len(filtered_pose_kps):
+                    pkp = filtered_pose_kps[best_contain_p_idx]
+                    ph_pts = [
+                        (float(pkp[hi, 0]) / max(1, frame_w), float(pkp[hi, 1]) / max(1, frame_h))
+                        for hi in range(min(5, len(pkp)))
+                        if float(pkp[hi, 2]) >= 0.30
+                    ]
+                    if ph_pts:
+                        phx = sum(p[0] for p in ph_pts) / len(ph_pts)
+                        phy = sum(p[1] for p in ph_pts) / len(ph_pts)
+                        ocx = ((float(o_box[0]) + float(o_box[2])) * 0.5) / max(1, frame_w)
+                        ohy = (float(o_box[1]) + 0.18 * max(1.0, float(o_box[3]) - float(o_box[1]))) / max(1, frame_h)
+                        # Strictly ABOVE foreground pose head so lap/leg fragments below a seated person's head
+                        # are NEVER rescued, while rear seated staff (Parul behind Meethanshu) ARE!
+                        if (phy - ohy) >= req_dy and math.hypot(ocx - phx, ohy - phy) >= req_dist:
+                            distinct_rear_head = True
+            if (max_iou < 0.35 and max_contain < 0.55) or distinct_rear_head:
+                extra_xyxy.append(o_box)
+                extra_conf.append(c_val)
+                extra_cls.append(0)
 
         if len(pose_sv) > 0 and extra_xyxy:
             fused_xyxy = np.vstack([pose_sv.xyxy, np.array(extra_xyxy, dtype=np.float32)])
@@ -2784,6 +2884,68 @@ class CameraZoneAnalyzer:
             # Restore original track ordering for deterministic downstream behavior
             keep_tids_live = {t for t, _, _ in live_filtered_tracks}
             tracked_persons = [tp for tp in tracked_persons if tp[0] in keep_tids_live]
+
+        # Record real detections for verified seated tracks & apply 4s Foreground-Occlusion Coasting
+        # so a verified rear employee (e.g. Parul behind Meethanshu) never blinks off during brief lean-overs!
+        live_tids_now: set[int] = set()
+        live_emp_ids_now: set[int] = set()
+        live_boxes_norm_now: list[tuple[int, tuple[float, float, float, float]]] = []
+        for t_cur, b_cur, _ in tracked_persons:
+            live_tids_now.add(t_cur)
+            bn_cur = (
+                max(0.0, min(1.0, float(b_cur[0]) / max(1, frame_w))),
+                max(0.0, min(1.0, float(b_cur[1]) / max(1, frame_h))),
+                max(0.0, min(1.0, float(b_cur[2]) / max(1, frame_w))),
+                max(0.0, min(1.0, float(b_cur[3]) / max(1, frame_h))),
+            )
+            live_boxes_norm_now.append((t_cur, bn_cur))
+            id_cur = id_map_pre.get(t_cur) or {}
+            emp_cur = id_cur.get("employee_id")
+            if emp_cur is not None:
+                live_emp_ids_now.add(int(emp_cur))
+            if emp_cur is not None or t_cur in face_ok_set:
+                self._verified_seated_tracks[t_cur] = {
+                    "emp_id": int(emp_cur) if emp_cur is not None else None,
+                    "bbox_norm": bn_cur,
+                    "bbox_px": np.array(b_cur, dtype=np.float32).copy(),
+                    "last_real_det_ts": now,
+                    "conf": float(person_det_conf.get(t_cur, 0.65)),
+                }
+
+        if self._verified_seated_tracks and live_boxes_norm_now:
+            for v_tid, v_rec in list(self._verified_seated_tracks.items()):
+                if v_tid in live_tids_now:
+                    continue
+                v_emp = v_rec.get("emp_id")
+                if v_emp is not None and int(v_emp) in live_emp_ids_now:
+                    continue
+                miss_age = now - float(v_rec["last_real_det_ts"])
+                if miss_age < 0.0 or miss_age > 4.0:
+                    continue
+                sb = v_rec["bbox_norm"]
+                # Never coast if another same-depth active track already replaced this exact seat
+                if any(
+                    self._norm_box_iou(sb, lb) >= 0.35 and abs(lb[3] - sb[3]) <= 0.06
+                    for _, lb in live_boxes_norm_now
+                ):
+                    continue
+                # Coast ONLY while a foreground active person (strictly closer: y2 > sb.y2 + 0.05)
+                # physically overlaps/blocks the rear seated employee's spot!
+                blocked_by_fg = False
+                for _, fg_b in live_boxes_norm_now:
+                    if fg_b[3] <= (sb[3] + 0.05):
+                        continue
+                    h_ov = min(fg_b[2] + 0.04, sb[2] + 0.04) - max(fg_b[0] - 0.04, sb[0] - 0.04)
+                    v_ov = (fg_b[1] <= sb[3] + 0.06) and (fg_b[3] >= sb[1] - 0.02)
+                    if h_ov >= 0.02 and v_ov:
+                        blocked_by_fg = True
+                        break
+                if blocked_by_fg:
+                    tracked_persons.append((v_tid, v_rec["bbox_px"].copy(), None))
+                    person_det_conf[v_tid] = float(v_rec.get("conf", 0.60))
+                    live_tids_now.add(v_tid)
+                    if v_emp is not None:
+                        live_emp_ids_now.add(int(v_emp))
 
         # Prune stale per-track consensus counters for vanished tracks
         for stale_t in [k for k in list(self._track_first_seen_ts.keys()) if k not in active_tids_pre and (now - self._track_first_seen_ts[k]) > 30.0]:

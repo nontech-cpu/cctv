@@ -2861,3 +2861,123 @@ def test_parul_seated_under_main_door_walking_left_to_inner_door_never_fires_mai
     m_d.update_departures_when_empty(now=41.6, door_zones=door_zones)
     _, dep_d, inner_d = m_d.get_departure_summary()
     assert 901 in dep_d and 901 not in inner_d, f"Scenario D: Real MAIN_DOOR exit for Parul failed! dep={dep_d}, inner={inner_d}"
+
+
+def test_rear_seated_verified_parul_never_blinks_behind_foreground_meethanshu():
+    """Verify rear-seated verified Parul behind foreground Meethanshu survives low-conf (0.24) pose, uncorroborated <5kp Signal C, inter-scan obj drop, and <=4s foreground coasting, while unverified chair ghosts stay blocked."""
+    from types import SimpleNamespace
+    from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray):
+            self._arr = np.asarray(arr, dtype=np.float32)
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    class _FakeBoxes:
+        def __init__(self, xyxy: np.ndarray, conf: np.ndarray, cls: np.ndarray):
+            self.xyxy = _FakeTensor(xyxy)
+            self.conf = _FakeTensor(conf)
+            self.cls = _FakeTensor(cls)
+            self.id = None
+            self.is_track = False
+
+        def __len__(self):
+            return len(self.xyxy._arr)
+
+    def _make_pose_result(boxes_xyxy: list[list[float]], confs: list[float], kps_list: list[np.ndarray]):
+        arr_b = np.asarray(boxes_xyxy, dtype=np.float32)
+        arr_c = np.asarray(confs, dtype=np.float32)
+        arr_cls = np.zeros(len(boxes_xyxy), dtype=np.float32)
+        arr_k = np.stack(kps_list, axis=0).astype(np.float32)
+        boxes_obj = _FakeBoxes(arr_b, arr_c, arr_cls)
+        kps_obj = SimpleNamespace(data=_FakeTensor(arr_k))
+        return SimpleNamespace(boxes=boxes_obj, keypoints=kps_obj, obb=None, masks=None, names={0: "person"}, orig_shape=(360, 640))
+
+    def _make_det_result(boxes_xyxy: list[list[float]], confs: list[float], clss: list[int]):
+        arr_b = np.asarray(boxes_xyxy, dtype=np.float32)
+        arr_c = np.asarray(confs, dtype=np.float32)
+        arr_cls = np.asarray(clss, dtype=np.float32)
+        boxes_obj = _FakeBoxes(arr_b, arr_c, arr_cls)
+        return SimpleNamespace(boxes=boxes_obj, obb=None, masks=None, names={0: "person"}, orig_shape=(360, 640))
+
+    def _kps_full(x1, y1, x2, y2, n_visible=12):
+        k = np.zeros((17, 3), dtype=np.float32)
+        cx = 0.5 * (x1 + x2)
+        w = x2 - x1
+        h = y2 - y1
+        # Head (0..4) + Shoulders (5..6)
+        k[0] = [cx, y1 + 0.14 * h, 0.85]
+        k[1] = [cx - 0.08 * w, y1 + 0.12 * h, 0.80]
+        k[2] = [cx + 0.08 * w, y1 + 0.12 * h, 0.80]
+        k[5] = [cx - 0.28 * w, y1 + 0.34 * h, 0.82]
+        k[6] = [cx + 0.28 * w, y1 + 0.34 * h, 0.82]
+        if n_visible >= 10:
+            k[7] = [cx - 0.32 * w, y1 + 0.54 * h, 0.78]
+            k[8] = [cx + 0.32 * w, y1 + 0.54 * h, 0.78]
+            k[9] = [cx - 0.20 * w, y1 + 0.70 * h, 0.75]
+            k[10] = [cx + 0.20 * w, y1 + 0.70 * h, 0.75]
+            k[11] = [cx - 0.22 * w, y1 + 0.74 * h, 0.75]
+            k[12] = [cx + 0.22 * w, y1 + 0.74 * h, 0.75]
+        return k
+
+    # Coordinates matching the exact 12:03 video: Meethanshu in foreground, Parul peeking directly behind him!
+    meeth_box = [200.0, 165.0, 355.0, 330.0]   # (0.31..0.55, 0.46..0.92)
+    parul_box = [220.0, 136.0, 282.0, 198.0]   # (0.34..0.44, 0.38..0.55)
+    ghost_box = [480.0, 220.0, 560.0, 310.0]   # empty chair ghost elsewhere!
+
+    analyzer = CameraZoneAnalyzer(camera_id=1)
+    thresholds = DynamicThresholds(pose_confidence=0.35, object_confidence=0.35, attendance_enabled=True)
+    gray1 = np.full((360, 640), 100, dtype=np.uint8)
+    gray2 = np.full((360, 640), 112, dtype=np.uint8)
+
+    # Tick 1 & 2: Both Meethanshu and Parul detected strongly + corroborated by obj_person -> both tracks born!
+    pose_init = _make_pose_result(
+        [meeth_box, parul_box],
+        [0.88, 0.65],
+        [_kps_full(*meeth_box, n_visible=12), _kps_full(*parul_box, n_visible=12)],
+    )
+    det_init = _make_det_result([meeth_box, parul_box], [0.89, 0.72], [0, 0])
+    analyzer.process_frame((360, 640), pose_init, det_init, thresholds, now=10.0, frame_gray=gray1)
+    analyzer.process_frame((360, 640), pose_init, det_init, thresholds, now=10.2, frame_gray=gray2)
+    assert len(analyzer.last_overlay_persons) == 2
+    meeth_tid = max(analyzer.last_overlay_persons, key=lambda p: p["bbox_norm"][3])["tid"]
+    parul_tid = min(analyzer.last_overlay_persons, key=lambda p: p["bbox_norm"][3])["tid"]
+    verified_ids = {
+        meeth_tid: {"employee_id": 101, "name": "Meethanshu", "role": "employee", "confidence": 0.90},
+        parul_tid: {"employee_id": 102, "name": "Parul", "role": "employee", "confidence": 0.88},
+    }
+    # Tick 3: Seed verified identities into analyzer
+    analyzer.process_frame((360, 640), pose_init, det_init, thresholds, now=10.4, frame_gray=gray1, track_identities=verified_ids)
+
+    # Tick 4: Meethanshu claims the ONLY obj_person box; Parul drops to 0.24 conf with ONLY 3 visible head/shoulder keypoints;
+    # AND an unverified empty-chair ghost also appears at 0.24 conf -> Parul MUST survive, ghost MUST be blocked!
+    parul_head_only_kps = _kps_full(*parul_box, n_visible=4)
+    parul_head_only_kps[2, 2] = 0.10  # only 3 keypoints >= 0.35 (nose, left eye, left/right shoulders -> < 5!)
+    parul_head_only_kps[6, 2] = 0.10
+    pose_low = _make_pose_result(
+        [meeth_box, parul_box, ghost_box],
+        [0.89, 0.24, 0.24],
+        [_kps_full(*meeth_box, n_visible=12), parul_head_only_kps, _kps_full(*ghost_box, n_visible=12)],
+    )
+    det_meeth_only = _make_det_result([meeth_box], [0.90], [0])
+    analyzer.process_frame((360, 640), pose_low, det_meeth_only, thresholds, now=10.8, frame_gray=gray2, track_identities=verified_ids)
+    names_t4 = {p["employee_name"] for p in analyzer.last_overlay_persons}
+    assert "Parul" in names_t4 and "Meethanshu" in names_t4, f"Verified rear Parul dropped at 0.24 conf/<5kps: {analyzer.last_overlay_persons}"
+    assert len(analyzer.last_overlay_persons) == 2, f"Unverified 0.24 chair ghost leaked through: {analyzer.last_overlay_persons}"
+
+    # Tick 5 (+1.5s): Meethanshu completely covers Parul (0 detections for Parul, detect_result=None) ->
+    # 4s Foreground-Occlusion Coasting MUST hold Parul steady without blinking!
+    pose_meeth_only = _make_pose_result([meeth_box], [0.89], [_kps_full(*meeth_box, n_visible=12)])
+    analyzer.process_frame((360, 640), pose_meeth_only, None, thresholds, now=12.3, frame_gray=gray1, track_identities=verified_ids)
+    names_t5 = {p["employee_name"] for p in analyzer.last_overlay_persons}
+    assert "Parul" in names_t5, f"Foreground-occlusion coasting failed to hold Parul at +1.5s: {analyzer.last_overlay_persons}"
+
+    # Tick 6 (+5.0s > 4.0s coasting limit): Parul still undetected -> coasting MUST expire cleanly so real exits are unaffected!
+    analyzer.process_frame((360, 640), pose_meeth_only, None, thresholds, now=16.0, frame_gray=gray2, track_identities=verified_ids)
+    names_t6 = {p["employee_name"] for p in analyzer.last_overlay_persons}
+    assert "Parul" not in names_t6, f"Coasting failed to expire after >4.0s: {analyzer.last_overlay_persons}"
