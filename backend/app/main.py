@@ -37,7 +37,7 @@ from app.auto_detect import (
 from app.config import get_settings
 from app.database import SessionLocal, engine, get_db, init_db
 from app.middleware import LicenseCheckMiddleware, validate_license_key
-from app.models import AlertEvent, AttendanceLog, Camera, Employee, PhoneUsageSession, SystemSettings, Zone, utcnow
+from app.models import AlertEvent, AttendanceLog, AttendanceSession, Camera, Employee, PhoneUsageSession, SystemSettings, Zone, utcnow
 from app.rule_engine import (
     apply_zone_observation,
     attendance_to_out,
@@ -1661,6 +1661,38 @@ def list_attendance_logs(
     rows = query.order_by(AttendanceLog.first_seen_at.asc()).all()
     camera_names = {int(cid): str(cname) for cid, cname in db.query(Camera.id, Camera.name).all()}
     return [attendance_to_out(log, emp, camera_names=camera_names) for log, emp in rows]
+
+
+@app.delete("/api/attendance/{log_id}")
+async def delete_attendance_log(log_id: int, db: Session = Depends(get_db)):
+    """Admin cleanup: delete a mistaken attendance record, its sessions, and today's arrival alert."""
+    log = db.query(AttendanceLog).filter(AttendanceLog.id == log_id).first()
+    if not log:
+        raise HTTPException(status_code=404, detail="Attendance log not found")
+    emp = db.query(Employee).filter(Employee.id == log.employee_id).first()
+    emp_name = emp.name if emp else ""
+    target_date = log.date_str
+    db.query(AttendanceSession).filter(AttendanceSession.attendance_log_id == log.id).delete()
+    if emp_name:
+        # Resolve any active arrival/exit alert created today for this mistaken entry
+        for al in (
+            db.query(AlertEvent)
+            .filter(
+                AlertEvent.event_type.in_(["EMPLOYEE_ARRIVED", "EMPLOYEE_DEPARTED", "EMPLOYEE_RETURNED"]),
+                AlertEvent.status == "ACTIVE",
+            )
+            .all()
+        ):
+            if al.message and al.message.startswith(emp_name):
+                al.status = "RESOLVED"
+                al.resolved_at = utcnow()
+                al.resolved_by = "Admin Delete"
+    db.delete(log)
+    db.commit()
+    await ws_manager.broadcast_dashboard(
+        {"type": "attendance_updated", "payload": {"date_str": target_date, "deleted_id": log_id}}
+    )
+    return {"ok": True, "deleted_id": log_id, "employee_name": emp_name, "date_str": target_date}
 
 
 @app.get("/api/attendance/export")

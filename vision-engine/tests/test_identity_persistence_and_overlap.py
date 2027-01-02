@@ -2283,6 +2283,20 @@ def test_high_margin_instant_1hit_lock_blocks_low_margin_lookalike_swaps(tmp_pat
     matcher._reid_init_attempted = True
 
     frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+    # Tier 1 Absent Protection: 0.39 single frame MUST NOT mint first arrival for an absent employee!
+    ids_absent, _ = matcher.identify_tracks(
+        raw_frame_bgr=frame,
+        tracked_norms=[(9, (0.35, 0.10, 0.58, 0.85))],
+        head_norms={9: (0.46, 0.20)},
+        now=98.0,
+        match_threshold=0.37,
+        face_match_margin=0.10,
+        enable_body_reid=False,
+    )
+    assert 9 not in ids_absent, f"Tier 1 absent protection failed: 0.39 single hit falsely marked absent Anil present: {ids_absent}"
+
+    # Tier 2 Same-Day Re-Lock: once Anil is already verified today, high-margin 0.39 locks instantly on Hit #1!
+    matcher._face_verified_today.add(401)
     ids_1, _ = matcher.identify_tracks(
         raw_frame_bgr=frame,
         tracked_norms=[(10, (0.35, 0.10, 0.58, 0.85))],
@@ -2292,7 +2306,7 @@ def test_high_margin_instant_1hit_lock_blocks_low_margin_lookalike_swaps(tmp_pat
         face_match_margin=0.10,
         enable_body_reid=False,
     )
-    assert ids_1.get(10, {}).get("name") == "Anil", f"High-margin 0.39 overhead face failed instant 1-hit lock: {ids_1}"
+    assert ids_1.get(10, {}).get("name") == "Anil", f"High-margin 0.39 overhead face failed same-day 1-hit re-lock: {ids_1}"
     assert matcher._track_states[10].strong_face_verified is True
 
     # Now test ambiguous lookalike (0.39 vs 0.34, margin=0.05): MUST NOT lock!
@@ -2981,3 +2995,96 @@ def test_rear_seated_verified_parul_never_blinks_behind_foreground_meethanshu():
     analyzer.process_frame((360, 640), pose_meeth_only, None, thresholds, now=16.0, frame_gray=gray2, track_identities=verified_ids)
     names_t6 = {p["employee_name"] for p in analyzer.last_overlay_persons}
     assert "Parul" not in names_t6, f"Coasting failed to expire after >4.0s: {analyzer.last_overlay_persons}"
+
+
+def test_absent_employee_never_falsely_marked_present_on_masked_or_side_face(tmp_path):
+    """Tier 1 First-Arrival Security Gate: absent Pari MUST NEVER lock on 1-hit 0.42 masked/side frame or 2-hit 0.39 pooled frames, while real Pari locks cleanly on 0.56 frontal 1-hit OR 3x 0.46 consensus over >=0.8s."""
+    import math
+    from app.face_attendance import FaceAttendanceMatcher
+
+    rng = np.random.default_rng(950)
+
+    def _unit(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    v_pari = _unit(rng.standard_normal(512))
+    raw_m = rng.standard_normal(512)
+    v_mitali = _unit(raw_m - float(np.dot(v_pari, raw_m)) * v_pari)
+    raw_n = rng.standard_normal(512)
+    v_noise = _unit(raw_n - float(np.dot(v_pari, raw_n)) * v_pari - float(np.dot(v_mitali, raw_n)) * v_mitali)
+
+    # Masked/side Mitali noisy spike against absent Pari: sim(Pari)=0.42, sim(Mitali)=0.22 -> margin=0.20!
+    emb_masked_spike = _unit(0.42 * v_pari + 0.22 * v_mitali + math.sqrt(1.0 - 0.42**2 - 0.22**2) * v_noise)
+    # Noisy 0.39 pooled frames against absent Pari
+    emb_noisy_pool = _unit(0.39 * v_pari + 0.20 * v_mitali + math.sqrt(1.0 - 0.39**2 - 0.20**2) * v_noise)
+    # Real Pari semi-frontal 0.47 (margin 0.27)
+    emb_pari_real_47 = _unit(0.47 * v_pari + 0.20 * v_mitali + math.sqrt(1.0 - 0.47**2 - 0.20**2) * v_noise)
+    # Real Pari clear frontal 0.56 (margin 0.41)
+    emb_pari_frontal_56 = _unit(0.56 * v_pari + 0.15 * v_mitali + math.sqrt(1.0 - 0.56**2 - 0.15**2) * v_noise)
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees([
+        {"id": 501, "name": "Pari", "role": "employee", "active": True, "face_embeddings": [v_pari.tolist()]},
+        {"id": 502, "name": "Mitali", "role": "employee", "active": True, "face_embeddings": [v_mitali.tolist()]},
+    ])
+
+    state = {"emb": emb_masked_spike, "det": 0.72, "fw": 46.0}
+
+    class _MockDet950:
+        def detect(self, img, *args, **kwargs):
+            h, w = img.shape[:2]
+            fw = float(state["fw"])
+            fx, fy = w * 0.42, h * 0.16
+            return np.array(
+                [[
+                    fx, fy, fw, fw,
+                    fx + fw * 0.30, fy + fw * 0.35,
+                    fx + fw * 0.70, fy + fw * 0.35,
+                    fx + fw * 0.50, fy + fw * 0.55,
+                    fx + fw * 0.34, fy + fw * 0.76,
+                    fx + fw * 0.66, fy + fw * 0.76,
+                    float(state["det"]),
+                ]],
+                dtype=np.float32,
+            )
+
+    class _MockRec950:
+        def align_crop(self, img, face):
+            return np.zeros((112, 112, 3), dtype=np.uint8)
+
+        def feature(self, aligned):
+            return state["emb"]
+
+        def feature_tta(self, aligned):
+            return state["emb"]
+
+    matcher._detector = _MockDet950()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = _MockRec950()
+    matcher._reid_init_attempted = True
+    frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+
+    # 1. Absent Pari: 1-frame 0.42 masked/side spike MUST NOT lock!
+    ids_1, att_1 = matcher.identify_tracks(frame, [(1, (0.35, 0.10, 0.58, 0.85))], head_norms={1: (0.46, 0.20)}, now=10.0, enable_body_reid=False)
+    assert 1 not in ids_1 and not att_1, f"Absent Pari falsely marked present on 1-frame 0.42 spike: {ids_1}"
+
+    # 2. Absent Pari: 2 noisy 0.39 pooled frames MUST NOT lock!
+    state["emb"] = emb_noisy_pool
+    matcher.identify_tracks(frame, [(2, (0.35, 0.10, 0.58, 0.85))], head_norms={2: (0.46, 0.20)}, now=20.0, enable_body_reid=False)
+    ids_2, att_2 = matcher.identify_tracks(frame, [(2, (0.35, 0.10, 0.58, 0.85))], head_norms={2: (0.46, 0.20)}, now=21.2, enable_body_reid=False)
+    assert 2 not in ids_2 and not att_2, f"Absent Pari falsely marked present via 2-frame 0.39 pooled guess: {ids_2}"
+
+    # 3. Real Pari showing 3 consistent 0.47 semi-frontal faces spanning >=0.8s -> MUST lock cleanly on Hit #3!
+    state["emb"] = emb_pari_real_47
+    ids_3a, _ = matcher.identify_tracks(frame, [(3, (0.35, 0.10, 0.58, 0.85))], head_norms={3: (0.46, 0.20)}, now=30.0, enable_body_reid=False)
+    ids_3b, _ = matcher.identify_tracks(frame, [(3, (0.35, 0.10, 0.58, 0.85))], head_norms={3: (0.46, 0.20)}, now=30.4, enable_body_reid=False)
+    ids_3c, att_3c = matcher.identify_tracks(frame, [(3, (0.35, 0.10, 0.58, 0.85))], head_norms={3: (0.46, 0.20)}, now=31.0, enable_body_reid=False)
+    assert 3 not in ids_3a and 3 not in ids_3b, "Should wait for 3rd consistent hit before first arrival at 0.47"
+    assert ids_3c.get(3, {}).get("name") == "Pari" and len(att_3c) == 1, f"Real Pari 3-hit 0.47 consensus failed: {ids_3c}"
+
+    # 4. Fresh matcher: Real Pari showing crystal-clear 0.56 frontal face -> MUST lock cleanly on Hit #1!
+    matcher._face_verified_today.clear()
+    state["emb"] = emb_pari_frontal_56
+    ids_4, att_4 = matcher.identify_tracks(frame, [(4, (0.35, 0.10, 0.58, 0.85))], head_norms={4: (0.46, 0.20)}, now=40.0, enable_body_reid=False)
+    assert ids_4.get(4, {}).get("name") == "Pari" and len(att_4) == 1, f"Real Pari 0.56 frontal 1-hit failed: {ids_4}"

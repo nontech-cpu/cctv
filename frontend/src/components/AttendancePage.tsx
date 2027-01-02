@@ -273,6 +273,19 @@ export function AttendancePage({ attendanceVersion }: Props) {
     }
   };
 
+  const handleDeleteAttendanceLog = async (row: AttendanceLog) => {
+    if (!window.confirm(`Remove mistaken attendance record for ${row.employee_name} on ${row.date_str}?`)) {
+      return;
+    }
+    try {
+      await api.deleteAttendanceLog(row.id);
+      setStatusMsg(`Removed attendance record for ${row.employee_name} (${row.date_str}).`);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to remove attendance record.");
+    }
+  };
+
   const insideCount = logs.filter((l) => l.is_currently_present).length;
   const onTimeCount = logs.filter((l) => l.status !== "LATE").length;
   const lateCount = logs.filter((l) => l.status === "LATE").length;
@@ -594,7 +607,21 @@ export function AttendancePage({ attendanceVersion }: Props) {
                             </div>
                           </td>
                           <td className="py-3 pl-3 text-right font-mono text-slate-400">
-                            {(row.match_confidence * 100).toFixed(0)}%
+                            <div className="inline-flex items-center justify-end gap-2">
+                              <span>{(row.match_confidence * 100).toFixed(0)}%</span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDeleteAttendanceLog(row);
+                                }}
+                                className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-400"
+                                title={`Remove mistaken attendance for ${row.employee_name}`}
+                                aria-label={`Delete attendance for ${row.employee_name}`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
 

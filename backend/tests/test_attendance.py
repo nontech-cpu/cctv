@@ -1159,3 +1159,72 @@ def test_retroactive_inner_door_override_cancels_pending_main_exit_before_alert(
         assert alerts == [], f"False Main Door exit fired after INNER_DOOR override: {alerts}"
     finally:
         db.close()
+
+
+def test_low_confidence_1frame_arrival_blip_blocked_and_admin_delete_attendance():
+    """Single low-conf (<0.52) arrival blip MUST NOT write AttendanceLog or fire Telegram; sustained >=1.5s confirms; DELETE /api/attendance/{id} wipes mistaken record."""
+    from fastapi.testclient import TestClient
+    from app.main import app as fastapi_app
+    from app.rule_engine import clear_pending_arrivals
+
+    clear_pending_arrivals()
+    db = SessionLocal()
+    try:
+        db.query(AttendanceLog).delete()
+        db.query(Employee).delete()
+        db.query(Camera).delete()
+        db.commit()
+
+        cam = Camera(name="Office Cam Arrival Gate", source="0", location="Main", enabled=True)
+        db.add(cam)
+        db.commit()
+        db.refresh(cam)
+
+        settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
+        if settings is None:
+            settings = SystemSettings(id=1)
+            db.add(settings)
+        settings.attendance_enabled = True
+
+        emp_pari = Employee(name="Pari", role="employee", shift_start_time="10:00", shift_end_time="19:00", notify_owner_on_arrival=True, active=True)
+        db.add(emp_pari)
+        db.commit()
+        db.refresh(emp_pari)
+
+        local_tz = datetime.now().astimezone().tzinfo
+
+        def _t(hh: int, mm: int, ss: int = 0):
+            lt = datetime(2027, 1, 2, hh, mm, ss, tzinfo=local_tz)
+            return lt.astimezone(timezone.utc).replace(tzinfo=None), lt
+
+        # Single 0.42 blip for absent Pari -> ZERO AttendanceLog & ZERO Telegram arrival!
+        t0, lt0 = _t(12, 10, 0)
+        _, alerts_blip = process_attendance_observations(
+            db, cam.id,
+            [AttendanceObservation(employee_id=emp_pari.id, track_id=5, confidence=0.42)],
+            settings, now=t0, local_now_override=lt0, exit_gate_configured=True,
+        )
+        assert alerts_blip == []
+        assert db.query(AttendanceLog).filter(AttendanceLog.employee_id == emp_pari.id).count() == 0
+
+        # Sustained 2nd sighting >= 1.5s later -> confirms arrival cleanly!
+        t1, lt1 = _t(12, 10, 2)
+        _, alerts_ok = process_attendance_observations(
+            db, cam.id,
+            [AttendanceObservation(employee_id=emp_pari.id, track_id=5, confidence=0.46)],
+            settings, now=t1, local_now_override=lt1, exit_gate_configured=True,
+        )
+        assert len(alerts_ok) == 1 and alerts_ok[0].event_type == "EMPLOYEE_ARRIVED"
+        log_row = db.query(AttendanceLog).filter(AttendanceLog.employee_id == emp_pari.id).first()
+        assert log_row is not None
+        log_id = log_row.id
+
+        # Admin DELETE /api/attendance/{log_id} cleanly removes mistaken row
+        client = TestClient(fastapi_app)
+        resp = client.delete(f"/api/attendance/{log_id}")
+        assert resp.status_code == 200 and resp.json()["ok"] is True
+        db.expire_all()
+        assert db.query(AttendanceLog).filter(AttendanceLog.id == log_id).first() is None
+    finally:
+        clear_pending_arrivals()
+        db.close()

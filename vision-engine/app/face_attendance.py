@@ -870,6 +870,7 @@ class _TrackIdentityState:
     locked_by_body_reid: bool = False
     strong_face_verified: bool = False
     first_seen_at: float = 0.0
+    candidate_first_at: float = -999.0
     candidate_last_at: float = -999.0
     last_checked_at: float = -999.0
     last_roi_at: float = -999.0
@@ -1616,6 +1617,7 @@ class FaceAttendanceMatcher:
         st.candidate_emp_id = None
         st.candidate_hits = 0
         st.candidate_misses = 0
+        st.candidate_first_at = -999.0
         st.candidate_last_at = -999.0
         st.torso_emp_id = None
         st.torso_hits = 0
@@ -2656,67 +2658,114 @@ class FaceAttendanceMatcher:
                     else:
                         st.candidate_emp_id = matched_prof.employee_id
                         st.candidate_hits = 1
+                        st.candidate_first_at = now
                     st.candidate_last_at = now
 
                     native_fw = float(best_face[2]) / max(1.0, up_scale)
-                    _, _, det_s, eye_sp, yaw_r, _ = _face_geometry(best_face)
+                    _, _, det_s, eye_sp, yaw_r, pitch_r = _face_geometry(best_face)
                     clear_34_desk_face = native_fw >= 28.0 and det_s >= 0.60 and eye_sp >= 0.12 and yaw_r <= 1.45
                     semi_frontal_1hit = (
                         (native_fw >= max(min_face_px, 14.0) and det_s >= 0.48 and eye_sp >= 0.12 and yaw_r <= 1.25)
                         or clear_34_desk_face
                     )
-                    # Production Anti-Swap Margin-Adaptive Biometric Gate:
-                    # - Standard 1-hit lock: sim >= 0.42 + margin >= 0.10 + verified base match
-                    # - High-Margin Instant 1-Hit Lock (multi-employee gallery): sim >= 0.38 + HUGE margin >= 0.14
-                    #   above EVERY other enrolled employee on a clean semi-frontal/3-4 face (zero swap risk!)
+                    # Two-Tier Production Biometric Security Gate:
+                    # - TIER 1 (FIRST ARRIVAL OF THE DAY — employee NOT yet in _face_verified_today):
+                    #   Zero false arrivals for absent staff (e.g. Pari marked present from a masked/side coworker)!
+                    #   Bans 0.35–0.43 1-hit guesses, pooled blurry guesses, and extreme side/masked faces.
+                    # - TIER 2 (ALREADY VERIFIED TODAY): Fast re-lock with tightened pose-cone & base_max guard.
                     sim_margin = (sim - second_max) if len(profiles) >= 2 else 1.0
-                    one_hit_margin_ok = (len(profiles) < 2) or (sim_margin >= max(eff_margin, 0.10))
-                    high_margin_1hit_ok = (len(profiles) >= 2) and (sim_margin >= max(eff_margin + 0.04, 0.14))
-                    multi_hit_margin_ok = (len(profiles) < 2) or (sim_margin >= float(eff_margin))
                     base_max_cand = float(np.max(matched_prof.base_embeddings @ best_eval_emb)) if matched_prof.centroid.shape[0] == best_eval_emb.shape[0] else 0.0
-                    # Extreme side profiles (yaw > 1.45, or small yaw > 1.2) require >= 2 hits or high similarity
-                    side_1hit_min = 0.46 if (yaw_r > 1.2 and not clear_34_desk_face) else max(0.42, eff_match_th)
-                    one_hit_lock = (
-                        (
-                            one_hit_margin_ok
-                            and base_max_cand >= max(0.36, eff_match_th - 0.02)
-                            and (
-                                (
-                                    semi_frontal_1hit
-                                    and sim >= side_1hit_min
-                                    and cent >= max(0.29, eff_match_th - 0.06)
-                                )
-                                or (
-                                    native_fw >= max(min_face_px, 16.0)
-                                    and det_s >= 0.46
-                                    and sim >= max(0.42, side_1hit_min)
-                                    and cent >= max(0.30, eff_match_th - 0.05)
+                    is_verified_today = (
+                        matched_prof.employee_id in self._face_verified_today
+                        or any(
+                            ot != tid
+                            and ot in active_tids
+                            and ost.locked_emp_id == matched_prof.employee_id
+                            for ot, ost in self._track_states.items()
+                        )
+                    )
+
+                    if not is_verified_today:
+                        first_1hit_margin_ok = (len(profiles) < 2) or (sim_margin >= max(eff_margin + 0.06, 0.14))
+                        first_multi_margin_ok = (len(profiles) < 2) or (sim_margin >= max(eff_margin + 0.04, 0.12))
+                        multi_hit_margin_ok = first_multi_margin_ok
+                        one_hit_lock = (
+                            first_1hit_margin_ok
+                            and native_fw >= max(min_face_px, 22.0)
+                            and det_s >= 0.65
+                            and eye_sp >= 0.18
+                            and yaw_r <= 0.80
+                            and (0.20 <= pitch_r <= 0.82)
+                            and sim >= max(0.52, eff_match_th + 0.08)
+                            and base_max_cand >= max(0.50, eff_match_th + 0.06)
+                            and cent >= max(0.40, eff_match_th - 0.02)
+                        )
+                        two_hit_lock = (
+                            first_multi_margin_ok
+                            and st.candidate_hits >= 3
+                            and (now - st.candidate_first_at) >= 0.8
+                            and native_fw >= max(min_face_px, 18.0)
+                            and det_s >= 0.58
+                            and eye_sp >= 0.16
+                            and yaw_r <= 0.95
+                            and (0.18 <= pitch_r <= 0.84)
+                            and sim >= max(0.44, eff_match_th)
+                            and base_max_cand >= max(0.42, eff_match_th - 0.01)
+                            and cent >= max(0.34, eff_match_th - 0.05)
+                        )
+                        pooled_hit_lock = False
+                    else:
+                        one_hit_margin_ok = (len(profiles) < 2) or (sim_margin >= max(eff_margin, 0.10))
+                        high_margin_1hit_ok = (len(profiles) >= 2) and (sim_margin >= max(eff_margin + 0.04, 0.14))
+                        multi_hit_margin_ok = (len(profiles) < 2) or (sim_margin >= float(eff_margin))
+                        # Extreme side profiles (yaw > 1.45, or small yaw > 1.2) require >= 2 hits or high similarity
+                        side_1hit_min = 0.46 if (yaw_r > 1.2 and not clear_34_desk_face) else max(0.42, eff_match_th)
+                        one_hit_lock = (
+                            (
+                                one_hit_margin_ok
+                                and base_max_cand >= max(0.36, eff_match_th - 0.02)
+                                and (
+                                    (
+                                        semi_frontal_1hit
+                                        and sim >= side_1hit_min
+                                        and cent >= max(0.29, eff_match_th - 0.06)
+                                    )
+                                    or (
+                                        native_fw >= max(min_face_px, 16.0)
+                                        and det_s >= 0.46
+                                        and sim >= max(0.42, side_1hit_min)
+                                        and cent >= max(0.30, eff_match_th - 0.05)
+                                    )
                                 )
                             )
+                            or (
+                                high_margin_1hit_ok
+                                and semi_frontal_1hit
+                                and (yaw_r <= 1.2 or clear_34_desk_face)
+                                and sim >= max(0.38, eff_match_th)
+                                and base_max_cand >= max(0.35, eff_match_th - 0.02)
+                                and cent >= max(0.28, eff_match_th - 0.07)
+                            )
                         )
-                        or (
-                            high_margin_1hit_ok
-                            and semi_frontal_1hit
-                            and (yaw_r <= 1.2 or clear_34_desk_face)
-                            and sim >= max(0.38, eff_match_th)
-                            and base_max_cand >= max(0.35, eff_match_th - 0.02)
-                            and cent >= max(0.28, eff_match_th - 0.07)
+                        two_hit_lock = (
+                            st.candidate_hits >= 2
+                            and eye_sp >= 0.08
+                            and yaw_r <= 1.85
+                            and sim >= eff_match_th
+                            and cent >= max(0.26, eff_match_th - 0.06)
+                            and base_max_cand >= max(0.32, eff_match_th - 0.03)
+                            and multi_hit_margin_ok
                         )
-                    )
-                    two_hit_lock = (
-                        st.candidate_hits >= 2
-                        and sim >= eff_match_th
-                        and cent >= max(0.26, eff_match_th - 0.06)
-                        and base_max_cand >= max(0.32, eff_match_th - 0.03)
-                        and multi_hit_margin_ok
-                    )
-                    pooled_hit_lock = (
-                        pooled_prof is not None
-                        and pooled_prof.employee_id == matched_prof.employee_id
-                        and len(st.face_emb_history) >= 2
-                        and pooled_sim >= eff_match_th
-                        and (len(profiles) < 2 or (pooled_sim - pooled_sec) >= float(eff_margin))
-                    )
+                        pooled_hit_lock = (
+                            pooled_prof is not None
+                            and pooled_prof.employee_id == matched_prof.employee_id
+                            and len(st.face_emb_history) >= 2
+                            and eye_sp >= 0.08
+                            and yaw_r <= 1.65
+                            and base_max_cand >= max(0.34, eff_match_th - 0.02)
+                            and pooled_sim >= eff_match_th
+                            and (len(profiles) < 2 or (pooled_sim - pooled_sec) >= float(eff_margin))
+                        )
                     if one_hit_lock or two_hit_lock or pooled_hit_lock:
                         st.locked_emp_id = matched_prof.employee_id
                         st.locked_name = matched_prof.name

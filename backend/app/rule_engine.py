@@ -603,6 +603,16 @@ def attendance_to_out(
     )
 
 
+# Pending first-arrival confirmation buffer: prevents a single low-confidence (<0.52) frame blip
+# from permanently minting an AttendanceLog + Telegram arrival alert for an absent employee!
+_PENDING_ARRIVALS: dict[tuple[int, str, int], tuple[datetime, datetime, int]] = {}
+
+
+def clear_pending_arrivals() -> None:
+    """Clear in-memory pending first-arrival buffer (used in tests and admin resets)."""
+    _PENDING_ARRIVALS.clear()
+
+
 def process_attendance_observations(
     db: Session,
     camera_id: int,
@@ -666,10 +676,27 @@ def process_attendance_observations(
             emp = emps_map.get(emp_id)
             if emp is None:
                 continue
-            seen_emp_ids.add(emp_id)
             log = existing_logs.get(emp_id)
 
             if log is None:
+                # Zero-False-Arrival Confirmation Gate:
+                # - High-confidence Tier-1 frontal biometric match (>=0.52) confirms immediately.
+                # - Lower-confidence (<0.52) brand-new arrival MUST be sustained across >=2 consecutive
+                #   sightings spanning >=1.5s (gap <=8s) before writing AttendanceLog & firing Telegram alert!
+                p_key = (camera_id, date_str, emp_id)
+                obs_conf = float(obs.confidence)
+                if obs_conf < 0.52:
+                    prev_p = _PENDING_ARRIVALS.get(p_key)
+                    if prev_p is None or (now - prev_p[1]).total_seconds() > 8.0 or (now - prev_p[1]).total_seconds() < 0.0:
+                        _PENDING_ARRIVALS[p_key] = (now, now, 1)
+                        continue
+                    first_p, _, hits_p = prev_p
+                    new_hits = hits_p + 1
+                    _PENDING_ARRIVALS[p_key] = (first_p, now, new_hits)
+                    if new_hits < 2 or (now - first_p).total_seconds() < 1.5:
+                        continue
+                _PENDING_ARRIVALS.pop(p_key, None)
+                seen_emp_ids.add(emp_id)
                 shift_dt = _parse_shift_hhmm(emp.shift_start_time, local_now, fallback_hour=10)
                 early_threshold = abs(int(getattr(settings, "early_arrival_threshold_minutes", 15)))
 
@@ -740,6 +767,8 @@ def process_attendance_observations(
                     db.add(alert)
                     created_alerts.append(alert)
             else:
+                seen_emp_ids.add(emp_id)
+                _PENDING_ARRIVALS.pop((camera_id, date_str, emp_id), None)
                 if not log.is_currently_present:
                     prev_dep_route = str(getattr(log, "last_departure_route", "") or "")
                     prev_exit_notified = bool(getattr(log, "exit_alert_sent", False))

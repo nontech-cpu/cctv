@@ -376,6 +376,10 @@ export const api = {
     const qs = params.toString();
     return request<AttendanceLog[]>(qs ? `/api/attendance?${qs}` : "/api/attendance");
   },
+  deleteAttendanceLog: (logId: number) =>
+    request<{ ok: boolean; deleted_id: number; employee_name: string }>(`/api/attendance/${logId}`, {
+      method: "DELETE",
+    }),
   getAttendanceCsvUrl: (dateStr?: string, role?: string) => {
     const params = new URLSearchParams();
     if (dateStr) params.set("date_str", dateStr);
