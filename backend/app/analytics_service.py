@@ -568,12 +568,16 @@ def compute_analytics_overview(
     hourly_matrix = [[0.0 for _ in range(24)] for _ in range(7)]  # weekday (Mon=0..Sun=6) x hour (0..23)
     hourly_phone_mins = [0.0 for _ in range(24)]
 
+    today_local_str = datetime.now().strftime("%Y-%m-%d")
     for ar in act_rows:
-        dur = (
-            max(float(ar.duration_seconds), (now_utc - ar.started_at).total_seconds())
-            if ar.is_active
-            else float(ar.duration_seconds)
-        )
+        if ar.is_active and ar.date_str == today_local_str:
+            dur = max(float(ar.duration_seconds), (now_utc - ar.started_at).total_seconds())
+        elif ar.is_active:
+            # Past-day unclosed interval: cap at last_seen_at / stored duration, NEVER inflate with today's now_utc!
+            end_cap = ar.ended_at or ar.last_seen_at or ar.started_at
+            dur = max(float(ar.duration_seconds), (end_cap - ar.started_at).total_seconds())
+        else:
+            dur = float(ar.duration_seconds)
         dur = max(0.0, min(dur, 14 * 3600.0))
         label = (ar.activity or "Sitting").strip()
         activity_seconds[label] = activity_seconds.get(label, 0.0) + dur
@@ -631,7 +635,11 @@ def compute_analytics_overview(
             bucket["total_late_minutes"] += max(0, int(log.late_minutes))
         pres_sec = float(log.accumulated_seconds)
         if log.is_currently_present:
-            pres_sec += max(0.0, (now_utc - log.active_session_start).total_seconds())
+            if log.date_str == today_local_str:
+                pres_sec += max(0.0, (now_utc - log.active_session_start).total_seconds())
+            else:
+                # Historical unclosed log (e.g. PC powered off / Inner Room): cap at last_seen_at, NEVER inflate by days!
+                pres_sec += max(0.0, (log.last_seen_at - log.active_session_start).total_seconds())
         bucket["total_present_minutes"] += max(0.0, pres_sec / 60.0)
 
     for pr in phone_rows:
@@ -705,6 +713,8 @@ def get_employee_timeline(
 ) -> dict[str, Any]:
     """Build 24-hour horizontal swimlane timeline per employee merging ActivityIntervals & Sessions."""
     target_date = date_str or datetime.now().strftime("%Y-%m-%d")
+    today_local_str = datetime.now().strftime("%Y-%m-%d")
+    is_past_timeline = target_date < today_local_str
     now_utc = utcnow()
 
     act_q = db.query(ActivityInterval).filter(ActivityInterval.date_str == target_date).order_by(ActivityInterval.started_at.asc())
@@ -735,7 +745,11 @@ def get_employee_timeline(
                 "sessions": [],
             },
         )
-        end_dt = now_utc if (ar.is_active and ar.ended_at is None) else (ar.ended_at or ar.last_seen_at)
+        end_dt = (
+            (ar.ended_at or ar.last_seen_at or ar.started_at)
+            if is_past_timeline
+            else (now_utc if (ar.is_active and ar.ended_at is None) else (ar.ended_at or ar.last_seen_at))
+        )
         dur = max(0.0, (end_dt - ar.started_at).total_seconds())
         if dur < 1.0:
             continue
@@ -768,11 +782,19 @@ def get_employee_timeline(
                 "sessions": [],
             },
         )
-        end_dt = sr.out_at or now_utc
+        if sr.out_at is not None:
+            end_dt = sr.out_at
+            out_lbl = _fmt_24h(sr.out_at)
+        elif is_past_timeline:
+            end_dt = sr.in_at + timedelta(seconds=max(0.0, float(sr.duration_seconds or 0.0)))
+            out_lbl = _fmt_24h(end_dt)
+        else:
+            end_dt = now_utc
+            out_lbl = "now"
         lane["sessions"].append(
             {
                 "in_label": _fmt_24h(sr.in_at),
-                "out_label": _fmt_24h(sr.out_at) if sr.out_at else "now",
+                "out_label": out_lbl,
                 "start_min": _local_minute_of_day(sr.in_at),
                 "end_min": max(_local_minute_of_day(sr.in_at) + 0.5, _local_minute_of_day(end_dt)),
                 "status": sr.status,

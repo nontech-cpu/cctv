@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 from typing import Optional
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -20,7 +20,7 @@ class SystemSettings(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     target_fps: Mapped[float] = mapped_column(Float, default=4.0, nullable=False)
-    inference_imgsz: Mapped[int] = mapped_column(Integer, default=640, nullable=False)
+    inference_imgsz: Mapped[int] = mapped_column(Integer, default=480, nullable=False)
     occupancy_dwell_seconds: Mapped[float] = mapped_column(Float, default=5.0, nullable=False)
     hand_raise_hold_seconds: Mapped[float] = mapped_column(Float, default=1.8, nullable=False)
     unattended_alert_seconds: Mapped[float] = mapped_column(Float, default=120.0, nullable=False)
@@ -28,7 +28,7 @@ class SystemSettings(Base):
     staff_zone_visit_threshold: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     staff_window_seconds: Mapped[float] = mapped_column(Float, default=600.0, nullable=False)
     sitting_hip_knee_ratio: Mapped[float] = mapped_column(Float, default=0.55, nullable=False)
-    pose_confidence: Mapped[float] = mapped_column(Float, default=0.35, nullable=False)
+    pose_confidence: Mapped[float] = mapped_column(Float, default=0.25, nullable=False)
     object_confidence: Mapped[float] = mapped_column(Float, default=0.35, nullable=False)
     staff_proximity_radius: Mapped[float] = mapped_column(Float, default=0.15, nullable=False)
     zone_padding_ratio: Mapped[float] = mapped_column(Float, default=0.10, nullable=False)
@@ -49,14 +49,14 @@ class SystemSettings(Base):
     min_person_zone_overlap: Mapped[float] = mapped_column(Float, default=0.25, nullable=False)
     enable_hires_call_fallback: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     attendance_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    face_match_threshold: Mapped[float] = mapped_column(Float, default=0.35, nullable=False)
+    face_match_threshold: Mapped[float] = mapped_column(Float, default=0.37, nullable=False)
     attendance_exit_grace_seconds: Mapped[float] = mapped_column(Float, default=45.0, nullable=False)
     attendance_recheck_seconds: Mapped[float] = mapped_column(Float, default=3.0, nullable=False)
     face_roi_recheck_seconds: Mapped[float] = mapped_column(Float, default=0.25, nullable=False)
     face_min_pixel_size: Mapped[float] = mapped_column(Float, default=14.0, nullable=False)
-    live_stream_max_dim: Mapped[int] = mapped_column(Integer, default=1920, nullable=False)
-    live_stream_jpeg_quality: Mapped[int] = mapped_column(Integer, default=88, nullable=False)
-    live_stream_sharpening: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    live_stream_max_dim: Mapped[int] = mapped_column(Integer, default=960, nullable=False)
+    live_stream_jpeg_quality: Mapped[int] = mapped_column(Integer, default=78, nullable=False)
+    live_stream_sharpening: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     enable_torso_reid: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     enable_chair_anchor_reattach: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     standing_ankle_span_ratio: Mapped[float] = mapped_column(Float, default=0.75, nullable=False)
@@ -64,7 +64,7 @@ class SystemSettings(Base):
     enable_body_reid: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     body_reid_threshold: Mapped[float] = mapped_column(Float, default=0.68, nullable=False)
     body_reid_margin: Mapped[float] = mapped_column(Float, default=0.08, nullable=False)
-    face_match_margin: Mapped[float] = mapped_column(Float, default=0.08, nullable=False)
+    face_match_margin: Mapped[float] = mapped_column(Float, default=0.10, nullable=False)
     face_temporal_window: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     track_stitch_window_seconds: Mapped[float] = mapped_column(Float, default=20.0, nullable=False)
     stitch_reid_threshold: Mapped[float] = mapped_column(Float, default=0.58, nullable=False)
@@ -73,7 +73,7 @@ class SystemSettings(Base):
     rtsp_low_latency_drain: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     telegram_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     telegram_bot_token: Mapped[str] = mapped_column(String(256), default="", nullable=False)
-    telegram_chat_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    telegram_chat_id: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     telegram_attendance_only: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     door_proximity_margin: Mapped[float] = mapped_column(Float, default=0.08, nullable=False)
     inner_room_grace_seconds: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
@@ -83,7 +83,7 @@ class SystemSettings(Base):
     clutter_scan_interval_seconds: Mapped[float] = mapped_column(Float, default=12.0, nullable=False)
     object_detect_model: Mapped[str] = mapped_column(String(32), default="rfdetr-small", nullable=False)
     object_detect_imgsz: Mapped[int] = mapped_column(Integer, default=512, nullable=False)
-    object_detect_interval_seconds: Mapped[float] = mapped_column(Float, default=1.25, nullable=False)
+    object_detect_interval_seconds: Mapped[float] = mapped_column(Float, default=2.0, nullable=False)
     phone_confidence: Mapped[float] = mapped_column(Float, default=0.22, nullable=False)
     enable_hand_phone_roi: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     show_object_boxes: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -96,18 +96,18 @@ class SystemSettings(Base):
     )
     vlm_api_base_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     vlm_api_key: Mapped[str] = mapped_column(String(256), default="", nullable=False)
-    vlm_interval_seconds: Mapped[float] = mapped_column(Float, default=1.5, nullable=False)
+    vlm_interval_seconds: Mapped[float] = mapped_column(Float, default=3.5, nullable=False)
     vlm_ttl_seconds: Mapped[float] = mapped_column(Float, default=12.0, nullable=False)
     vlm_min_confidence: Mapped[float] = mapped_column(Float, default=0.60, nullable=False)
     phone_alert_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     phone_alert_minutes: Mapped[float] = mapped_column(Float, default=5.0, nullable=False)
     phone_session_merge_seconds: Mapped[float] = mapped_column(Float, default=15.0, nullable=False)
     telegram_phone_alerts: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    shift_summary_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    shift_summary_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     shift_summary_absent_minutes: Mapped[float] = mapped_column(Float, default=10.0, nullable=False)
     shift_summary_sent_date: Mapped[str] = mapped_column(String(16), default="", nullable=False)
     shift_summary_sent_emp_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
-    main_door_away_alert_minutes: Mapped[float] = mapped_column(Float, default=20.0, nullable=False)
+    main_door_away_alert_minutes: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
     unknown_face_telegram_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     daily_report_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     daily_report_time: Mapped[str] = mapped_column(String(8), default="21:00", nullable=False)
@@ -289,6 +289,7 @@ class AttendanceLog(Base):
     """Daily entry, presence continuity, and automatic exit record per employee."""
 
     __tablename__ = "attendance_logs"
+    __table_args__ = (UniqueConstraint("employee_id", "date_str", name="uq_attendance_logs_emp_date"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     employee_id: Mapped[int] = mapped_column(

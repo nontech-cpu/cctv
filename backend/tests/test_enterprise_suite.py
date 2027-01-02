@@ -46,12 +46,18 @@ from app.models import (  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def reset_db():
+    from sqlalchemy import text
+
     reset_unknown_visitor_state()
     Base.metadata.drop_all(bind=engine)
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE IF EXISTS schema_migrations"))
     init_db()
     yield
     reset_unknown_visitor_state()
     Base.metadata.drop_all(bind=engine)
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE IF EXISTS schema_migrations"))
 
 
 def _seed_camera_and_employees(db):
@@ -801,7 +807,7 @@ def test_gemini_env_sync_activates_31_flash_lite_and_respects_off(tmp_path):
         assert s2.vlm_backend == "gemini_api"
         assert s2.vlm_model_id == "gemini-3.1-flash-lite"
         assert s2.vlm_api_key == "TEST_DUMMY_GEMINI_KEY_123"
-        assert s2.vlm_interval_seconds == 3.0
+        assert s2.vlm_interval_seconds == 3.5
         assert s2.vlm_ttl_seconds == 18.0
 
         # Legacy deprecated gemini-2.5-flash row must auto-upgrade even without a new env key

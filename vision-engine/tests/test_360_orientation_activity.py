@@ -137,7 +137,7 @@ def test_vlm_prompt_injects_multimodal_360_context():
             "book_nearby": True,
         }
     )
-    assert "Back/side view" in p
+    assert "front, side, and back" in p
     assert "camera viewing angle" in p.lower() and "back" in p
     # Must NOT poison the VLM with biased laptop_at_desk=yes / phone_box_in_hand=no hints!
     assert "laptop_at_desk=yes" not in p

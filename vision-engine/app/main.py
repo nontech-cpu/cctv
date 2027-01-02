@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import os
 from pathlib import Path
 import signal
@@ -148,6 +149,7 @@ class VisionEngineService:
         self._last_vlm_activities: dict[int, dict[int, dict[str, Any]]] = {}
         self._vlm_last_checked: dict[int, dict[int, float]] = {}
         self._vlm_last_state_sig: dict[tuple[int, int], tuple[str, bool, bool]] = {}
+        self._clutter_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clutter-det")
         self._clutter_futures: dict[int, Future] = {}
         self._last_clutter_boxes_async: dict[int, Optional[list[dict[str, Any]]]] = {}
         self._prev_roi_motion_gray: dict[tuple[int, int], tuple[np.ndarray, float]] = {}
@@ -185,7 +187,7 @@ class VisionEngineService:
         s = data.get("settings", {})
         new_thresholds = DynamicThresholds(
             target_fps=float(s.get("target_fps", 4.0)),
-            inference_imgsz=int(s.get("inference_imgsz", 640)),
+            inference_imgsz=int(s.get("inference_imgsz", 480)),
             occupancy_dwell_seconds=float(s.get("occupancy_dwell_seconds", 5.0)),
             hand_raise_hold_seconds=float(s.get("hand_raise_hold_seconds", 1.8)),
             unattended_alert_seconds=float(s.get("unattended_alert_seconds", 120.0)),
@@ -196,7 +198,7 @@ class VisionEngineService:
             pose_confidence=float(s.get("pose_confidence", 0.25)),
             object_confidence=float(s.get("object_confidence", 0.35)),
             staff_proximity_radius=float(s.get("staff_proximity_radius", 0.15)),
-            zone_padding_ratio=float(s.get("zone_padding_ratio", 0.15)),
+            zone_padding_ratio=float(s.get("zone_padding_ratio", 0.10)),
             furniture_detect_confidence=float(s.get("furniture_detect_confidence", 0.20)),
             hand_raise_head_clearance_ratio=float(
                 s.get("hand_raise_head_clearance_ratio", 0.28)
@@ -214,25 +216,25 @@ class VisionEngineService:
             empty_baseline_seconds=float(s.get("empty_baseline_seconds", 15.0)),
             baseline_prop_match_radius=float(s.get("baseline_prop_match_radius", 0.06)),
             min_person_zone_overlap=float(s.get("min_person_zone_overlap", 0.25)),
-            enable_hires_call_fallback=bool(s.get("enable_hires_call_fallback", True)),
+            enable_hires_call_fallback=bool(s.get("enable_hires_call_fallback", False)),
             attendance_enabled=bool(s.get("attendance_enabled", True)),
-            face_match_threshold=float(s.get("face_match_threshold", 0.40)),
+            face_match_threshold=float(s.get("face_match_threshold", 0.37)),
             attendance_exit_grace_seconds=float(s.get("attendance_exit_grace_seconds", 45.0)),
             attendance_recheck_seconds=float(s.get("attendance_recheck_seconds", 3.0)),
             face_roi_recheck_seconds=float(s.get("face_roi_recheck_seconds", 0.25)),
             face_min_pixel_size=float(s.get("face_min_pixel_size", 14.0)),
             live_stream_max_seconds=float(s.get("live_stream_max_seconds", 0.0) if s.get("live_stream_max_seconds") is not None else 0.0),
             live_stream_stall_seconds=float(s.get("live_stream_stall_seconds", 8.0)),
-            live_stream_max_dim=int(s.get("live_stream_max_dim", 1920)),
-            live_stream_jpeg_quality=int(s.get("live_stream_jpeg_quality", 88)),
-            live_stream_sharpening=bool(s.get("live_stream_sharpening", True)),
+            live_stream_max_dim=int(s.get("live_stream_max_dim", 960)),
+            live_stream_jpeg_quality=int(s.get("live_stream_jpeg_quality", 78)),
+            live_stream_sharpening=bool(s.get("live_stream_sharpening", False)),
             enable_torso_reid=bool(s.get("enable_torso_reid", False)),
             enable_chair_anchor_reattach=bool(s.get("enable_chair_anchor_reattach", False)),
             standing_ankle_span_ratio=float(s.get("standing_ankle_span_ratio", 0.75)),
             enable_body_reid=bool(s.get("enable_body_reid", True)),
-            body_reid_threshold=float(s.get("body_reid_threshold", 0.62)),
+            body_reid_threshold=float(s.get("body_reid_threshold", 0.68)),
             body_reid_margin=float(s.get("body_reid_margin", 0.08)),
-            face_match_margin=float(s.get("face_match_margin", 0.07)),
+            face_match_margin=float(s.get("face_match_margin", 0.10)),
             face_temporal_window=int(s.get("face_temporal_window", 2)),
             track_stitch_window_seconds=float(s.get("track_stitch_window_seconds", 20.0)),
             stitch_reid_threshold=float(s.get("stitch_reid_threshold", 0.58)),
@@ -241,13 +243,13 @@ class VisionEngineService:
             rtsp_low_latency_drain=bool(s.get("rtsp_low_latency_drain", True)),
             door_proximity_margin=float(s.get("door_proximity_margin", 0.08)),
             inner_room_grace_seconds=float(s.get("inner_room_grace_seconds", 0.0)),
-            enable_clutter_detection=bool(s.get("enable_clutter_detection", True)),
+            enable_clutter_detection=bool(s.get("enable_clutter_detection", False)),
             clutter_alert_seconds=float(s.get("clutter_alert_seconds", 600.0)),
             clutter_confidence=float(s.get("clutter_confidence", 0.28)),
             clutter_scan_interval_seconds=float(s.get("clutter_scan_interval_seconds", 12.0)),
-            object_detect_model=str(s.get("object_detect_model", "yolo11n") or "yolo11n"),
-            object_detect_imgsz=int(s.get("object_detect_imgsz", 640)),
-            object_detect_interval_seconds=float(s.get("object_detect_interval_seconds", 1.25)),
+            object_detect_model=str(s.get("object_detect_model", "rfdetr-small") or "rfdetr-small"),
+            object_detect_imgsz=int(s.get("object_detect_imgsz", 512)),
+            object_detect_interval_seconds=float(s.get("object_detect_interval_seconds", 2.0)),
             phone_confidence=float(s.get("phone_confidence", 0.22)),
             enable_hand_phone_roi=bool(s.get("enable_hand_phone_roi", False)),
             show_object_boxes=bool(s.get("show_object_boxes", True)),
@@ -258,9 +260,9 @@ class VisionEngineService:
             vlm_model_id=str(s.get("vlm_model_id", DEFAULT_CLIP_FAST_MODEL) or DEFAULT_CLIP_FAST_MODEL),
             vlm_api_base_url=str(s.get("vlm_api_base_url", "") or ""),
             vlm_api_key=str(s.get("vlm_api_key", "") or ""),
-            vlm_interval_seconds=float(s.get("vlm_interval_seconds", 1.5)),
+            vlm_interval_seconds=float(s.get("vlm_interval_seconds", 3.5)),
             vlm_ttl_seconds=float(s.get("vlm_ttl_seconds", 12.0)),
-            vlm_min_confidence=float(s.get("vlm_min_confidence", 0.55)),
+            vlm_min_confidence=float(s.get("vlm_min_confidence", 0.60)),
             pose_model_name=str(s.get("pose_model_name", "yolo11n-pose") or "yolo11n-pose"),
             enable_waiter_call_alerts=bool(s.get("enable_waiter_call_alerts", False)),
             auto_hardware_tune=bool(s.get("auto_hardware_tune", True)),
@@ -360,6 +362,26 @@ class VisionEngineService:
                     self.analyzers.pop(cid, None)
                     self.face_matchers.pop(cid, None)
                     self.identity_store.drop_camera(cid)
+                    self._face_futures.pop(cid, None)
+                    self._object_futures.pop(cid, None)
+                    self._vlm_futures.pop(cid, None)
+                    self._clutter_futures.pop(cid, None)
+                    self._last_vlm_activities.pop(cid, None)
+                    self._vlm_last_checked.pop(cid, None)
+                    self._last_clutter_boxes_async.pop(cid, None)
+                    self._live_stream_prefs.pop(cid, None)
+                    self._live_force_push.discard(cid)
+                    for k_rm in [k for k in list(self._best_head_crops.keys()) if k[0] == cid]:
+                        self._best_head_crops.pop(k_rm, None)
+                    for k_rm in [k for k in list(self._vlm_last_state_sig.keys()) if k[0] == cid]:
+                        self._vlm_last_state_sig.pop(k_rm, None)
+                    for k_rm in [k for k in list(self._prev_roi_motion_gray.keys()) if k[0] == cid]:
+                        self._prev_roi_motion_gray.pop(k_rm, None)
+                    for k_rm in [k for k in list(self._last_logged_activity.keys()) if k[0] == cid]:
+                        self._last_logged_activity.pop(k_rm, None)
+                    with self._latest_live_lock:
+                        self._latest_live_frames.pop((cid, True), None)
+                        self._latest_live_frames.pop((cid, False), None)
 
             # Add or update enabled cameras
             for c in cameras:
@@ -684,6 +706,7 @@ class VisionEngineService:
         det_tick_count: dict[int, int] = {}
         last_clutter_run: dict[int, float] = {}
         last_monitor_push: dict[int, float] = {}
+        last_wall_tick: dict[int, float] = {}
         ema_fps = 0.0
         ema_latency_ms = 0.0
         last_hw_push = 0.0
@@ -812,9 +835,9 @@ class VisionEngineService:
 
                 t0 = time.perf_counter()
                 pose_dev = getattr(self.model_manager.profile, "infer_device", self.model_manager.profile.device)
-                # Pass low-conf (0.18) occluded rear-person candidates into tracker_logic.py so BoT-SORT
-                # Stage 2 can keep ALREADY-VERIFIED rear-seated staff alive (new births still require pose_confidence!)
-                pose_raw_conf = min(0.18, float(thresholds.pose_confidence))
+                # Pass low-conf (0.11) occluded rear-person candidates into tracker_logic.py so BoT-SORT
+                # Stage 2 (0.10..0.18) can keep ALREADY-VERIFIED rear-seated staff alive (new births still require pose_confidence!)
+                pose_raw_conf = min(0.11, float(thresholds.pose_confidence))
                 with self._infer_lock:
                     try:
                         pose_results = self.model_manager.pose_model.predict(
@@ -830,6 +853,14 @@ class VisionEngineService:
                             logger.warning("Intel iGPU pose predict failed (%s); falling back to CPU", pose_exc)
                             self.model_manager.profile.infer_device = "cpu"
                             self.model_manager.profile.backend = "openvino"
+                            self.model_manager.profile.use_fp16 = False
+                            try:
+                                self.model_manager.load_detect_model(
+                                    model_name=thresholds.object_detect_model,
+                                    imgsz=int(thresholds.object_detect_imgsz),
+                                )
+                            except Exception:
+                                pass
                             pose_results = self.model_manager.pose_model.predict(
                                 inf_frame,
                                 imgsz=thresholds.inference_imgsz,
@@ -854,17 +885,29 @@ class VisionEngineService:
                         )
                         dev_snap = getattr(self.model_manager.profile, "infer_device", self.model_manager.profile.device)
                         half_snap = self.model_manager.profile.use_fp16
-                        # Priority-ordered + 160x90 motion-gated wrist-ROI crop spec (saves ~40-60% CPU!)
-                        wrist_crops_spec: list[tuple[int, int, int, int, float]] = []
+                        # Priority-ordered + 160x90 motion-gated wrist-ROI crop spec:
+                        # Strictly honor thresholds.enable_hand_phone_roi AND preserve crop owner_tid!
+                        wrist_crops_spec: list[tuple[int, int, int, int, float, bool, int]] = []
                         raw_h_f, raw_w_f = frame.shape[:2]
-                        if analyzer is not None and analyzer.last_overlay_persons:
+                        if (
+                            thresholds.enable_hand_phone_roi
+                            and analyzer is not None
+                            and analyzer.last_overlay_persons
+                        ):
+                            with analyzer._overlay_lock:
+                                snap_persons_w = [dict(op) for op in analyzer.last_overlay_persons[:8]]
                             ordered_persons = sorted(
-                                analyzer.last_overlay_persons[:8],
+                                snap_persons_w,
                                 key=lambda opp: (
                                     0 if bool(opp.get("phone_scan_priority", False)) else 1,
                                     0 if bool(opp.get("on_phone", False)) else 1,
                                 ),
                             )
+                            all_bns_w = [
+                                (int(opp.get("tid", 0)), tuple(opp["bbox_norm"]))
+                                for opp in snap_persons_w
+                                if opp.get("bbox_norm")
+                            ]
                             for op_p in ordered_persons:
                                 kpn = op_p.get("kps_norm")
                                 bn = op_p.get("bbox_norm")
@@ -897,6 +940,14 @@ class VisionEngineService:
                                 by1_p = float(bn[3]) * raw_h_f
                                 bw_px = max(40.0, bx1_p - bx0_p)
                                 bh_px = max(40.0, by1_p - by0_p)
+                                # Check if this rear person's lower torso is heavily occluded by a foreground neighbor
+                                rear_occluded_by_fg = any(
+                                    otid_w != ptid_m
+                                    and float(ob_w[3]) > (float(bn[3]) + 0.04)
+                                    and (min(float(ob_w[2]), float(bn[2])) - max(float(ob_w[0]), float(bn[0]))) > 0.02
+                                    and (min(float(ob_w[3]), float(bn[3])) - max(float(ob_w[1]), float(bn[1]))) > 0.02
+                                    for otid_w, ob_w in all_bns_w
+                                )
                                 w_pts_px: list[tuple[float, float]] = []
                                 ear_pts_px: list[tuple[float, float]] = []
                                 if kpn and len(kpn) >= 11:
@@ -913,8 +964,10 @@ class VisionEngineService:
                                                 ey_p = float(kpn[ei][1]) * raw_h_f
                                                 target_list.append((wx_p + 0.35 * (wx_p - ex_p), wy_p + 0.35 * (wy_p - ey_p)))
 
-                                def _add_anchor_crop(anchor_pts: list[tuple[float, float]], max_pad_px: float, crop_prio: bool) -> None:
-                                    pad_px = max(46.0, min(max_pad_px, 0.36 * max(bw_px, bh_px)))
+                                def _add_anchor_crop(anchor_pts: list[tuple[float, float]], max_pad_frac: float, crop_prio: bool, owner_id: int) -> None:
+                                    # Frame-proportional padding (resolution-independent instead of raw 96/118px!)
+                                    max_pad_dyn = max(46.0, max_pad_frac * float(max(raw_w_f, raw_h_f)))
+                                    pad_px = max(32.0, min(max_pad_dyn, 0.36 * max(bw_px, bh_px)))
                                     cx0 = max(0, int(min(p[0] for p in anchor_pts) - pad_px))
                                     cy0 = max(0, int(min(p[1] for p in anchor_pts) - pad_px))
                                     cx1 = min(raw_w_f, int(max(p[0] for p in anchor_pts) + pad_px))
@@ -922,40 +975,30 @@ class VisionEngineService:
                                     cw_c, ch_c = cx1 - cx0, cy1 - cy0
                                     if cw_c >= 40 and ch_c >= 40:
                                         up_sc = 2.0 if min(cw_c, ch_c) < 220 else 1.0
-                                        wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, crop_prio))
+                                        wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, crop_prio, owner_id))
 
-                                # Never drop lower/lap wrist crops when the other hand rests near cheek/face!
                                 if ear_pts_px and w_pts_px:
-                                    _add_anchor_crop(ear_pts_px, 96.0, prio_m)
-                                    _add_anchor_crop(w_pts_px, 118.0, prio_m)
+                                    _add_anchor_crop(ear_pts_px, 0.06, prio_m, ptid_m)
+                                    _add_anchor_crop(w_pts_px, 0.08, prio_m, ptid_m)
                                 elif ear_pts_px:
-                                    _add_anchor_crop(ear_pts_px, 96.0, prio_m)
+                                    _add_anchor_crop(ear_pts_px, 0.06, prio_m, ptid_m)
                                 elif w_pts_px:
-                                    _add_anchor_crop(w_pts_px, 118.0, prio_m)
-                                elif prio_m:
-                                    # Priority suspect with occluded wrists (hidden behind laptop/lap): crop chest-to-lap rim
-                                    cx0 = max(0, int(bx0_p - 0.08 * bw_px))
+                                    _add_anchor_crop(w_pts_px, 0.08, prio_m, ptid_m)
+                                elif not rear_occluded_by_fg:
+                                    # Only crop full chest-to-lap when NOT occluded behind a foreground neighbor
+                                    # (prevents rear Parul's chest crop from scanning foreground Meethanshu's phone!)
+                                    pad_x_f = 0.08 if prio_m else 0.06
+                                    cx0 = max(0, int(bx0_p - pad_x_f * bw_px))
                                     cy0 = max(0, int(by0_p + 0.22 * bh_px))
-                                    cx1 = min(raw_w_f, int(bx1_p + 0.08 * bw_px))
+                                    cx1 = min(raw_w_f, int(bx1_p + pad_x_f * bw_px))
                                     cy1 = min(raw_h_f, int(by1_p + 0.08 * bh_px))
                                     cw_c, ch_c = cx1 - cx0, cy1 - cy0
                                     if cw_c >= 40 and ch_c >= 40:
                                         up_sc = 2.0 if min(cw_c, ch_c) < 220 else 1.0
-                                        wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, True))
-                                else:
-                                    # Pose-less seated desk worker (e.g. Person 3 / Pari when nano-pose drops wrists):
-                                    # zoom directly into chest-to-lap hand zone (1:1 pixels) instead of padded full body!
-                                    cx0 = max(0, int(bx0_p - 0.06 * bw_px))
-                                    cy0 = max(0, int(by0_p + 0.22 * bh_px))
-                                    cx1 = min(raw_w_f, int(bx1_p + 0.06 * bw_px))
-                                    cy1 = min(raw_h_f, int(by1_p + 0.08 * bh_px))
-                                    cw_c, ch_c = cx1 - cx0, cy1 - cy0
-                                    if cw_c >= 40 and ch_c >= 40:
-                                        up_sc = 2.0 if min(cw_c, ch_c) < 220 else 1.0
-                                        is_rr_laptop = bool(op_p.get("laptop_attached", False)) and ((det_tick + ptid_m) % 2 == 0)
-                                        wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, is_rr_laptop))
+                                        is_rr_p = True if prio_m else (bool(op_p.get("laptop_attached", False)) and ((det_tick + ptid_m) % 2 == 0))
+                                        wrist_crops_spec.append((cx0, cy0, cx1, cy1, up_sc, is_rr_p, ptid_m))
                         raw_crops_data = []
-                        for (cx0, cy0, cx1, cy1, up_sc, is_prio) in wrist_crops_spec:
+                        for (cx0, cy0, cx1, cy1, up_sc, is_prio, owner_tid_c) in wrist_crops_spec:
                             c_raw = frame[cy0:cy1, cx0:cx1]
                             if up_sc > 1.0:
                                 c_raw = cv2.resize(c_raw, (0, 0), fx=up_sc, fy=up_sc, interpolation=cv2.INTER_CUBIC)
@@ -963,9 +1006,13 @@ class VisionEngineService:
                                 c_raw = c_raw.copy()
                             # Unconditional gentle CLAHE on wrist ROIs to reveal dark phones behind bright window glare
                             c_raw = _enhance_low_light_clahe(c_raw, only_if_dark=False, clip_limit=2.0, gamma=1.10)
-                            raw_crops_data.append((cx0, cy0, up_sc, c_raw, is_prio))
+                            raw_crops_data.append((cx0, cy0, up_sc, c_raw, is_prio, owner_tid_c))
                         obj_model_name_snap = str(thresholds.object_detect_model or "rfdetr-small")
                         wrist_phone_conf_snap = max(0.15, float(thresholds.phone_confidence) - 0.08)
+                        gemini_active_snap = (
+                            bool(thresholds.enable_vlm_activity)
+                            and str(thresholds.vlm_backend or "").strip().lower() == "gemini_api"
+                        )
 
                         def _run_obj_job(
                             dm=det_model_snap,
@@ -979,7 +1026,8 @@ class VisionEngineService:
                             rh_full=raw_h_f,
                             mname=obj_model_name_snap,
                             wconf=wrist_phone_conf_snap,
-                        ) -> tuple[Any, tuple[int, int], list[tuple[float, float, float, float, float]], float]:
+                            gemini_active_w=gemini_active_snap,
+                        ) -> tuple[Any, tuple[int, int], list[tuple[float, float, float, float, float, int]], float]:
                             tobj0 = time.perf_counter()
                             with self._obj_infer_lock:
                                 r_list = dm.predict(
@@ -990,7 +1038,7 @@ class VisionEngineService:
                                     half=hf,
                                     verbose=False,
                                 )
-                            wrist_phones: list[tuple[float, float, float, float, float]] = []
+                            wrist_phones: list[tuple[float, float, float, float, float, int]] = []
                             if wcrops:
                                 try:
                                     roi_m = self.model_manager.get_phone_roi_model(
@@ -1000,7 +1048,7 @@ class VisionEngineService:
                                     use_rfdetr_prio = str(mname).lower().startswith("rfdetr-")
                                     rf_prio_used = 0
                                     tilted_rescue_used = False
-                                    for cx0, cy0, up_sc, cimg, is_prio in wcrops:
+                                    for cx0, cy0, up_sc, cimg, is_prio, owner_tid_c in wcrops:
                                         use_dm = bool(use_rfdetr_prio and is_prio and rf_prio_used < 2)
                                         if use_dm:
                                             rf_prio_used += 1
@@ -1041,13 +1089,10 @@ class VisionEngineService:
                                                         (cx0 + float(bp[2]) * inv_sc) / max(1, rw_full),
                                                         (cy0 + float(bp[3]) * inv_sc) / max(1, rh_full),
                                                         float(cfv),
+                                                        int(owner_tid_c),
                                                     )
                                                 )
                                         # Tilted ±25° sideways/lap phone rescue (skipped when Gemini VLM already inspects zoomed dual-panel hands!)
-                                        gemini_active_w = (
-                                            bool(thresholds.enable_vlm_activity)
-                                            and str(thresholds.vlm_backend or "").strip().lower() == "gemini_api"
-                                        )
                                         if (not gemini_active_w) and (not found_in_crop) and is_prio and (not tilted_rescue_used):
                                             tilted_rescue_used = True
                                             ch_r, cw_r = cimg.shape[:2]
@@ -1099,6 +1144,7 @@ class VisionEngineService:
                                                             min(1.0, (cx0 + ox2 * inv_sc) / max(1, rw_full)),
                                                             min(1.0, (cy0 + oy2 * inv_sc) / max(1, rh_full)),
                                                             float(cfv),
+                                                            int(owner_tid_c),
                                                         )
                                                     )
                                 except Exception as exc_w:
@@ -1165,14 +1211,16 @@ class VisionEngineService:
                                 imgsz=c_sz,
                             )
 
-                    self._clutter_futures[cid] = self._object_executor.submit(_run_clutter_job)
+                    # Dedicated clutter executor so heavy YOLOE clutter scans NEVER starve phone/laptop detection!
+                    self._clutter_futures[cid] = self._clutter_executor.submit(_run_clutter_job)
                     last_clutter_run[cid] = now
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                inst_fps = 1000.0 / max(1.0, elapsed_ms)
+                now_wall = time.monotonic()
+                prev_wall = last_wall_tick.get(cid)
+                last_wall_tick[cid] = now_wall
+                wall_fps = (1.0 / max(0.005, now_wall - prev_wall)) if prev_wall is not None else min(thresholds.target_fps, 1000.0 / max(1.0, elapsed_ms))
                 ema_latency_ms = elapsed_ms if ema_latency_ms == 0 else (0.8 * ema_latency_ms + 0.2 * elapsed_ms)
-                ema_fps = min(thresholds.target_fps, inst_fps) if ema_fps == 0 else (
-                    0.8 * ema_fps + 0.2 * min(thresholds.target_fps, inst_fps)
-                )
+                ema_fps = wall_fps if ema_fps == 0 else (0.8 * ema_fps + 0.2 * min(thresholds.target_fps * 1.15, wall_fps))
 
                 pose_res = pose_results[0] if pose_results else None
 
@@ -1303,11 +1351,13 @@ class VisionEngineService:
                                 ):
                                     has_raised_wrist = True
                                     break
+                                sh_span_px = max(12.0, math.hypot(float(rk[5, 0] - rk[6, 0]), float(rk[5, 1] - rk[6, 1])))
+                                down_margin = 0.20 * sh_span_px
                                 if (
                                     rk[9, 2] >= 0.55
                                     and rk[10, 2] >= 0.55
-                                    and rk[9, 1] > sh_max_y + 12.0
-                                    and rk[10, 1] > sh_max_y + 12.0
+                                    and rk[9, 1] > sh_max_y + down_margin
+                                    and rk[10, 1] > sh_max_y + down_margin
                                 ):
                                     both_wrists_clearly_down = True
                     if has_raised_wrist or both_wrists_clearly_down:
@@ -1436,6 +1486,8 @@ class VisionEngineService:
                     frame_bgr=inf_frame,
                     vlm_avg_infer_seconds=self._ema_vlm_s,
                     face_confirmed_tids=self.identity_store.get_face_confirmed_tids(cid),
+                    id_reasons=self.identity_store.get_id_reasons(cid),
+                    unknown_clusters=self.identity_store.get_unknown_clusters(cid),
                 )
                 # Transparent activity-flip audit log for fast field debugging
                 for op_log in analyzer.last_overlay_persons:
@@ -1473,8 +1525,19 @@ class VisionEngineService:
                         cam_checked.pop(old_t, None)
                     cam_vlm_cache = self._last_vlm_activities.get(cid)
                     if cam_vlm_cache:
-                        for old_t in [k for k in list(cam_vlm_cache.keys()) if k not in active_p_tids]:
+                        # Retain VLM verdicts across brief 1-frame track blinks (3.0s grace instead of immediate wipe!)
+                        for old_t in [
+                            k
+                            for k, v_old in list(cam_vlm_cache.items())
+                            if k not in active_p_tids
+                            and (now_proc - float(v_old.get("updated_at", 0.0))) > 3.0
+                        ]:
                             cam_vlm_cache.pop(old_t, None)
+                    for old_sk in [
+                        k_s for k_s in list(self._vlm_last_state_sig.keys())
+                        if k_s[0] == cid and k_s[1] not in active_p_tids
+                    ]:
+                        self._vlm_last_state_sig.pop(old_sk, None)
 
                     vlm_backend_low = str(thresholds.vlm_backend or "clip_fast").strip().lower()
                     is_clip_fast_mode = vlm_backend_low == "clip_fast"
@@ -1547,9 +1610,13 @@ class VisionEngineService:
                             self._vlm_futures[cid] = self._vlm_executor.submit(_run_vlm_batch_job)
                             batch_dispatched = True
 
+                    # Prevent skipped gemini_api batch mode (>= 2 persons) from falling through to single-person unbatched calls!
+                    skip_single_vlm = batch_dispatched or (
+                        vlm_backend_low == "gemini_api" and len(analyzer.last_overlay_persons) >= 2
+                    )
                     due_candidates = []
                     steady_api_cd = max(vlm_cd, 6.0) if vlm_backend_low in {"gemini_api", "openai_compatible"} else vlm_cd
-                    for p in ([] if batch_dispatched else analyzer.last_overlay_persons):
+                    for p in ([] if skip_single_vlm else analyzer.last_overlay_persons):
                         p_tid = int(p["tid"])
                         last_ts = cam_checked.get(p_tid, 0.0)
                         p_view = str(p.get("pose_view") or "front")
@@ -1672,7 +1739,7 @@ class VisionEngineService:
                 if pending_future is not None and pending_future.done():
                     self._face_futures.pop(cid, None)
                     try:
-                        f_identities, f_att_obs, f_dirty, f_cleared_tids, f_reasons, f_unk_clusters, f_face_ok, f_retired_door_tids = pending_future.result()
+                        f_identities, f_att_obs, f_dirty, f_cleared_tids, f_reasons, f_unk_clusters, f_face_ok, f_retired_door_tids, f_epoch = pending_future.result()
                         if f_retired_door_tids:
                             analyzer.retire_track_ids(f_retired_door_tids)
                         act_by_tid = {
@@ -1684,8 +1751,6 @@ class VisionEngineService:
                         attendance_observations = f_att_obs
                         if f_dirty:
                             self._sync_daily_caches_async(f_dirty)
-                            # Multi-Camera Gallery Sharing: push freshly learned same-day face/body embeddings
-                            # to all paired peer cameras (e.g. Entrance Eye-Level Cam -> Overhead Floor Cam) in RAM!
                             with self._config_lock:
                                 peer_matchers = [fm_p for pcid, fm_p in self.face_matchers.items() if pcid != cid]
                             for peer_fm in peer_matchers:
@@ -1703,35 +1768,39 @@ class VisionEngineService:
                             id_reasons=f_reasons,
                             unknown_clusters=f_unk_clusters,
                             face_confirmed_tids=f_face_ok,
+                            retired_tids=set(f_retired_door_tids or ()),
+                            expected_epoch=f_epoch,
                         )
                         for ctid_c, r_eid_c in cleared_pairs:
                             prev_rec = analyzer._recent_verified_identities.get(r_eid_c)
                             if prev_rec is not None and int(prev_rec.get("tid", -1)) == ctid_c:
                                 analyzer._recent_verified_identities.pop(r_eid_c, None)
-                        for p in analyzer.last_overlay_persons:
-                            ptid = int(p["tid"])
-                            if ptid in merged_ids:
-                                ident = merged_ids[ptid]
-                                p["employee_id"] = ident.get("employee_id")
-                                p["employee_name"] = ident["name"]
-                                p["employee_role"] = ident["role"]
-                                p["id_reason"] = ""
-                                p["unknown_cluster_id"] = ""
-                            elif ptid in f_cleared_tids or p.get("employee_name") is not None:
-                                p["employee_id"] = None
-                                p["employee_name"] = None
-                                p["employee_role"] = None
-                                p["id_reason"] = str((f_reasons or {}).get(ptid, ""))
-                                p["unknown_cluster_id"] = str((f_unk_clusters or {}).get(ptid, ""))
-                            else:
-                                p["id_reason"] = str((f_reasons or {}).get(ptid, ""))
-                                p["unknown_cluster_id"] = str((f_unk_clusters or {}).get(ptid, ""))
+                        with analyzer._overlay_lock:
+                            for p in analyzer.last_overlay_persons:
+                                ptid = int(p["tid"])
+                                if ptid in merged_ids:
+                                    ident = merged_ids[ptid]
+                                    p["employee_id"] = ident.get("employee_id")
+                                    p["employee_name"] = ident["name"]
+                                    p["employee_role"] = ident["role"]
+                                    p["id_reason"] = ""
+                                    p["unknown_cluster_id"] = ""
+                                elif ptid in f_cleared_tids or ptid in f_retired_door_tids:
+                                    # Only wipe explicitly cleared/retired tracks (preserve valid 0-frame carryover identities!)
+                                    p["employee_id"] = None
+                                    p["employee_name"] = None
+                                    p["employee_role"] = None
+                                    p["id_reason"] = str((f_reasons or {}).get(ptid, ""))
+                                    p["unknown_cluster_id"] = str((f_unk_clusters or {}).get(ptid, ""))
+                                elif p.get("employee_id") is None:
+                                    p["id_reason"] = str((f_reasons or {}).get(ptid, ""))
+                                    p["unknown_cluster_id"] = str((f_unk_clusters or {}).get(ptid, ""))
                     except Exception as exc:
                         logger.debug("Async face job failed for cam %d: %s", cid, exc)
 
                 # Maintain per-track synchronized Best-Shot head crop buffer on EVERY pose frame
-                # (even while _face_executor is busy!) so fast doorway walkers never miss a brief frontal glimpse
-                # AND every crop matches its EXACT frame's bbox (zero empty-wall temporal desync!).
+                # (even while _face_executor is busy!) so fast doorway walkers AND seated staff turning around later
+                # capture a crisp frontal glimpse matching the EXACT frame's bbox!
                 if thresholds.attendance_enabled and analyzer.last_overlay_persons:
                     fh_cur, fw_cur = frame.shape[:2]
                     active_unlocked_keys: set[tuple[int, int]] = set()
@@ -1742,8 +1811,6 @@ class VisionEngineService:
                             self._best_head_crops.pop(key_bs, None)
                             continue
                         active_unlocked_keys.add(key_bs)
-                        if float(p_bs.get("dwell_seconds", 0.0) or 0.0) > 5.0:
-                            continue
                         kps_bs = p_bs.get("kps_norm")
                         has_face_kps = bool(
                             kps_bs is not None
@@ -1829,6 +1896,7 @@ class VisionEngineService:
                         for z in analyzer.zones
                         if z.zone_type in {"entry_exit", "inner_door"}
                     ]
+                    face_epoch_snap = self.identity_store.get_epoch(cid)
 
                     def _run_face_job(
                         fm=face_matcher,
@@ -1853,7 +1921,8 @@ class VisionEngineService:
                         dz=door_zones_snapshot,
                         dm=m_door_margin,
                         bhc=best_head_crops_snap,
-                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int], dict[int, str], dict[int, str], set[int], set[int]]:
+                        f_ep=face_epoch_snap,
+                    ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int], dict[int, str], dict[int, str], set[int], set[int], int]:
                         ids_out, att_out = fm.identify_tracks(
                             raw_frame_bgr=fr,
                             tracked_norms=tn,
@@ -1877,7 +1946,7 @@ class VisionEngineService:
                             door_proximity_margin=dm,
                             best_head_crops=bhc,
                         )
-                        return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids(), fm.get_track_id_reasons(), fm.get_track_unknown_clusters(), fm.get_face_confirmed_tids(), fm.pop_retired_door_tids()
+                        return ids_out, att_out, fm.pop_dirty_daily_caches(), fm.pop_recently_cleared_tids(), fm.get_track_id_reasons(), fm.get_track_unknown_clusters(), fm.get_face_confirmed_tids(), fm.pop_retired_door_tids(), f_ep
 
                     self._face_futures[cid] = self._face_executor.submit(_run_face_job)
                 elif (
@@ -1944,6 +2013,7 @@ class VisionEngineService:
                     "observations": observations,
                     "unassigned_calls": analyzer.last_unassigned_calls,
                     "attendance_observations": attendance_observations,
+                    "active_person_count": len(analyzer.last_overlay_persons),
                     "exit_gate_configured": exit_gate_cfg,
                     "departed_via_main_door_emp_ids": main_door_emps,
                     "inner_room_emp_ids": inner_room_emps,
@@ -1956,11 +2026,15 @@ class VisionEngineService:
                 else:
                     self._send_telemetry_http_fallback(batch_payload)
 
-                # Brief yield lets RTSP reader & MJPEG stream encode run smoothly without CPU starvation
-                time.sleep(0.03)
+                # Short cooperative yield without quantizing 6.0 FPS down to 4.8 FPS
+                time.sleep(0.004)
 
             if not did_work:
-                time.sleep(0.03)
+                next_due_in = min(
+                    (max(0.002, frame_interval - (time.monotonic() - last_processed.get(cid_w, 0.0))) for cid_w, _ in cam_items),
+                    default=0.015,
+                )
+                time.sleep(min(0.015, next_due_in))
 
     def _live_stream_worker(self) -> None:
         """Crash-proof outer supervisor for the RAM-only MJPEG live stream relay."""
@@ -2068,7 +2142,7 @@ class VisionEngineService:
                         )
                         enc_params = [
                             int(cv2.IMWRITE_JPEG_QUALITY),
-                            max(72, min(86, live_jpeg_quality)),
+                            live_jpeg_quality,
                         ]
                         ok_enc, buf = cv2.imencode(".jpg", out_frame, enc_params)
                         if not ok_enc:
@@ -2152,15 +2226,16 @@ class VisionEngineService:
                                     jpeg_bytes = await asyncio.to_thread(stream.get_snapshot_jpeg)
                                     if jpeg_bytes:
                                         b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-                                        await ws.send(
-                                            json.dumps(
-                                                {
-                                                    "type": "snapshot_response",
-                                                    "camera_id": cam_id,
-                                                    "jpeg_b64": b64,
-                                                }
+                                        async with ws_send_lock:
+                                            await ws.send(
+                                                json.dumps(
+                                                    {
+                                                        "type": "snapshot_response",
+                                                        "camera_id": cam_id,
+                                                        "jpeg_b64": b64,
+                                                    }
+                                                )
                                             )
-                                        )
                             elif msg_type == "auto_detect_request":
                                 req_id = str(data["request_id"])
                                 cam_id = int(data["camera_id"])
@@ -2168,16 +2243,17 @@ class VisionEngineService:
                                 boxes = await asyncio.to_thread(
                                     self._run_furniture_detect_sync, cam_id, conf
                                 )
-                                await ws.send(
-                                    json.dumps(
-                                        {
-                                            "type": "auto_detect_response",
-                                            "request_id": req_id,
-                                            "camera_id": cam_id,
-                                            "boxes": boxes,
-                                        }
+                                async with ws_send_lock:
+                                    await ws.send(
+                                        json.dumps(
+                                            {
+                                                "type": "auto_detect_response",
+                                                "request_id": req_id,
+                                                "camera_id": cam_id,
+                                                "boxes": boxes,
+                                            }
+                                        )
                                     )
-                                )
                             elif msg_type == "magic_snap_request":
                                 req_id = str(data["request_id"])
                                 cam_id = int(data["camera_id"])
@@ -2186,16 +2262,17 @@ class VisionEngineService:
                                 candidates = await asyncio.to_thread(
                                     self._run_magic_snap_sync, cam_id, x_norm, y_norm
                                 )
-                                await ws.send(
-                                    json.dumps(
-                                        {
-                                            "type": "magic_snap_response",
-                                            "request_id": req_id,
-                                            "camera_id": cam_id,
-                                            "candidates": candidates,
-                                        }
+                                async with ws_send_lock:
+                                    await ws.send(
+                                        json.dumps(
+                                            {
+                                                "type": "magic_snap_response",
+                                                "request_id": req_id,
+                                                "camera_id": cam_id,
+                                                "candidates": candidates,
+                                            }
+                                        )
                                     )
-                                )
                             elif msg_type == "set_live_stream":
                                 cam_id = int(data["camera_id"])
                                 enabled = bool(data.get("enabled", False))
@@ -2282,19 +2359,18 @@ class VisionEngineService:
                                                 except Exception:
                                                     pass
                                         if a_analyzer is not None:
-                                            for p_item in a_analyzer.last_overlay_persons:
-                                                if int(p_item["tid"]) == a_track_id:
-                                                    p_item["employee_id"] = assigned["employee_id"]
-                                                    p_item["employee_name"] = assigned["name"]
-                                                    p_item["employee_role"] = assigned["role"]
-                                                    p_item["id_reason"] = ""
-                                                elif p_item.get("employee_id") == a_emp_id:
-                                                    p_item["employee_id"] = None
-                                                    p_item["employee_name"] = None
-                                                    p_item["employee_role"] = None
-                                        dirty_a = a_matcher.pop_dirty_daily_caches()
-                                        if dirty_a:
-                                            self._sync_daily_caches_async(dirty_a)
+                                            with a_analyzer._overlay_lock:
+                                                for p_item in a_analyzer.last_overlay_persons:
+                                                    if int(p_item["tid"]) == a_track_id:
+                                                        p_item["employee_id"] = assigned["employee_id"]
+                                                        p_item["employee_name"] = assigned["name"]
+                                                        p_item["employee_role"] = assigned["role"]
+                                                        p_item["id_reason"] = ""
+                                                        p_item["unknown_cluster_id"] = ""
+                                                    elif p_item.get("employee_id") == a_emp_id:
+                                                        p_item["employee_id"] = None
+                                                        p_item["employee_name"] = None
+                                                        p_item["employee_role"] = None
                             elif msg_type == "reset_zone_hold":
                                 zid = int(data["zone_id"])
                                 cooldown = float(data.get("cooldown_seconds", 5.0))
@@ -2363,6 +2439,8 @@ class VisionEngineService:
             stream.stop()
         self._face_executor.shutdown(wait=False)
         self._object_executor.shutdown(wait=False)
+        self._vlm_executor.shutdown(wait=False)
+        self._clutter_executor.shutdown(wait=False)
         logger.info("Vision Engine shut down cleanly.")
 
 

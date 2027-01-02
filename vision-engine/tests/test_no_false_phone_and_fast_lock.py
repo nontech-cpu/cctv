@@ -147,8 +147,8 @@ def test_newcomer_fast_path_skips_locked_tracks_and_locks_1hit(tmp_path):
             return np.zeros((112, 112, 3), dtype=np.uint8)
 
         def feature(self, aligned):
-            # Clean match above threshold + clear margin over Sunil
-            noisy = 0.50 * v_new + 0.866 * rng.standard_normal(512).astype(np.float32) * 0.05
+            # Crisp frontal match above Tier-1 1-hit gate (>= 0.52) + clear margin over Sunil
+            noisy = 0.72 * v_new + 0.694 * rng.standard_normal(512).astype(np.float32) * 0.03
             noisy /= np.linalg.norm(noisy)
             return noisy
 

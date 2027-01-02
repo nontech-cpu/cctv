@@ -25,6 +25,11 @@ class TrackIdentityStore:
         self._id_reasons: dict[int, dict[int, str]] = {}
         self._unknown_clusters: dict[int, dict[int, str]] = {}
         self._face_confirmed_tids: dict[int, set[int]] = {}
+        self._epochs: dict[int, int] = {}
+
+    def get_epoch(self, camera_id: int) -> int:
+        with self._lock:
+            return int(self._epochs.get(camera_id, 0))
 
     def get_identities(self, camera_id: int) -> dict[int, dict[str, Any]]:
         with self._lock:
@@ -49,6 +54,7 @@ class TrackIdentityStore:
             self._id_reasons.pop(camera_id, None)
             self._unknown_clusters.pop(camera_id, None)
             self._face_confirmed_tids.pop(camera_id, None)
+            self._epochs.pop(camera_id, None)
 
     def clear_all(self) -> None:
         with self._lock:
@@ -57,6 +63,7 @@ class TrackIdentityStore:
             self._id_reasons.clear()
             self._unknown_clusters.clear()
             self._face_confirmed_tids.clear()
+            self._epochs.clear()
 
     def apply_face_cycle(
         self,
@@ -68,6 +75,8 @@ class TrackIdentityStore:
         id_reasons: Optional[dict[int, str]] = None,
         unknown_clusters: Optional[dict[int, str]] = None,
         face_confirmed_tids: Optional[set[int]] = None,
+        retired_tids: Optional[set[int]] = None,
+        expected_epoch: Optional[int] = None,
     ) -> tuple[dict[int, dict[str, Any]], list[tuple[int, int]]]:
         """Atomically merge async face results, enforce 1-to-1 exclusivity, and retain occluded tracks <= 60s.
 
@@ -77,8 +86,28 @@ class TrackIdentityStore:
         """
         cleared_pairs: list[tuple[int, int]] = []
         with self._lock:
+            cur_epoch = int(self._epochs.get(camera_id, 0))
+            if expected_epoch is not None and int(expected_epoch) != cur_epoch:
+                # A manual Link Name happened while this async face job was in flight — ignore stale results!
+                return dict(self._identities.get(camera_id) or {}), []
+
             merged = dict(self._identities.get(camera_id) or {})
             seen = self._seen_ts.setdefault(camera_id, {})
+
+            # 0. Retired departed door tracks are evicted unconditionally across all store maps
+            if retired_tids:
+                for rtid in retired_tids:
+                    rtid_i = int(rtid)
+                    removed_r = merged.pop(rtid_i, None)
+                    seen.pop(rtid_i, None)
+                    if camera_id in self._id_reasons:
+                        self._id_reasons[camera_id].pop(rtid_i, None)
+                    if camera_id in self._unknown_clusters:
+                        self._unknown_clusters[camera_id].pop(rtid_i, None)
+                    if camera_id in self._face_confirmed_tids:
+                        self._face_confirmed_tids[camera_id].discard(rtid_i)
+                    if removed_r and removed_r.get("employee_id") is not None:
+                        cleared_pairs.append((rtid_i, int(removed_r["employee_id"])))
 
             # 1. Explicit biometric unlocks / preemptions are purged immediately
             for ctid in cleared_tids:
@@ -92,6 +121,8 @@ class TrackIdentityStore:
             # 2. Merge fresh identities while enforcing strict 1-Employee-to-1-Track invariant
             for k_id, v_id in new_identities.items():
                 k_i = int(k_id)
+                if retired_tids and k_i in retired_tids:
+                    continue
                 new_emp = v_id.get("employee_id")
                 if new_emp is not None:
                     for prev_k in [
@@ -106,6 +137,8 @@ class TrackIdentityStore:
                 seen[k_i] = now
 
             for a_tid in active_now_tids:
+                if retired_tids and int(a_tid) in retired_tids:
+                    continue
                 seen[int(a_tid)] = now
 
             # 3. Retain temporarily occluded tracks for up to occlusion_hold_seconds (matching BoT-SORT buffer)
@@ -138,6 +171,7 @@ class TrackIdentityStore:
     ) -> dict[int, dict[str, Any]]:
         """Atomically bind a manual 'Link name' assignment and clear any duplicate employee claim."""
         with self._lock:
+            self._epochs[camera_id] = int(self._epochs.get(camera_id, 0)) + 1
             cur = dict(self._identities.get(camera_id) or {})
             seen = self._seen_ts.setdefault(camera_id, {})
             for pk in [

@@ -58,7 +58,7 @@ def should_dispatch_telegram(
     return bool(et)
 
 
-def format_telegram_alert(alert: dict[str, Any]) -> str:
+def format_telegram_alert(alert: dict[str, Any], phone_alert_minutes: Optional[float] = None) -> str:
     """Format a concise, readable 24-hour Telegram message for attendance, door IN/OUT, phone, or floor alerts."""
     et = (alert.get("event_type") or "").strip().upper()
     sev = (alert.get("severity") or "info").strip().lower()
@@ -75,7 +75,12 @@ def format_telegram_alert(alert: dict[str, Any]) -> str:
         header = "Office Attendance Alert"
     elif et in PHONE_ALERT_TYPES:
         icon = "📱"
-        header = "Phone Usage Alert (5+ min)"
+        if phone_alert_minutes is not None and float(phone_alert_minutes) > 0:
+            pm = float(phone_alert_minutes)
+            pm_txt = f"{int(pm)}" if abs(pm - round(pm)) < 0.05 else f"{pm:.1f}"
+            header = f"Phone Usage Alert ({pm_txt}+ min)"
+        else:
+            header = "Phone Usage Alert"
     elif et in UNKNOWN_VISITOR_ALERT_TYPES:
         icon = "🕵️"
         header = "Unknown Person Captured"
@@ -126,40 +131,22 @@ def _fetch_bot_username(token: str, timeout: float = 5.0) -> str:
     return ""
 
 
-def detect_telegram_chats_sync(bot_token: str, timeout: float = 6.0) -> tuple[bool, dict[str, Any]]:
-    """Query Telegram getMe + getUpdates to discover verified chat IDs that already started this bot."""
+# Shared serialization lock & seen-chat cache preventing HTTP 409 Conflict between
+# run_telegram_qa_loop long-polling and Detect Chat ID button!
+TELEGRAM_GETUPDATES_LOCK = threading.Lock()
+_SEEN_CHATS_LOCK = threading.Lock()
+_SEEN_CHATS_BY_TOKEN: dict[str, dict[str, dict[str, str]]] = {}
+
+
+def record_seen_telegram_chats(bot_token: str, updates: list[dict[str, Any]]) -> None:
+    """Cache chat metadata observed by background getUpdates polling so Detect Chat ID never misses /start."""
     token = (bot_token or "").strip()
-    if not token:
-        return False, {"detail": "Bot token is required.", "bot_username": "", "chats": []}
-
-    bot_username = _fetch_bot_username(token, timeout=timeout)
-    if not bot_username:
-        return False, {
-            "detail": "Invalid Bot Token (Telegram getMe failed). Please double-check the token from @BotFather.",
-            "bot_username": "",
-            "chats": [],
-        }
-
-    try:
-        req = urllib.request.Request(
-            f"https://api.telegram.org/bot{token}/getUpdates?limit=50",
-            headers={"Accept": "application/json"},
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception as exc:
-        return False, {"detail": f"Could not fetch updates: {exc}", "bot_username": bot_username, "chats": []}
-
-    if not parsed.get("ok"):
-        return False, {
-            "detail": str(parsed.get("description") or "Telegram rejected getUpdates."),
-            "bot_username": bot_username,
-            "chats": [],
-        }
-
-    chats_by_id: dict[str, dict[str, str]] = {}
-    for upd in parsed.get("result") or []:
+    if not token or not updates:
+        return
+    extracted: dict[str, dict[str, str]] = {}
+    for upd in updates:
+        if not isinstance(upd, dict):
+            continue
         for container_key in ("message", "edited_message", "channel_post", "my_chat_member"):
             node = upd.get(container_key)
             if not isinstance(node, dict):
@@ -174,11 +161,97 @@ def detect_telegram_chats_sync(bot_token: str, timeout: float = 6.0) -> tuple[bo
                 or chat.get("username")
                 or cid
             ).strip()
-            chats_by_id[cid] = {
+            extracted[cid] = {
                 "id": cid,
                 "title": title,
                 "type": str(chat.get("type") or "private"),
             }
+    if extracted:
+        with _SEEN_CHATS_LOCK:
+            bucket = _SEEN_CHATS_BY_TOKEN.setdefault(token, {})
+            bucket.update(extracted)
+
+
+def chunk_telegram_text(text: str, max_len: int = 3950) -> list[str]:
+    """Split long Telegram texts cleanly on line boundaries so >4096 char reports never fail with HTTP 400."""
+    raw = str(text or "")
+    if len(raw) <= max_len:
+        return [raw]
+    chunks: list[str] = []
+    cur_lines: list[str] = []
+    cur_len = 0
+    for line in raw.splitlines():
+        if len(line) > max_len:
+            if cur_lines:
+                chunks.append("\n".join(cur_lines))
+                cur_lines = []
+                cur_len = 0
+            for start in range(0, len(line), max_len):
+                chunks.append(line[start : start + max_len])
+            continue
+        add_len = len(line) + (1 if cur_lines else 0)
+        if cur_lines and (cur_len + add_len) > max_len:
+            chunks.append("\n".join(cur_lines))
+            cur_lines = [line]
+            cur_len = len(line)
+        else:
+            cur_lines.append(line)
+            cur_len += add_len
+    if cur_lines:
+        chunks.append("\n".join(cur_lines))
+    return chunks or [raw[:max_len]]
+
+
+def detect_telegram_chats_sync(bot_token: str, timeout: float = 6.0) -> tuple[bool, dict[str, Any]]:
+    """Query Telegram getMe + getUpdates (serialized with QA poller + merged with seen cache) to discover chat IDs."""
+    token = (bot_token or "").strip()
+    if not token:
+        return False, {"detail": "Bot token is required.", "bot_username": "", "chats": []}
+
+    bot_username = _fetch_bot_username(token, timeout=timeout)
+    if not bot_username:
+        return False, {
+            "detail": "Invalid Bot Token (Telegram getMe failed). Please double-check the token from @BotFather.",
+            "bot_username": "",
+            "chats": [],
+        }
+
+    with _SEEN_CHATS_LOCK:
+        chats_by_id: dict[str, dict[str, str]] = {
+            k: dict(v) for k, v in (_SEEN_CHATS_BY_TOKEN.get(token) or {}).items()
+        }
+
+    # Acquire lock non-blockingly / with short timeout so we NEVER collide with an active 20s QA long-poll (HTTP 409)
+    acquired = TELEGRAM_GETUPDATES_LOCK.acquire(timeout=2.5)
+    parsed: dict[str, Any] = {}
+    fetch_err: Optional[str] = None
+    if acquired:
+        try:
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{token}/getUpdates?limit=50&timeout=0",
+                headers={"Accept": "application/json"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception as exc:
+            fetch_err = str(exc)
+        finally:
+            TELEGRAM_GETUPDATES_LOCK.release()
+
+    if parsed.get("ok"):
+        updates = list(parsed.get("result") or [])
+        record_seen_telegram_chats(token, updates)
+        with _SEEN_CHATS_LOCK:
+            chats_by_id = {k: dict(v) for k, v in (_SEEN_CHATS_BY_TOKEN.get(token) or {}).items()}
+    elif not chats_by_id and fetch_err:
+        return False, {"detail": f"Could not fetch updates: {fetch_err}", "bot_username": bot_username, "chats": []}
+    elif not chats_by_id and parsed and not parsed.get("ok"):
+        return False, {
+            "detail": str(parsed.get("description") or "Telegram rejected getUpdates."),
+            "bot_username": bot_username,
+            "chats": [],
+        }
 
     chats = list(chats_by_id.values())
     if not chats:
@@ -222,43 +295,52 @@ def send_telegram_message_sync(
         return False, "Bot token and chat ID are required."
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
+    chunks = chunk_telegram_text(text, max_len=3950)
     delivered = 0
     errors: list[str] = []
     for cid in chat_ids:
-        body = json.dumps({"chat_id": cid, "text": text}).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                parsed = json.loads(raw) if raw else {}
-                if parsed.get("ok"):
-                    delivered += 1
-                else:
-                    errors.append(f"{cid}: {parsed.get('description') or 'rejected'}")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+        chat_ok = True
+        for chunk in chunks:
+            body = json.dumps({"chat_id": cid, "text": chunk}).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             try:
-                detail_json = json.loads(detail)
-                detail = str(detail_json.get("description") or detail)
-            except Exception:
-                pass
-            if exc.code == 400 and "chat not found" in detail.lower():
-                bot_un = _fetch_bot_username(token, timeout=4.0)
-                if bot_un:
-                    errors.append(
-                        f"{cid}: chat not found (open @{bot_un} in Telegram and tap /start)"
-                    )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    parsed = json.loads(raw) if raw else {}
+                    if not parsed.get("ok"):
+                        errors.append(f"{cid}: {parsed.get('description') or 'rejected'}")
+                        chat_ok = False
+                        break
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")
+                try:
+                    detail_json = json.loads(detail)
+                    detail = str(detail_json.get("description") or detail)
+                except Exception:
+                    pass
+                if exc.code == 400 and "chat not found" in detail.lower():
+                    bot_un = _fetch_bot_username(token, timeout=4.0)
+                    if bot_un:
+                        errors.append(
+                            f"{cid}: chat not found (open @{bot_un} in Telegram and tap /start)"
+                        )
+                    else:
+                        errors.append(f"{cid}: HTTP 400 chat not found (tap /start on bot)")
                 else:
-                    errors.append(f"{cid}: HTTP 400 chat not found (tap /start on bot)")
-            else:
-                errors.append(f"{cid}: HTTP {exc.code}: {detail}")
-        except Exception as exc:
-            errors.append(f"{cid}: {exc}")
+                    errors.append(f"{cid}: HTTP {exc.code}: {detail}")
+                chat_ok = False
+                break
+            except Exception as exc:
+                errors.append(f"{cid}: {exc}")
+                chat_ok = False
+                break
+        if chat_ok:
+            delivered += 1
 
     if delivered > 0:
         if errors:
@@ -351,7 +433,8 @@ def dispatch_telegram_alerts_async(
     if not enabled or not token or not chat_id:
         return 0
     phone_alerts_enabled = bool(getattr(settings, "telegram_phone_alerts", True))
-    unknown_photo_enabled = bool(getattr(settings, "unknown_face_telegram_enabled", True))
+    phone_alert_mins = float(getattr(settings, "phone_alert_minutes", 5.0) or 5.0)
+    unknown_photo_enabled = bool(getattr(settings, "unknown_face_telegram_enabled", False))
     photo_types = {s.upper() for s in attach_photo_types} if attach_photo_types else set()
 
     selected = [
@@ -369,7 +452,7 @@ def dispatch_telegram_alerts_async(
 
     payloads: list[str] = []
     for a in selected:
-        payloads.append(format_telegram_alert(a))
+        payloads.append(format_telegram_alert(a, phone_alert_minutes=phone_alert_mins))
     del snapshot_lookup, attach_photo, photo_types
 
     def _worker() -> None:

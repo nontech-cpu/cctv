@@ -407,6 +407,8 @@ def mark_zone_attended(
         zone.calling_since = None
     elif zone.state == "OCCUPIED" and not is_false_alarm:
         zone.last_staff_visit_at = now
+        zone.clutter_since = None
+        zone.clutter_count = 0
 
     zone.state_changed_at = now
     zone.updated_at = now
@@ -525,7 +527,11 @@ def attendance_to_out(
     total_break_mins = round(max(0.0, (span_sec - total_active_sec) / 60.0), 1)
 
     last_local = log.last_seen_at.replace(tzinfo=timezone.utc).astimezone()
-    shift_end_local = _parse_shift_hhmm(emp.shift_end_time, last_local, fallback_hour=19)
+    try:
+        shift_ref_local = datetime.strptime(log.date_str, "%Y-%m-%d").replace(tzinfo=last_local.tzinfo)
+    except Exception:
+        shift_ref_local = last_local
+    shift_end_local = _parse_shift_hhmm(emp.shift_end_time, shift_ref_local, fallback_hour=19)
     overtime_mins = (
         int((last_local - shift_end_local).total_seconds() // 60)
         if last_local > shift_end_local
@@ -603,14 +609,23 @@ def attendance_to_out(
     )
 
 
-# Pending first-arrival confirmation buffer: prevents a single low-confidence (<0.52) frame blip
-# from permanently minting an AttendanceLog + Telegram arrival alert for an absent employee!
-_PENDING_ARRIVALS: dict[tuple[int, str, int], tuple[datetime, datetime, int]] = {}
+# Pending first-arrival confirmation buffer (keyed by (date_str, emp_id) for cross-camera confirmation, pruned every sweep):
+# prevents a single low-confidence (<0.52) frame blip from minting an AttendanceLog + Telegram arrival alert!
+_PENDING_ARRIVALS: dict[tuple[str, int], tuple[datetime, datetime, int]] = {}
 
 
 def clear_pending_arrivals() -> None:
     """Clear in-memory pending first-arrival buffer (used in tests and admin resets)."""
     _PENDING_ARRIVALS.clear()
+
+
+def _prune_pending_arrivals(now: datetime, current_date_str: str) -> None:
+    for pk in [
+        k
+        for k, (_, last_ts, _) in list(_PENDING_ARRIVALS.items())
+        if k[0] != current_date_str or (now - last_ts).total_seconds() > 15.0 or (now - last_ts).total_seconds() < -5.0
+    ]:
+        _PENDING_ARRIVALS.pop(pk, None)
 
 
 def process_attendance_observations(
@@ -633,6 +648,11 @@ def process_attendance_observations(
     now = now or utcnow()
     local_now = local_now_override or now.replace(tzinfo=timezone.utc).astimezone()
     date_str = local_now.strftime("%Y-%m-%d")
+    _prune_pending_arrivals(now, date_str)
+
+    # Idle hardware heartbeat (camera_id <= 0) must NEVER run exit-timeout sweeps on active cameras!
+    if int(camera_id or 0) <= 0:
+        return False, []
 
     created_alerts: list[AlertEvent] = []
     changed = False
@@ -655,7 +675,12 @@ def process_attendance_observations(
                         track_to_desk_zone[int(tid_z)] = zo.zone_id
 
     if observations:
-        obs_by_emp = {o.employee_id: o for o in observations}
+        # Keep the MAXIMUM-confidence observation per employee in this batch (never let a weak duplicate overwrite!)
+        obs_by_emp: dict[int, AttendanceObservation] = {}
+        for o in observations:
+            prev_o = obs_by_emp.get(o.employee_id)
+            if prev_o is None or float(o.confidence) > float(prev_o.confidence):
+                obs_by_emp[o.employee_id] = o
         emps_map = {
             e.id: e
             for e in db.query(Employee)
@@ -683,7 +708,7 @@ def process_attendance_observations(
                 # - High-confidence Tier-1 frontal biometric match (>=0.52) confirms immediately.
                 # - Lower-confidence (<0.52) brand-new arrival MUST be sustained across >=2 consecutive
                 #   sightings spanning >=1.5s (gap <=8s) before writing AttendanceLog & firing Telegram alert!
-                p_key = (camera_id, date_str, emp_id)
+                p_key = (date_str, emp_id)
                 obs_conf = float(obs.confidence)
                 if obs_conf < 0.52:
                     prev_p = _PENDING_ARRIVALS.get(p_key)
@@ -768,7 +793,7 @@ def process_attendance_observations(
                     created_alerts.append(alert)
             else:
                 seen_emp_ids.add(emp_id)
-                _PENDING_ARRIVALS.pop((camera_id, date_str, emp_id), None)
+                _PENDING_ARRIVALS.pop((date_str, emp_id), None)
                 if not log.is_currently_present:
                     prev_dep_route = str(getattr(log, "last_departure_route", "") or "")
                     prev_exit_notified = bool(getattr(log, "exit_alert_sent", False))
@@ -875,10 +900,13 @@ def process_attendance_observations(
     raw_inner_grace = float(getattr(settings, "inner_room_grace_seconds", 0.0) or 0.0)
     main_door_set = set(departed_via_main_door_emp_ids or [])
     inner_door_set = set(inner_room_emp_ids or [])
+    # Strictly isolate exit sweeps to rows belonging to THIS camera_id so Camera 2 (without entry_exit)
+    # can NEVER clock out Camera 1's INNER_DOOR or desk-grace employees!
     present_rows = (
         db.query(AttendanceLog)
         .filter(
             AttendanceLog.date_str == date_str,
+            AttendanceLog.camera_id == camera_id,
             AttendanceLog.is_currently_present.is_(True),
         )
         .all()
@@ -889,7 +917,14 @@ def process_attendance_observations(
         .filter(Zone.camera_id == camera_id, Zone.zone_type == "desk", Zone.state == "OCCUPIED")
         .all()
     }
-    cam_present_count = sum(1 for pr in present_rows if pr.camera_id == camera_id)
+    # Exclude INNER_DOOR employees (invisible on main-room camera) from cam_present_count
+    # so anyone in the Inner Room NEVER breaks desk-occupancy grace for seated main-room staff!
+    cam_present_count = sum(
+        1
+        for pr in present_rows
+        if str(getattr(pr, "last_departure_route", "") or "") != "INNER_DOOR"
+        and pr.employee_id not in inner_door_set
+    )
     for row in present_rows:
         if row.employee_id in seen_emp_ids:
             continue
@@ -978,6 +1013,10 @@ def process_attendance_observations(
         for prow in paused_unclassified:
             if prow.employee_id not in seen_emp_ids:
                 prow.last_departure_route = "MAIN_EXIT"
+                # Keep recent pause exit_at (exact departure timestamp); only reset if missing or >3m stale!
+                if prow.exit_at is None or (now - prow.exit_at).total_seconds() > 180.0:
+                    prow.exit_at = now
+                    prow.last_seen_at = now
                 prow.updated_at = now
                 changed = True
 
@@ -1001,9 +1040,24 @@ def process_attendance_observations(
             if irow.last_departure_route != "INNER_DOOR" or not irow.is_currently_present:
                 irow.last_departure_route = "INNER_DOOR"
                 if not irow.is_currently_present:
+                    # Close any orphaned unclosed session, update last_seen_at, and increment visit_count cleanly
+                    orphan_sessions = (
+                        db.query(AttendanceSession)
+                        .filter(
+                            AttendanceSession.attendance_log_id == irow.id,
+                            AttendanceSession.out_at.is_(None),
+                        )
+                        .all()
+                    )
+                    for osess in orphan_sessions:
+                        osess.out_at = max(osess.in_at, irow.last_seen_at)
+                        osess.duration_seconds = max(0.0, (osess.out_at - osess.in_at).total_seconds())
+                        osess.status = "COMPLETED"
                     irow.is_currently_present = True
                     irow.exit_at = None
                     irow.active_session_start = now
+                    irow.last_seen_at = now
+                    irow.visit_count = int(irow.visit_count or 0) + 1
                     db.add(
                         AttendanceSession(
                             attendance_log_id=irow.id,
@@ -1113,6 +1167,8 @@ def process_phone_usage_sessions(
     now = now or utcnow()
     local_now = local_now_override or now.replace(tzinfo=timezone.utc).astimezone()
     date_str = local_now.strftime("%Y-%m-%d")
+    if int(camera_id or 0) <= 0:
+        return []
     merge_sec = max(5.0, float(getattr(settings, "phone_session_merge_seconds", 15.0) or 15.0))
     alert_enabled = bool(getattr(settings, "phone_alert_enabled", True))
     alert_thresh_sec = max(10.0, float(getattr(settings, "phone_alert_minutes", 5.0) or 5.0) * 60.0)
@@ -1166,10 +1222,22 @@ def process_phone_usage_sessions(
             )
             if sess is not None:
                 latest_by_key[pkey] = sess
+        # Seamless anonymous->employee handoff: if this track was using a phone as `tid:{cam}:{tid}`
+        # and just face-locked to `emp:{emp_id}`, promote that recent anonymous session instead of resetting to 0s!
+        if emp_id is not None and (sess is None or (now - sess.last_phone_at).total_seconds() > merge_sec):
+            anon_key = f"tid:{camera_id}:{tid}"
+            anon_sess = latest_by_key.get(anon_key)
+            if anon_sess is not None and (now - anon_sess.last_phone_at).total_seconds() <= merge_sec:
+                anon_sess.employee_id = emp_id
+                anon_sess.person_key = pkey
+                anon_sess.person_name = pname
+                latest_by_key.pop(anon_key, None)
+                latest_by_key[pkey] = anon_sess
+                sess = anon_sess
 
-        if sess is not None and (sess.is_active or (now - sess.last_phone_at).total_seconds() <= merge_sec):
-            prev_last_at = sess.last_phone_at
-            step_dt = max(0.0, (now - prev_last_at).total_seconds())
+        gap_from_last = (now - sess.last_phone_at).total_seconds() if sess is not None else float("inf")
+        if sess is not None and 0.0 <= gap_from_last <= merge_sec:
+            step_dt = max(0.0, gap_from_last)
             was_paused_off_phone = sess.ended_at is not None
             sess.is_active = True
             sess.ended_at = None
@@ -1178,16 +1246,20 @@ def process_phone_usage_sessions(
             sess.person_name = pname
             if evidence:
                 sess.evidence = evidence
-            # Accumulate genuine active phone time — never inflate across long (>20s) confirmed off-phone pauses
-            # while still bridging brief <=20s occlusions seamlessly!
-            off_pause_sec = max(0.0, (now - sess.updated_at).total_seconds()) if was_paused_off_phone else 0.0
-            if was_paused_off_phone and off_pause_sec > 20.0:
-                sess.duration_seconds = float(sess.duration_seconds) + 1.0
+            # Never bill confirmed off-phone pause gaps as active phone usage (cap resume increment to <=1.0s)!
+            # Active continuous ticks are already strictly bounded by 0 <= gap_from_last <= merge_sec.
+            if was_paused_off_phone:
+                sess.duration_seconds = float(sess.duration_seconds) + min(1.0, step_dt)
             else:
                 sess.duration_seconds = float(sess.duration_seconds) + step_dt
             sess.updated_at = now
             dirty = True
         else:
+            # Finalize any stale unclosed session from a prior disconnect/sleep before opening a fresh session
+            if sess is not None and sess.is_active:
+                sess.is_active = False
+                sess.ended_at = sess.last_phone_at
+                sess.updated_at = now
             sess = PhoneUsageSession(
                 employee_id=emp_id,
                 person_key=pkey,

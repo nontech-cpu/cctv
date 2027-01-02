@@ -88,16 +88,22 @@ def test_phone_session_merge_and_5min_alert_once(tmp_path: Path):
     )
     assert db.query(PhoneUsageSession).count() == 1
 
-    # Hit 5m 10s -> fires EXACTLY ONE PHONE_USAGE_ALERT (allowed even when attendance_only=True!)
-    t_5m = t0 + timedelta(minutes=5, seconds=10)
-    alerts_5m = process_phone_usage_sessions(
-        db,
-        1,
-        [{"track_id": 12, "employee_id": emp.id, "name": "Mitali", "on_phone": True}],
-        settings,
-        now=t_5m,
-        local_now_override=t_5m + timedelta(hours=5, minutes=30),
-    )
+    # Stream periodic on-phone telemetry every 30s (within merge_sec=60s) up to 5m 10s of active usage
+    # -> fires EXACTLY ONE PHONE_USAGE_ALERT (allowed even when attendance_only=True!)
+    alerts_5m = []
+    for sec in range(80, 380, 30):
+        t_tick = t0 + timedelta(seconds=sec)
+        alerts_5m.extend(
+            process_phone_usage_sessions(
+                db,
+                1,
+                [{"track_id": 12, "employee_id": emp.id, "name": "Mitali", "on_phone": True}],
+                settings,
+                now=t_tick,
+                local_now_override=t_tick + timedelta(hours=5, minutes=30),
+            )
+        )
+    t_5m = t0 + timedelta(seconds=350)
     assert len(alerts_5m) == 1
     assert alerts_5m[0].event_type == "PHONE_USAGE_ALERT"
     assert "Mitali" in alerts_5m[0].message
@@ -361,10 +367,10 @@ def test_db_restart_preserves_user_model_and_desk_occupied_exit_grace(tmp_path: 
     db.refresh(log)
     assert log.is_currently_present is False
 
-    # 3. Verify default face_match_threshold=0.35 and custom edits stay preserved across init_db()
-    assert abs(float(SystemSettings.face_match_threshold.default.arg) - 0.35) < 0.005
+    # 3. Verify default face_match_threshold=0.37 and custom edits stay preserved across init_db()
+    assert abs(float(SystemSettings.face_match_threshold.default.arg) - 0.37) < 0.005
     db.refresh(settings)
-    assert abs(float(settings.face_match_threshold) - 0.35) < 0.005
+    assert abs(float(settings.face_match_threshold) - 0.37) < 0.005
     settings.face_match_threshold = 0.39
     db.commit()
     init_db()

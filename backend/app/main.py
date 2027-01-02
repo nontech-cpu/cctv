@@ -8,13 +8,15 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from base64 import b64decode
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -265,11 +267,12 @@ async def _process_telemetry_batch(db: Session, batch: VisionTelemetryBatch) -> 
 
         db.commit()
 
-    active_cam_persons: Optional[int] = None
-    if batch.monitor_summary is not None:
-        active_cam_persons = len(batch.monitor_summary.persons)
-    elif batch.observations:
-        active_cam_persons = sum(max(0, int(o.occupant_count)) for o in batch.observations)
+    active_cam_persons: Optional[int] = batch.active_person_count
+    if active_cam_persons is None:
+        if batch.monitor_summary is not None:
+            active_cam_persons = len(batch.monitor_summary.persons)
+        elif batch.observations:
+            active_cam_persons = sum(max(0, int(o.occupant_count)) for o in batch.observations)
 
     attendance_changed, att_alerts = process_attendance_observations(
         db=db,
@@ -461,33 +464,16 @@ async def lifespan(_: FastAPI):
     wal_task = None
     tg_qa_task = None
     if not os.environ.get("PYTEST_CURRENT_TEST"):
-        # One-time startup backfill of today's previous alerts to 1234828592
-        def _run_startup_backfill() -> None:
-            db_bf = SessionLocal()
-            try:
-                done = db_bf.execute(
-                    text("SELECT 1 FROM schema_migrations WHERE key = 'v6_backfilled_1234828592'")
-                ).fetchone()
-                if done:
-                    return
-                s_bf = _get_or_create_settings(db_bf)
-                ok_bf, _, _ = backfill_today_alerts_to_chat_sync(db_bf, s_bf, "1234828592")
-                if ok_bf:
-                    db_bf.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v6_backfilled_1234828592')"))
-                    db_bf.commit()
-            except Exception:
-                pass
-            finally:
-                db_bf.close()
-
         summary_task = asyncio.create_task(
-            run_shift_summary_loop(lambda: ws_manager.camera_monitors)
+            run_shift_summary_loop(
+                lambda: ws_manager.camera_monitors,
+                broadcast_fn=ws_manager.broadcast_dashboard,
+            )
         )
         tg_qa_task = asyncio.create_task(
             run_telegram_qa_loop(lambda: ws_manager.camera_monitors)
         )
         wal_task = asyncio.create_task(_sqlite_wal_checkpoint_loop())
-        asyncio.create_task(asyncio.to_thread(_run_startup_backfill))
     try:
         yield
     finally:
@@ -1316,6 +1302,24 @@ async def label_alert_feedback(
             )
             db.refresh(alert)
             return AlertEventOut.model_validate(alert)
+        else:
+            # Handle unassigned floor-call alerts (zone_id is None) cleanly so False Alarm actually resolves them!
+            now_fb = utcnow()
+            alert.status = "RESOLVED"
+            alert.resolved_at = now_fb
+            alert.resolved_by = f"{payload.resolved_by} (False Alarm)" if payload.is_false_alarm else payload.resolved_by
+            alert.response_time_seconds = round(max(0.0, (now_fb - alert.created_at).total_seconds()), 2)
+            db.commit()
+            db.refresh(alert)
+            kpis = compute_daily_kpis(db).model_dump(mode="json")
+            await ws_manager.broadcast_dashboard(
+                {
+                    "type": "state_update",
+                    "resolved_alerts": [AlertEventOut.model_validate(alert).model_dump(mode="json")],
+                    "kpis": kpis,
+                }
+            )
+            return AlertEventOut.model_validate(alert)
     db.commit()
     db.refresh(alert)
     return AlertEventOut.model_validate(alert)
@@ -1367,16 +1371,26 @@ async def retrain_action_model(db: Session = Depends(get_db)):
     return RetrainActionResponse(**metrics, vision_reloaded=vision_online)
 
 
+_FACE_ATTENDANCE_MOD_LOCK = threading.Lock()
+
+
 def _load_face_attendance():
-    repo_root = Path(__file__).resolve().parents[2]
-    fa_path = repo_root / "vision-engine" / "app" / "face_attendance.py"
-    spec = importlib.util.spec_from_file_location("vision_face_attendance", str(fa_path))
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Cannot locate face_attendance module at {fa_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    existing = sys.modules.get("vision_face_attendance")
+    if existing is not None:
+        return existing
+    with _FACE_ATTENDANCE_MOD_LOCK:
+        existing = sys.modules.get("vision_face_attendance")
+        if existing is not None:
+            return existing
+        repo_root = Path(__file__).resolve().parents[2]
+        fa_path = repo_root / "vision-engine" / "app" / "face_attendance.py"
+        spec = importlib.util.spec_from_file_location("vision_face_attendance", str(fa_path))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Cannot locate face_attendance module at {fa_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod
 
 
 class EmployeePhotoUploadBody(BaseModel):
@@ -1459,7 +1473,16 @@ async def upload_employee_photos(
         existing_thumbs = []
 
     expected_dim = getattr(fa_mod, "EMBEDDING_DIM", 512)
-    existing_embs = [e for e in existing_embs if isinstance(e, list) and len(e) == expected_dim]
+    # Filter existing_embs and existing_thumbs in strict lockstep so thumbnails never desync from embeddings!
+    paired_embs: list[list[float]] = []
+    paired_thumbs: list[str] = []
+    for idx_e, emb_e in enumerate(existing_embs):
+        if isinstance(emb_e, list) and len(emb_e) == expected_dim:
+            paired_embs.append(emb_e)
+            if idx_e < len(existing_thumbs):
+                paired_thumbs.append(existing_thumbs[idx_e])
+    existing_embs = paired_embs
+    existing_thumbs = paired_thumbs
 
     added_scores: list[float] = []
     for raw_b64 in payload.images_b64:
@@ -1530,9 +1553,9 @@ async def upload_employee_photos(
                         f"Verify photo belongs to {emp.name} or enroll a live CCTV capture."
                     )
 
-    # Cap at most recent 6 photos per employee for fast matching
-    emp.face_embeddings_json = json.dumps(existing_embs[-6:])
-    emp.photo_thumbnails_json = json.dumps(existing_thumbs[-6:])
+    # Keep up to 8 photos per employee (matches EmployeePhotoUploadBody max_length=8!)
+    emp.face_embeddings_json = json.dumps(existing_embs[-8:])
+    emp.photo_thumbnails_json = json.dumps(existing_thumbs[-8:])
     emp.daily_reid_date = None
     emp.daily_reid_json = None
     db.commit()
@@ -1674,23 +1697,35 @@ async def delete_attendance_log(log_id: int, db: Session = Depends(get_db)):
     target_date = log.date_str
     db.query(AttendanceSession).filter(AttendanceSession.attendance_log_id == log.id).delete()
     if emp_name:
-        # Resolve any active arrival/exit alert created today for this mistaken entry
-        for al in (
-            db.query(AlertEvent)
-            .filter(
-                AlertEvent.event_type.in_(["EMPLOYEE_ARRIVED", "EMPLOYEE_DEPARTED", "EMPLOYEE_RETURNED"]),
-                AlertEvent.status == "ACTIVE",
-            )
-            .all()
-        ):
-            if al.message and al.message.startswith(emp_name):
+        # Resolve ONLY active arrival/exit alerts belonging to THIS employee (word-boundary match) on THIS target_date!
+        name_pat = re.compile(rf"^{re.escape(emp_name)}(?:\s|\(|$)")
+        try:
+            d_local = datetime.strptime(target_date, "%Y-%m-%d").astimezone()
+            d_start_utc = d_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).replace(tzinfo=None)
+            d_end_utc = (d_local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).astimezone(timezone.utc).replace(tzinfo=None)
+        except Exception:
+            d_start_utc = None
+            d_end_utc = None
+        al_q = db.query(AlertEvent).filter(
+            AlertEvent.event_type.in_(["EMPLOYEE_ARRIVED", "EMPLOYEE_DEPARTED", "EMPLOYEE_RETURNED"]),
+            AlertEvent.status == "ACTIVE",
+        )
+        if d_start_utc is not None and d_end_utc is not None:
+            al_q = al_q.filter(AlertEvent.created_at >= d_start_utc, AlertEvent.created_at < d_end_utc)
+        for al in al_q.all():
+            if al.message and name_pat.match(al.message):
                 al.status = "RESOLVED"
                 al.resolved_at = utcnow()
                 al.resolved_by = "Admin Delete"
     db.delete(log)
     db.commit()
     await ws_manager.broadcast_dashboard(
-        {"type": "attendance_updated", "payload": {"date_str": target_date, "deleted_id": log_id}}
+        {
+            "type": "state_update",
+            "attendance_updated": True,
+            "date_str": target_date,
+            "deleted_id": log_id,
+        }
     )
     return {"ok": True, "deleted_id": log_id, "employee_name": emp_name, "date_str": target_date}
 
@@ -1825,13 +1860,16 @@ class HardwarePresetApplyBody(BaseModel):
 
 
 def _probe_host_hardware_preset(active_cameras: int = 1) -> dict:
-    """Compute PC hardware tier & recommended camera/model parameters cleanly from host specs."""
+    """Compute PC hardware tier & recommended camera/model parameters cleanly from host specs (aligned with Vision Engine)."""
     try:
         import psutil
-        ram_gb = round(psutil.virtual_memory().total / (1024 ** 3), 1)
+        vm = psutil.virtual_memory()
+        ram_gb = round(vm.total / (1024 ** 3), 1)
+        avail_ram_gb = round(vm.available / (1024 ** 3), 1)
         cpu_cores = int(os.cpu_count() or 4)
     except Exception:
         ram_gb = 16.0
+        avail_ram_gb = 16.0
         cpu_cores = int(os.cpu_count() or 4)
 
     vram_gb = 0.0
@@ -1857,6 +1895,7 @@ def _probe_host_hardware_preset(active_cameras: int = 1) -> dict:
             pass
 
     cams = max(1, int(active_cameras or 1))
+    low_free_ram = avail_ram_gb < 6.5
     if vram_gb >= 4.0 and ram_gb >= 12.0:
         tier = "high_gpu"
         base_fps, base_inf, base_obj = 12.0, 640, 512
@@ -1866,34 +1905,42 @@ def _probe_host_hardware_preset(active_cameras: int = 1) -> dict:
         stream_w, jpeg_q = 1024, 82
     elif has_intel_igpu and ram_gb >= 12.0:
         tier = "intel_igpu"
+        tight_ram = avail_ram_gb < 3.0
         gpu_low = (gpu_name or "").lower()
         is_uhd_igpu = ("uhd" in gpu_low) or ("hd graphics" in gpu_low)
         if is_uhd_igpu:
-            base_fps, base_inf, base_obj = 6.0, 480, 512
+            base_fps, base_inf, base_obj = (5.0 if tight_ram else 6.0), 480, 512
             cap_w, cap_h, cap_fps = 1280, 720, 10.0
             obj_model = "rfdetr-small" if cams == 1 else "yolo11n"
             pose_model = "yolo11n-pose"
             vlm_backend, vlm_on, vlm_int = "clip_fast", True, 3.5
-            stream_w, jpeg_q = 960, 78
+            stream_w, jpeg_q = (832 if tight_ram else 960), 78
         else:
-            base_fps, base_inf, base_obj = 7.0, 640, (512 if cams == 1 else 640)
-            cap_w, cap_h, cap_fps = 1280, 720, 10.0
+            base_fps, base_inf, base_obj = (7.0 if tight_ram else 9.0), 640, (512 if cams == 1 else 640)
+            cap_w, cap_h, cap_fps = 1280, 720, 12.0
             obj_model = "rfdetr-small" if cams == 1 else "yolo11s"
-            pose_model = "yolo11s-pose" if cams == 1 else "yolo11n-pose"
+            pose_model = "yolo11n-pose" if (tight_ram or cams >= 2) else "yolo11s-pose"
             vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
-            stream_w, jpeg_q = 960, 78
+            stream_w, jpeg_q = (832 if tight_ram else 960), 78
+    elif low_free_ram:
+        tier = "lite"
+        base_fps, base_inf, base_obj = 4.0, 640, (512 if cams == 1 else 480)
+        cap_w, cap_h, cap_fps = 1280, 720, 6.0
+        obj_model, pose_model = ("rfdetr-small" if cams == 1 else "yolo11n"), "yolo11n-pose"
+        vlm_backend, vlm_on, vlm_int = "clip_fast", True, 2.0
+        stream_w, jpeg_q = 768, 72
     elif ram_gb >= 12.0 and cpu_cores >= 4:
         tier = "balanced"
-        base_fps, base_inf, base_obj = 6.0, 640, 640
+        base_fps, base_inf, base_obj = 6.0, 640, (512 if cams == 1 else 640)
         cap_w, cap_h, cap_fps = 1280, 720, 10.0
-        obj_model, pose_model = "yolo11n", "yolo11n-pose"
+        obj_model, pose_model = ("rfdetr-small" if cams == 1 else "yolo11n"), "yolo11n-pose"
         vlm_backend, vlm_on, vlm_int = "clip_fast", True, 1.5
         stream_w, jpeg_q = 960, 78
     else:
         tier = "lite"
-        base_fps, base_inf, base_obj = 4.0, 640, 480
+        base_fps, base_inf, base_obj = 4.0, 640, (512 if cams == 1 else 480)
         cap_w, cap_h, cap_fps = 1280, 720, 6.0
-        obj_model, pose_model = "yolo11n", "yolo11n-pose"
+        obj_model, pose_model = ("rfdetr-small" if cams == 1 else "yolo11n"), "yolo11n-pose"
         vlm_backend, vlm_on, vlm_int = "clip_fast", True, 2.0
         stream_w, jpeg_q = 768, 72
 
@@ -1952,6 +1999,21 @@ async def apply_hardware_preset(
     cams = max(1, db.query(Camera).filter(Camera.enabled.is_(True)).count())
     rec = _probe_host_hardware_preset(cams)
 
+    before_snap = (
+        row.detected_hardware_tier,
+        round(float(row.target_fps), 2),
+        int(row.inference_imgsz),
+        row.object_detect_model,
+        int(row.object_detect_imgsz),
+        row.pose_model_name,
+        row.vlm_backend,
+        bool(row.enable_vlm_activity),
+        round(float(row.vlm_interval_seconds), 2),
+        int(row.max_stream_width),
+        int(row.live_stream_jpeg_quality),
+        bool(row.auto_hardware_tune),
+    )
+
     row.detected_hardware_tier = (payload.hardware_tier if payload and payload.hardware_tier else rec["hardware_tier"])
     row.target_fps = float(payload.target_fps if payload and payload.target_fps is not None else rec["target_fps"])
     row.inference_imgsz = int(payload.inference_imgsz if payload and payload.inference_imgsz is not None else rec["inference_imgsz"])
@@ -1964,10 +2026,12 @@ async def apply_hardware_preset(
     row.pose_model_name = str(
         payload.pose_model_name if payload and payload.pose_model_name else rec["pose_model_name"]
     )
-    # Never let hardware auto-tune overwrite a user-configured cloud/open-vocab VLM or explicit opt-out!
+    # Never let hardware auto-tune overwrite a user-configured cloud/open-vocab VLM or explicit opt-out
+    # unless the caller explicitly forced a preset override (force=True)!
     cur_vlm_backend = str(getattr(row, "vlm_backend", "") or "").strip().lower()
     cur_vlm_key = str(getattr(row, "vlm_api_key", "") or "").strip()
-    preserve_custom_vlm = (not force) and (
+    explicit_vlm_override = bool(force and payload and payload.vlm_backend)
+    preserve_custom_vlm = (not explicit_vlm_override) and (
         cur_vlm_backend in {"gemini_api", "openai_compatible", "openvino_local", "off"}
         or bool(cur_vlm_key)
     )
@@ -1987,10 +2051,26 @@ async def apply_hardware_preset(
     )
     if force:
         row.auto_hardware_tune = True
-    row.updated_at = utcnow()
-    db.commit()
-    db.refresh(row)
-    await ws_manager.notify_config_updated()
+
+    after_snap = (
+        row.detected_hardware_tier,
+        round(float(row.target_fps), 2),
+        int(row.inference_imgsz),
+        row.object_detect_model,
+        int(row.object_detect_imgsz),
+        row.pose_model_name,
+        row.vlm_backend,
+        bool(row.enable_vlm_activity),
+        round(float(row.vlm_interval_seconds), 2),
+        int(row.max_stream_width),
+        int(row.live_stream_jpeg_quality),
+        bool(row.auto_hardware_tune),
+    )
+    if after_snap != before_snap:
+        row.updated_at = utcnow()
+        db.commit()
+        db.refresh(row)
+        await ws_manager.notify_config_updated()
     return row
 
 

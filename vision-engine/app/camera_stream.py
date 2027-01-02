@@ -158,24 +158,26 @@ class CameraStream:
         now = time.monotonic()
         with self._lock:
             last_ts = self._latest_timestamp
-        if last_ts <= 0.0:
-            started_at = float(getattr(self, "_started_at", 0.0))
-            if started_at <= 0.0 or (now - started_at) < max(12.0, float(stall_seconds) * 1.5):
+            reconnect_grace_until = float(getattr(self, "_reconnect_grace_until", 0.0))
+            if now < reconnect_grace_until:
                 return False
-            age = now - started_at
-        else:
-            age = now - last_ts
-            if age < max(4.0, float(stall_seconds)):
+            if last_ts <= 0.0:
+                started_at = float(getattr(self, "_started_at", 0.0))
+                if started_at <= 0.0 or (now - started_at) < max(12.0, float(stall_seconds) * 1.5):
+                    return False
+                age = now - started_at
+            else:
+                age = now - last_ts
+                if age < max(4.0, float(stall_seconds)):
+                    return False
+            if (now - self._last_restart_at) < max(6.0, float(stall_seconds)):
                 return False
-        if (now - self._last_restart_at) < max(6.0, float(stall_seconds)):
-            return False
-        self._last_restart_at = now
-        self._connected = False
-        self._generation += 1
-        gen = self._generation
-        # Reset timestamp slightly so watchdog doesn't re-trigger while FFmpeg handshake completes
-        with self._lock:
-            self._latest_timestamp = now
+            self._last_restart_at = now
+            self._connected = False
+            self._generation += 1
+            gen = self._generation
+            # Hold watchdog cooldown separately without fabricating a fake fresh _latest_timestamp
+            self._reconnect_grace_until = now + max(6.0, float(stall_seconds))
         logger.warning(
             "[%s] No new frame for %.1fs — spawning fresh RTSP reader (gen=%d)...",
             self.name,
@@ -324,9 +326,11 @@ class CameraStream:
                 cap = cv2.VideoCapture(parsed_source)
 
             if not cap.isOpened():
-                self._connected = False
-                self._reconnect_count += 1
-                self._last_error = f"Unable to open camera source ({self.source[:48]})"
+                with self._lock:
+                    if self._generation == my_gen:
+                        self._connected = False
+                        self._reconnect_count += 1
+                        self._last_error = f"Unable to open camera source ({self.source[:48]})"
                 logger.warning(
                     "[%s] Unable to open source '%s'. Retrying in %.1fs...",
                     self.name,
@@ -344,8 +348,13 @@ class CameraStream:
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.max_height))
                 if self.target_capture_fps > 0.0:
                     cap.set(cv2.CAP_PROP_FPS, float(self.target_capture_fps))
-            self._connected = True
-            self._last_error = ""
+            with self._lock:
+                if self._generation != my_gen:
+                    cap.release()
+                    break
+                self._connected = True
+                self._last_error = ""
+                self._reconnect_grace_until = 0.0
             backoff = 1.0
             logger.info(
                 "[%s] Connected to video source '%s' (cap=%dx%d)",
@@ -394,9 +403,11 @@ class CameraStream:
                                     self._frame_seq += 1
                                     self._frame_burst.append((fitted, self._latest_timestamp))
                             continue
-                    self._connected = False
-                    self._reconnect_count += 1
-                    self._last_error = "Stream dropped / frame timeout"
+                    with self._lock:
+                        if self._generation == my_gen:
+                            self._connected = False
+                            self._reconnect_count += 1
+                            self._last_error = "Stream dropped / frame timeout"
                     logger.warning("[%s] Stream dropped. Reconnecting...", self.name)
                     break
 
@@ -418,8 +429,8 @@ class CameraStream:
 
                 if file_delay > 0:
                     time.sleep(file_delay)
-                elif (not is_file) and self.target_capture_fps > 0.0:
-                    # Pace capture read slightly on high-FPS local/RTSP sources if client PC budget is capped
+                elif isinstance(parsed_source, int) and self.target_capture_fps > 0.0:
+                    # Only pace local USB webcams; NEVER sleep on live TCP RTSP streams (prevents TCP buffer lag!)
                     min_interval = 1.0 / max(1.0, self.target_capture_fps * 1.25)
                     elapsed_since_read = time.monotonic() - now_m
                     if elapsed_since_read < min_interval:

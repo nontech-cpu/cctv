@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
 from app.models import AlertEvent, AttendanceLog, Employee, PhoneUsageSession, SystemSettings, Zone, utcnow
+from app.schemas import AlertEventOut
 from app.telegram_notifier import (
     format_shift_summary_message,
     resolve_telegram_config,
@@ -63,20 +64,28 @@ def _save_sent_ids(settings: SystemSettings, today_str: str, sent_ids: set[int])
     settings.shift_summary_sent_emp_ids_json = json.dumps(sorted(sent_ids))
 
 
-def collect_live_visible_employee_ids(camera_monitors: Optional[dict[int, dict[str, Any]]]) -> set[int]:
+def collect_live_visible_employee_ids(
+    camera_monitors: Optional[dict[int, dict[str, Any]]],
+    now_utc: Optional[datetime] = None,
+) -> set[int]:
     """Return employee IDs currently visible in any camera's live monitor snapshot."""
     visible: set[int] = set()
     if not camera_monitors:
         return visible
-    now_utc = utcnow()
+    ref_utc = now_utc or utcnow()
     for mon in camera_monitors.values():
         if not isinstance(mon, dict):
             continue
         ts_raw = mon.get("timestamp")
         if ts_raw:
             try:
-                ts_dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00")).replace(tzinfo=None)
-                if (now_utc - ts_dt).total_seconds() > 30.0:
+                parsed = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+                ts_dt = (
+                    parsed.astimezone(timezone.utc).replace(tzinfo=None)
+                    if parsed.tzinfo is not None
+                    else parsed
+                )
+                if (ref_utc - ts_dt).total_seconds() > 30.0:
                     continue
             except Exception:
                 pass
@@ -105,7 +114,7 @@ def evaluate_shift_summaries(
     today_str = local_now.strftime("%Y-%m-%d")
     absent_buffer_sec = max(60.0, float(getattr(settings, "shift_summary_absent_minutes", 10.0) or 10.0) * 60.0)
     sent_ids = _load_sent_ids(settings, today_str)
-    live_visible_ids = collect_live_visible_employee_ids(camera_monitors)
+    live_visible_ids = collect_live_visible_employee_ids(camera_monitors, now_utc=now_utc)
 
     rows = (
         db.query(AttendanceLog, Employee)
@@ -283,15 +292,16 @@ def dispatch_due_main_door_away_alerts(
     now_utc = now_utc or utcnow()
     local_now = local_now_override or now_utc.replace(tzinfo=timezone.utc).astimezone()
     today_str = local_now.strftime("%Y-%m-%d")
-    away_thresh_min = max(1.0, float(getattr(settings, "main_door_away_alert_minutes", 20.0) or 20.0))
+    yesterday_str = (local_now - timedelta(days=1)).strftime("%Y-%m-%d")
+    away_thresh_min = max(1.0, float(getattr(settings, "main_door_away_alert_minutes", 1.0) or 1.0))
     away_thresh_sec = away_thresh_min * 60.0
-    live_visible_ids = collect_live_visible_employee_ids(camera_monitors)
+    live_visible_ids = collect_live_visible_employee_ids(camera_monitors, now_utc=now_utc)
 
     rows = (
         db.query(AttendanceLog, Employee)
         .join(Employee, AttendanceLog.employee_id == Employee.id)
         .filter(
-            AttendanceLog.date_str == today_str,
+            AttendanceLog.date_str.in_([today_str, yesterday_str]),
             AttendanceLog.is_currently_present.is_(False),
             AttendanceLog.last_departure_route == "MAIN_EXIT",
             AttendanceLog.exit_alert_sent.is_(False),
@@ -303,35 +313,42 @@ def dispatch_due_main_door_away_alerts(
         return []
 
     enabled, token, chat_id, _ = resolve_telegram_config(settings)
-    created: list[AlertEvent] = []
+    candidates: list[dict[str, Any]] = []
     for log, emp in rows:
-        if int(emp.id) in live_visible_ids:
+        eid = int(emp.id)
+        if eid in live_visible_ids:
             continue
         exit_dt = log.exit_at or log.last_seen_at
         away_sec = max(0.0, (now_utc - exit_dt).total_seconds())
         if away_sec < away_thresh_sec:
             continue
-        log.exit_alert_sent = True
+        candidates.append(
+            {
+                "log_id": int(log.id),
+                "emp_id": eid,
+                "emp_name": str(emp.name),
+                "camera_id": int(log.camera_id),
+                "notify_owner": bool(emp.notify_owner_on_arrival),
+                "exit_dt": exit_dt,
+                "away_sec": away_sec,
+            }
+        )
+    if not candidates:
+        return []
+
+    created: list[AlertEvent] = []
+    for cand in candidates:
+        exit_dt = cand["exit_dt"]
+        away_sec = cand["away_sec"]
         exit_local = exit_dt.replace(tzinfo=timezone.utc).astimezone()
         exit_time_str = _fmt_hhmm_24h(exit_local)
         away_txt = _fmt_span(away_sec)
         msg = (
-            f"{emp.name} has left via Main Door at {exit_time_str} "
+            f"{cand['emp_name']} has left via Main Door at {exit_time_str} "
             f"(outside for {away_txt} — last seen {exit_time_str})."
         )
-        alert = AlertEvent(
-            zone_id=None,
-            zone_name="Main Door Exit",
-            camera_id=log.camera_id,
-            event_type="EMPLOYEE_DEPARTED",
-            severity="info",
-            message=msg,
-            status="ACTIVE",
-            created_at=now_utc,
-        )
-        db.add(alert)
-        created.append(alert)
-        if send_telegram and emp.notify_owner_on_arrival and enabled and token and chat_id:
+        need_telegram = bool(send_telegram and cand["notify_owner"] and enabled and token and chat_id)
+        if need_telegram:
             ok, info = False, ""
             for attempt in range(2):
                 ok, info = send_telegram_message_sync(token, chat_id, f"🚪 Office Exit (Main Door)\n{msg}")
@@ -340,7 +357,35 @@ def dispatch_due_main_door_away_alerts(
                 if attempt == 0:
                     time.sleep(1.0)
             if not ok:
-                logger.warning("Main door exit Telegram failed for %s: %s", emp.name, info)
+                # Do NOT mark exit_alert_sent=True on delivery failure; retry cleanly on next scheduler tick.
+                logger.warning("Main door exit Telegram failed for %s (will retry): %s", cand["emp_name"], info)
+                continue
+            # Re-read committed state in case live telemetry re-entered this employee during HTTP wait (TOCTOU guard)
+            if not db.new and not db.dirty:
+                db.expire_all()
+
+        fresh_log = db.query(AttendanceLog).filter(AttendanceLog.id == cand["log_id"]).first()
+        if (
+            fresh_log is None
+            or bool(fresh_log.is_currently_present)
+            or bool(fresh_log.exit_alert_sent)
+            or str(getattr(fresh_log, "last_departure_route", "") or "") != "MAIN_EXIT"
+        ):
+            continue
+
+        fresh_log.exit_alert_sent = True
+        alert = AlertEvent(
+            zone_id=None,
+            zone_name="Main Door Exit",
+            camera_id=cand["camera_id"],
+            event_type="EMPLOYEE_DEPARTED",
+            severity="info",
+            message=msg,
+            status="ACTIVE",
+            created_at=now_utc,
+        )
+        db.add(alert)
+        created.append(alert)
     if created:
         db.commit()
         for a in created:
@@ -364,13 +409,19 @@ def _is_daily_report_sent_for_date(db: Session, settings: SystemSettings, date_s
 
 
 def _mark_daily_report_sent_for_date(db: Session, settings: SystemSettings, date_str: str) -> None:
-    """Persist per-date idempotency marker without rolling settings.daily_report_sent_date backwards."""
+    """Persist per-date idempotency marker (dialect-safe for SQLite & PostgreSQL)."""
+    key = f"daily_report_sent_{date_str}"
     try:
         db.execute(text("CREATE TABLE IF NOT EXISTS schema_migrations (key TEXT PRIMARY KEY)"))
-        db.execute(
-            text("INSERT OR IGNORE INTO schema_migrations (key) VALUES (:k)"),
-            {"k": f"daily_report_sent_{date_str}"},
-        )
+        exists = db.execute(
+            text("SELECT 1 FROM schema_migrations WHERE key = :k"),
+            {"k": key},
+        ).fetchone()
+        if exists is None:
+            db.execute(
+                text("INSERT INTO schema_migrations (key) VALUES (:k)"),
+                {"k": key},
+            )
     except Exception:
         pass
     prev = str(getattr(settings, "daily_report_sent_date", "") or "")
@@ -398,7 +449,7 @@ def build_daily_master_report(
     today_str = local_now.strftime("%Y-%m-%d")
     report_date_str = (target_date_str or "").strip() or today_str
     is_past_day = report_date_str < today_str
-    live_visible_ids = set() if is_past_day else collect_live_visible_employee_ids(camera_monitors)
+    live_visible_ids = set() if is_past_day else collect_live_visible_employee_ids(camera_monitors, now_utc=now_utc)
 
     all_emps = (
         db.query(Employee)
@@ -429,8 +480,11 @@ def build_daily_master_report(
             continue
         first_local = log.first_seen_at.replace(tzinfo=timezone.utc).astimezone()
         last_local = log.last_seen_at.replace(tzinfo=timezone.utc).astimezone()
-        # Anchor shift boundaries onto the attendance record's own calendar day (critical for past-day catch-up!)
-        shift_ref_local = last_local
+        # Anchor shift boundaries onto report_date_str so post-midnight overtime calculates accurately!
+        try:
+            shift_ref_local = datetime.strptime(report_date_str, "%Y-%m-%d").replace(tzinfo=last_local.tzinfo)
+        except Exception:
+            shift_ref_local = last_local
         shift_start_dt = _parse_shift_dt(emp.shift_start_time, shift_ref_local, fallback_hour=10)
         shift_end_dt = _parse_shift_dt(emp.shift_end_time, shift_ref_local, fallback_hour=19)
         in_str = _fmt_hhmm_24h(first_local)
@@ -446,10 +500,9 @@ def build_daily_master_report(
         dep_route = str(getattr(log, "last_departure_route", "") or "")
         if is_past_day:
             out_label = f"OUT {last_str}"
-        elif dep_route == "INNER_DOOR" and log.is_currently_present and not is_stale_present:
-            out_label = f"Inner Room (last {last_str})"
-        elif dep_route == "INNER_DOOR" and log.is_currently_present and is_stale_present:
-            out_label = f"OUT {last_str} (last Inner Room)"
+        elif dep_route == "INNER_DOOR" and log.is_currently_present:
+            # Never falsely mark an active INNER_DOOR employee as OUT during today!
+            out_label = f"IN OFFICE · Inner Room (last {last_str})"
         elif log.is_currently_present and not is_stale_present:
             out_label = f"Still In (last {last_str})"
         else:
@@ -569,6 +622,7 @@ def dispatch_missed_daily_reports(
     if not enabled or not token or not chat_id:
         return []
 
+    report_time_label = str(getattr(settings, "daily_report_time", "21:00") or "21:00").strip() or "21:00"
     now_utc = now_utc or utcnow()
     local_now = local_now_override or now_utc.replace(tzinfo=timezone.utc).astimezone()
     delivered_dates: list[str] = []
@@ -585,7 +639,7 @@ def dispatch_missed_daily_reports(
             local_now_override=local_now,
             camera_monitors=None,
             target_date_str=d_str,
-            header_note="Delayed — PC was offline at 21:00",
+            header_note=f"Delayed — PC was offline at {report_time_label}",
         )
         ok, info = _send_with_retry(token, chat_id, text_msg, attempts=3)
         if ok:
@@ -603,22 +657,55 @@ def dispatch_shutdown_daily_report_if_ready(
     now_utc: Optional[datetime] = None,
     local_now_override: Optional[datetime] = None,
 ) -> bool:
-    """Graceful Evening Shutdown Flush: if PC shuts down >=17:00 after office empties, send today's report now."""
+    """Graceful Evening Shutdown Flush: never cancel the 9 PM report on routine restarts!
+
+    Only flushes today's report on shutdown if:
+      (a) configured `daily_report_time` has already passed, OR
+      (b) EVERY attended employee's shift has ended AND no one is live on camera
+          AND every attended employee is either clocked out (`is_currently_present=False`)
+          or has been absent from camera for >= 15 minutes (prevents routine post-17:00
+          updates/restarts while staff are still working from cancelling the 21:00 report).
+    """
     settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
     if not settings or not bool(getattr(settings, "daily_report_enabled", True)):
         return False
     now_utc = now_utc or utcnow()
     local_now = local_now_override or now_utc.replace(tzinfo=timezone.utc).astimezone()
-    if local_now.hour < 17:
-        return False
     today_str = local_now.strftime("%Y-%m-%d")
     if _is_daily_report_sent_for_date(db, settings, today_str):
         return False
-    if collect_live_visible_employee_ids(camera_monitors):
+    report_dt = _parse_shift_dt(
+        str(getattr(settings, "daily_report_time", "21:00") or "21:00"),
+        local_now,
+        fallback_hour=21,
+    )
+    rows = (
+        db.query(AttendanceLog, Employee)
+        .join(Employee, AttendanceLog.employee_id == Employee.id)
+        .filter(AttendanceLog.date_str == today_str, Employee.active.is_(True))
+        .all()
+    )
+    if not rows:
         return False
-    has_logs = db.query(AttendanceLog.id).filter(AttendanceLog.date_str == today_str).first() is not None
-    if not has_logs:
-        return False
+
+    if local_now < report_dt:
+        if collect_live_visible_employee_ids(camera_monitors, now_utc=now_utc):
+            return False
+        max_shift_end = max(
+            _parse_shift_dt(emp.shift_end_time, local_now, fallback_hour=19)
+            for _, emp in rows
+        )
+        if local_now < max_shift_end:
+            return False
+        for log, _ in rows:
+            if bool(log.is_currently_present):
+                unseen_sec = max(0.0, (now_utc - log.last_seen_at).total_seconds())
+                dep_route = str(getattr(log, "last_departure_route", "") or "")
+                # If someone was seen <15m ago (or stepped into Inner Room <30m ago), this is a mid-shift restart!
+                min_absent = 1800.0 if dep_route == "INNER_DOOR" else 900.0
+                if unseen_sec < min_absent:
+                    return False
+
     enabled, token, chat_id, _ = resolve_telegram_config(settings)
     if not enabled or not token or not chat_id:
         return False
@@ -639,18 +726,24 @@ def dispatch_shutdown_daily_report_if_ready(
     return False
 
 
-def _run_isolated_scheduler_job(job_name: str, fn, *args) -> None:
+def _run_isolated_scheduler_job(job_name: str, fn, *args) -> Any:
     """Execute one scheduler job in its own fresh DB session so one failure never blocks other reports."""
     db = SessionLocal()
     try:
-        fn(db, *args)
+        return fn(db, *args)
     except Exception as exc:
         logger.warning("Scheduler job '%s' failed: %s", job_name, exc)
+        return None
     finally:
         db.close()
 
 
-async def run_shift_summary_loop(get_camera_monitors_fn) -> None:
+def _dispatch_main_door_away_alerts_serialized(db: Session, monitors: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    created = dispatch_due_main_door_away_alerts(db, camera_monitors=monitors)
+    return [AlertEventOut.model_validate(a).model_dump(mode="json") for a in created]
+
+
+async def run_shift_summary_loop(get_camera_monitors_fn, broadcast_fn=None) -> None:
     """Periodic 30s background task evaluating missed past-day reports, Main Door exits, shift summaries, and 9PM report."""
     # Immediate startup catch-up (3s delay for network/DB settle) so yesterday's unsent 9PM report delivers right away!
     try:
@@ -666,12 +759,23 @@ async def run_shift_summary_loop(get_camera_monitors_fn) -> None:
             await asyncio.sleep(30.0)
             monitors = get_camera_monitors_fn() if get_camera_monitors_fn else {}
             await asyncio.to_thread(_run_isolated_scheduler_job, "missed_daily_reports", dispatch_missed_daily_reports)
-            await asyncio.to_thread(
+            away_alerts = await asyncio.to_thread(
                 _run_isolated_scheduler_job,
                 "main_door_exits",
-                lambda db_m, mon_m: dispatch_due_main_door_away_alerts(db_m, camera_monitors=mon_m),
+                _dispatch_main_door_away_alerts_serialized,
                 monitors,
             )
+            if away_alerts and broadcast_fn is not None:
+                try:
+                    await broadcast_fn(
+                        {
+                            "type": "state_update",
+                            "alerts": away_alerts,
+                            "attendance_updated": True,
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to broadcast Main Door exit alerts: %s", exc)
             await asyncio.to_thread(_run_isolated_scheduler_job, "shift_summaries", dispatch_due_shift_summaries, monitors)
             await asyncio.to_thread(
                 _run_isolated_scheduler_job,

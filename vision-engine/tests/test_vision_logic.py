@@ -108,6 +108,7 @@ def test_sitting_dwell_hand_raise_and_dishware():
         occupancy_dwell_seconds=3.0,
         hand_raise_hold_seconds=1.5,
         sitting_hip_knee_ratio=0.55,
+        enable_waiter_call_alerts=True,
     )
 
     # Seated person inside Table 1 (hips at y=280, knees at y=300 -> dy=20 / torso=80 = 0.25 <= 0.55)
@@ -163,6 +164,7 @@ def test_standing_and_staff_tagging_prevent_false_occupancy():
         occupancy_dwell_seconds=1.0,
         staff_zone_visit_threshold=3,
         sitting_hip_knee_ratio=0.55,
+        enable_waiter_call_alerts=True,
     )
 
     # Standing waiter walks smoothly at 4 FPS through T1 -> T2 -> T3 (knees well below hips: dy=90 / torso=80 = 1.125 > 0.55)
@@ -340,7 +342,7 @@ def test_top_down_shoulder_high_call_and_dropped_elbow_rejection():
         state="OCCUPIED",
     )
     analyzer.update_zones([z1])
-    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5)
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5, enable_waiter_call_alerts=True)
 
     # 1. Dropped elbow even when wrist is elevated near head -> rejected
     dropped_kps = _build_person_kps(
@@ -521,7 +523,7 @@ def test_waiter_walking_single_table_and_walkway_exclusion():
         points=[[0.05, 0.20], [0.30, 0.20], [0.30, 0.70], [0.05, 0.70]],
     )
     analyzer.update_zones([seat1, walkway])
-    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, staff_min_travel_norm=0.35)
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, staff_min_travel_norm=0.35, enable_waiter_call_alerts=True)
 
     # 1. Waiter walks smoothly (35px/frame -> high ByteTrack IoU) from x=200px to x=860px (0.51 travel >= 0.35), visiting ONLY Seat 1!
     for idx, cx in enumerate(range(200, 880, 35)):
@@ -554,7 +556,7 @@ def test_post_attend_cooldown_and_cached_dishware_on_pose_only_frames():
         state="OCCUPIED",
     )
     analyzer.update_zones([seat])
-    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5)
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5, enable_waiter_call_alerts=True)
 
     call_kps = _build_person_kps(cx=250, shoulder_y=200, hip_y=280, knee_y=300, left_wrist_y=130, left_wrist_x=208)
     pose_call = _make_pose_result([[190, 110, 310, 360]], [call_kps], [0.9])
@@ -731,6 +733,7 @@ def test_stationary_single_zone_staff_auto_recovers():
         occupancy_dwell_seconds=2.0,
         staff_min_travel_norm=0.35,
         stationary_staff_recovery_seconds=8.0,
+        enable_waiter_call_alerts=True,
     )
 
     # Walk into Seat 1 from x=220 -> x=860 (triggers initial travel STAFF tag)
@@ -826,7 +829,7 @@ def test_beanbag_seat5_front_facing_hand_raise_triggers_waiter_call():
         state="OCCUPIED",
     )
     analyzer.update_zones([seat5])
-    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.8)
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.8, enable_waiter_call_alerts=True)
 
     # Compact beanbag person at cx=285px (0.223), sh_y=120, hip_y=175 (torso_h=55), knees forward-down at y=230 & outward
     sit_kps = _build_person_kps(cx=285.0, shoulder_y=120.0, hip_y=175.0, knee_y=230.0, left_wrist_y=155.0)
@@ -876,7 +879,7 @@ def test_low_conf_osd_pose_hand_raise_and_tall_standing_override():
         state="OCCUPIED",
     )
     analyzer.update_zones([seat5])
-    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5)
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5, enable_waiter_call_alerts=True)
     assert thresholds.pose_confidence == 0.25
 
     # Low-conf (0.31) raised arm under bright timestamp OSD at Seat 5
@@ -930,7 +933,7 @@ def test_universal_pose_roi_recovery_fires_call_when_full_frame_pose_drops():
         state="OCCUPIED",
     )
     analyzer.update_zones([seat5])
-    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5)
+    thresholds = DynamicThresholds(occupancy_dwell_seconds=1.0, hand_raise_hold_seconds=1.5, enable_waiter_call_alerts=True)
 
     # Full-frame pose misses person in Seat 5 completely; detect_model only returns person bbox
     det_only = _make_det_result([[215.0, 62.0, 370.0, 290.0]], [0], [0.72])
@@ -1021,6 +1024,7 @@ def test_forward_slanted_beanbag_sitting_and_low_fps_hires_fallback():
         target_fps=1.5,
         occupancy_dwell_seconds=1.0,
         hand_raise_hold_seconds=1.5,
+        enable_waiter_call_alerts=True,
         sitting_hip_knee_ratio=0.55,
         enable_hires_call_fallback=True,
     )
@@ -1183,6 +1187,7 @@ def test_face_attendance_matcher_hysteresis_sticky_lock_and_cross_day_cctv():
         ]
     )
     assert loaded == 2
+    matcher._face_verified_today.update({101, 102})  # Exercise Tier-2 same-day sticky lock & hysteresis
 
     # Require 2-3 hits (hysteresis) before locking track 129 to Aman (at ~[0.24, 0.24, 0.48, 0.72])
     for step_idx in range(2):
@@ -1332,6 +1337,7 @@ def test_face_attendance_spatial_desk_continuity_and_strong_lock_hold():
     matcher.reload_employees(
         [{"id": 101, "name": "Aman", "role": "employee", "active": True, "face_embeddings": [man_enroll["embedding"]]}]
     )
+    matcher._face_verified_today.add(101)  # Exercise Tier-2 spatial desk continuity & strong lock hold
 
     desk_bbox = (0.24, 0.24, 0.48, 0.72)
     for step_idx in range(2):
@@ -1441,6 +1447,7 @@ def test_face_attendance_instant_1hit_standing_roi_and_outlier_trim():
     # Test both 1-hit clear lock at full size AND native-res ROI fallback when image is 2.5x high-res
     matcher = FaceAttendanceMatcher(models_dir)
     matcher.reload_employees(emps)
+    matcher._face_verified_today.add(int(sunil_emp["id"]))  # Exercise Tier-2 1-hit standing ROI recovery
     sunil_bbox = (0.18, 0.16, 0.35, 0.68)
     ids_1hit, obs_1hit = matcher.identify_tracks(
         shot_img,
@@ -1457,6 +1464,7 @@ def test_face_attendance_instant_1hit_standing_roi_and_outlier_trim():
     # Darken slightly to test Pass 2 CLAHE ROI contrast recovery
     matcher2 = FaceAttendanceMatcher(models_dir)
     matcher2.reload_employees(emps)
+    matcher2._face_verified_today.add(int(sunil_emp["id"]))
     ids_big, obs_big = matcher2.identify_tracks(
         big_frame,
         tracked_norms=[(88, sunil_bbox)],
@@ -1679,6 +1687,7 @@ def test_both_hands_video_unassigned_call_recovery():
         hand_raise_hold_seconds=1.5,
         action_confidence_threshold=0.62,
         enable_hires_call_fallback=True,
+        enable_waiter_call_alerts=True,
     )
 
     # 2a. Real video frame (f_0420.jpg): seated dark-sweater LEFT-hand call on un-zoned camera
@@ -2253,6 +2262,7 @@ def test_insightface_sub1s_doorway_and_bdf2e433_accuracy():
             {"id": 2, "name": "Sunil", "role": "employee", "active": True, "face_embeddings": sunil_embs},
         ]
     )
+    matcher._face_verified_today.update({1, 2})  # Exercise Tier-2 sub-1s doorway & re-lock accuracy
 
     h, w = img_bdf.shape[:2]
     cfg = DynamicThresholds(
@@ -2300,6 +2310,7 @@ def test_insightface_sub1s_doorway_and_bdf2e433_accuracy():
             {"id": 2, "name": "Sunil", "role": "employee", "active": True, "face_embeddings": sunil_embs},
         ]
     )
+    door_matcher._face_verified_today.update({1, 2})
     door_box = (115 / 1280.0, 75 / 720.0, 175 / 1280.0, 260 / 720.0)
     for dt_s in (0.0, 0.25):
         door_ids, _ = door_matcher.identify_tracks(

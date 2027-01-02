@@ -632,6 +632,21 @@ class ActionSequenceClassifier:
             strict_ear_call_raw
             and not (at_any_workstation and (other_wrist_at_workstation or facing_laptop))
         )
+        # Allow genuine ear-level phone calls while 1-hand typing (wrist pressed straight at ear level, NOT chin/cheek below ear),
+        # while still blocking cheek/jaw leans at a workstation!
+        tight_ear_level_ok = False
+        if tight_ear_call_raw and curr[w_idx, 2] >= conf_th:
+            ear_cands_tl = [curr[ei_t] for ei_t in (3, 4) if curr[ei_t, 2] >= conf_th]
+            if ear_cands_tl:
+                ne_tl = min(ear_cands_tl, key=lambda ep: float(np.linalg.norm(curr[w_idx, :2] - ep[:2])))
+                d_we_tl = float(np.linalg.norm(curr[w_idx, :2] - ne_tl[:2]))
+                d_wn_tl = float(np.linalg.norm(curr[w_idx, :2] - curr[0, :2])) if curr[0, 2] >= conf_th else 999.0
+                if abs(float(curr[w_idx, 1]) - float(ne_tl[1])) <= 0.12 * head_h and d_we_tl < d_wn_tl * 0.72:
+                    tight_ear_level_ok = True
+        tight_ear_call_guarded = bool(
+            tight_ear_call_raw
+            and (tight_ear_level_ok or not (at_any_workstation and (other_wrist_at_workstation or facing_laptop)))
+        )
 
         # Detect crossed/folded arms across chest (e.g. Anil standing with arms crossed listening to coworker)
         # so folded arms NEVER trigger two_hand_phone_posture or hands_cupped_in_front!
@@ -911,15 +926,16 @@ class ActionSequenceClassifier:
             ):
                 gaze_off_laptop = True
 
+        # Do NOT unconditionally trigger needs_phone_roi_scan on Frame 1 for monitor_occlusion_proxy
+        # or plain looking_down (lets the 4.0s _monitor_occlusion_start timer in _smooth_track_activity work cleanly!).
         needs_phone_roi_scan = bool(
             not is_waiter_call
             and not active_phone_use
             and (
                 hands_cupped_in_front
                 or strict_ear_call_raw
-                or monitor_occlusion_proxy
+                or tight_ear_call_raw
                 or gaze_off_laptop
-                or looking_down
             )
         )
         if is_waiter_call:
@@ -990,7 +1006,7 @@ class ActionSequenceClassifier:
             pose_view=pose_view,
             hands_cupped_in_front=hands_cupped_in_front,
             needs_phone_roi_scan=needs_phone_roi_scan,
-            tight_ear_call_raw=tight_ear_call_raw,
+            tight_ear_call_raw=tight_ear_call_guarded,
             monitor_occlusion_proxy=monitor_occlusion_proxy,
             activity_reason=activity_reason,
             rejection_reason=rejection_reason,
@@ -1021,6 +1037,7 @@ class ActionSequenceClassifier:
         phone_hold_grace_seconds: float = 1.5,
         ignore_standing_veto: bool = False,
         replace_last: bool = False,
+        defer_smoothing: bool = False,
     ) -> tuple[bool, ActionEvaluation]:
         """
         Append (or replace in-place on the same timestamp) [17, 3] frame keypoints to
@@ -1063,13 +1080,14 @@ class ActionSequenceClassifier:
             phone_in_hand_conf=phone_in_hand_conf,
             ignore_standing_veto=ignore_standing_veto,
         )
-        eval_res = self._smooth_track_activity(
-            track_id=track_id,
-            now=now,
-            eval_res=eval_res,
-            phone_hold_grace_seconds=phone_hold_grace_seconds,
-            ignore_standing_veto=ignore_standing_veto,
-        )
+        if not defer_smoothing:
+            eval_res = self._smooth_track_activity(
+                track_id=track_id,
+                now=now,
+                eval_res=eval_res,
+                phone_hold_grace_seconds=phone_hold_grace_seconds,
+                ignore_standing_veto=ignore_standing_veto,
+            )
 
         if eval_res.is_waiter_call:
             start = self._hold_start.get(track_id)
@@ -1082,6 +1100,23 @@ class ActionSequenceClassifier:
         else:
             self._hold_start[track_id] = None
             return False, eval_res
+
+    def commit_smoothing(
+        self,
+        track_id: int,
+        now: float,
+        eval_res: ActionEvaluation,
+        phone_hold_grace_seconds: float = 1.5,
+        ignore_standing_veto: bool = False,
+    ) -> ActionEvaluation:
+        """Run temporal smoothing strictly ONCE per track per frame after final posture determination."""
+        return self._smooth_track_activity(
+            track_id=track_id,
+            now=now,
+            eval_res=eval_res,
+            phone_hold_grace_seconds=phone_hold_grace_seconds,
+            ignore_standing_veto=ignore_standing_veto,
+        )
 
     def recheck_as_seated(
         self,
@@ -1103,6 +1138,7 @@ class ActionSequenceClassifier:
         phone_in_hand_confirmed: bool = False,
         phone_in_hand_conf: float = 0.0,
         phone_hold_grace_seconds: float = 1.5,
+        commit_smoothing: bool = True,
     ) -> Optional[ActionEvaluation]:
         """Re-evaluate buffered sequence without standing veto once seat posture is confirmed."""
         buf = self._buffers.get(track_id)
@@ -1132,6 +1168,8 @@ class ActionSequenceClassifier:
             phone_in_hand_conf=phone_in_hand_conf,
             ignore_standing_veto=True,
         )
+        if not commit_smoothing:
+            return res
         return self._smooth_track_activity(
             track_id=track_id,
             now=now,
@@ -1195,11 +1233,17 @@ class ActionSequenceClassifier:
             held_s = max(0.0, now - onset_t)
             hits = self._phone_onset_hits.get(track_id, 1)
             evidence = eval_res.phone_evidence
-            already_on_phone = (
+            # Do NOT zero-debounce re-latch from a 1-frame weak (<0.32) bleed while coasting on phone hold grace!
+            was_active_phone = (
                 prev_confirmed == "On Phone"
+                and not (track_id in getattr(self, "_in_phone_hold_grace", ()))
+            )
+            already_on_phone = (
+                was_active_phone
                 or (
                     track_id in self._last_phone_active_at
                     and (now - self._last_phone_active_at[track_id]) <= max(0.3, float(phone_hold_grace_seconds))
+                    and (eval_res.phone_box_conf >= 0.32 or tight_ear_confirmed)
                 )
             )
             if already_on_phone:
@@ -1217,7 +1261,7 @@ class ActionSequenceClassifier:
                 else:
                     phone_confirmed = held_s >= 0.40 or hits >= 2
             elif (evidence == "pose_ear_call" and not eval_res.at_workstation and prev_confirmed not in {"Laptop Work", "Monitor Work"}) or tight_ear_confirmed:
-                # Without a visible phone object, require a sustained >= 2.0s (or >= 1.5s tight ear <= 0.32) hold
+                # Without a visible phone object, require a sustained >= 2.0s (or >= 1.5s tight ear <= 0.28) hold
                 phone_confirmed = tight_ear_confirmed or held_s >= 2.00
                 if tight_ear_confirmed:
                     eval_res.phone_evidence = "pose_ear_call"
@@ -1228,8 +1272,11 @@ class ActionSequenceClassifier:
             self._phone_onset_start.pop(track_id, None)
             self._phone_onset_hits.pop(track_id, None)
 
+        if not hasattr(self, "_in_phone_hold_grace"):
+            self._in_phone_hold_grace: set[int] = set()
         if phone_confirmed:
             self._last_phone_active_at[track_id] = now
+            self._in_phone_hold_grace.discard(track_id)
             tag = "On Phone"
             eval_res.active_phone_use = True
         else:
@@ -1243,10 +1290,12 @@ class ActionSequenceClassifier:
                 and not clear_non_phone_work
                 and (now - last_p) <= max(0.3, float(phone_hold_grace_seconds))
             ):
+                self._in_phone_hold_grace.add(track_id)
                 tag = "On Phone"
                 eval_res.active_phone_use = True
                 eval_res.activity_reason = "phone hold grace"
             else:
+                self._in_phone_hold_grace.discard(track_id)
                 eval_res.active_phone_use = False
                 if raw_tag == "On Phone":
                     # Still waiting on phone onset debounce: fall back cleanly to workstation or Sitting
@@ -1267,7 +1316,7 @@ class ActionSequenceClassifier:
         else:
             self._grooming_start[track_id] = None
 
-        # 3. Workstation stickiness across brief 2.5s typing/screen-reading pauses
+        # 3. Workstation stickiness across brief 1.0s typing/screen-reading pauses
         if tag == "Sitting" and recent_ws_tag is not None:
             tag = recent_ws_tag
 

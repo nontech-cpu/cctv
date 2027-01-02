@@ -1,11 +1,22 @@
 """SQLAlchemy database engine and session management (SQLite or PostgreSQL)."""
 
 from collections.abc import Generator
+from datetime import datetime, timedelta, timezone
 import os
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
+
+
+def _mark_migration_applied(conn, key: str) -> None:
+    """Dialect-safe idempotent migration marker (works on both SQLite and PostgreSQL)."""
+    exists = conn.execute(
+        text("SELECT 1 FROM schema_migrations WHERE key = :k"),
+        {"k": key},
+    ).fetchone()
+    if exists is None:
+        conn.execute(text("INSERT INTO schema_migrations (key) VALUES (:k)"), {"k": key})
 
 
 class Base(DeclarativeBase):
@@ -35,8 +46,8 @@ def _read_gemini_api_key_from_env() -> str:
     return ""
 
 
-def _sync_gemini_env_to_settings(conn, gemini_key: str) -> bool:
-    """Upgrade deprecated Gemini 2.5 model IDs and auto-activate Gemini 3.1 Flash Lite when GEMINI_API_KEY is set."""
+def _sync_gemini_env_to_settings(conn, gemini_key: str, applied_migrations: set[str] | None = None) -> bool:
+    """Upgrade deprecated Gemini 2.5 model IDs and auto-activate Gemini 3.1 Flash Lite once when GEMINI_API_KEY is set."""
     changed = False
     res_dep = conn.execute(
         text(
@@ -51,6 +62,7 @@ def _sync_gemini_env_to_settings(conn, gemini_key: str) -> bool:
     if not key:
         return changed
 
+    already_auto_bootstrapped = bool(applied_migrations and "v13_env_gemini_bootstrap" in applied_migrations)
     rows = conn.execute(
         text(
             "SELECT id, enable_vlm_activity, vlm_backend, vlm_model_id, vlm_api_key, "
@@ -72,26 +84,36 @@ def _sync_gemini_env_to_settings(conn, gemini_key: str) -> bool:
                 changed = True
             continue
 
-        # Auto-activate Gemini 3.1 Flash Lite when .env supplies a key and DB key wasn't set yet
-        # (or backend is already gemini_api with a missing key / non-gemini model).
-        if not cur_key_s or (backend_s == "gemini_api" and not model_s.lower().startswith("gemini-")):
+        # Respect explicit local/third-party backend selection after one-time bootstrap
+        if backend_s in ("openai_compatible", "openvino_local") or (
+            backend_s == "clip_fast" and already_auto_bootstrapped
+        ):
+            continue
+
+        # Auto-activate Gemini 3.1 Flash Lite ONCE when .env supplies a key and DB key wasn't set yet
+        # (or whenever backend is already gemini_api with a missing key / non-gemini model).
+        if (not cur_key_s and backend_s in ("", "clip_fast", "gemini_api")) or (
+            backend_s == "gemini_api" and not model_s.lower().startswith("gemini-")
+        ):
             new_model = (
                 model_s
                 if model_s.lower().startswith("gemini-")
                 and model_s.lower() not in ("gemini-2.5-flash", "gemini-2.5-flash-lite")
                 else "gemini-3.1-flash-lite"
             )
-            new_interval = 3.0 if (interval_s is None or float(interval_s) <= 2.0 or float(interval_s) >= 10.0) else float(interval_s)
+            new_interval = 3.5 if (interval_s is None or float(interval_s) <= 2.0 or float(interval_s) >= 10.0) else float(interval_s)
             new_ttl = 18.0 if (ttl_s is None or float(ttl_s) < 15.0) else float(ttl_s)
             conn.execute(
                 text(
-                    "UPDATE system_settings SET enable_vlm_activity = 1, "
+                    "UPDATE system_settings SET enable_vlm_activity = :en, "
                     "vlm_backend = 'gemini_api', vlm_model_id = :m, vlm_api_key = :k, "
                     "vlm_interval_seconds = :iv, vlm_ttl_seconds = :ttl WHERE id = :id"
                 ),
-                {"m": new_model, "k": cur_key_s or key, "iv": new_interval, "ttl": new_ttl, "id": row_id},
+                {"en": True, "m": new_model, "k": cur_key_s or key, "iv": new_interval, "ttl": new_ttl, "id": row_id},
             )
             changed = True
+    if not already_auto_bootstrapped:
+        _mark_migration_applied(conn, "v13_env_gemini_bootstrap")
     return changed
 
 
@@ -173,6 +195,7 @@ def _build_engine():
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.execute("PRAGMA synchronous=NORMAL")
                 cursor.execute("PRAGMA busy_timeout=5000")
+                cursor.execute("PRAGMA foreign_keys=ON")
             except Exception:
                 pass
             finally:
@@ -199,8 +222,11 @@ def _ensure_settings_columns() -> None:
     if "system_settings" not in inspector.get_table_names():
         return
     existing = {col["name"] for col in inspector.get_columns("system_settings")}
+    is_sqlite = engine.dialect.name == "sqlite"
+    b_true = "1" if is_sqlite else "TRUE"
+    b_false = "0" if is_sqlite else "FALSE"
     migrations = {
-        "zone_padding_ratio": "ALTER TABLE system_settings ADD COLUMN zone_padding_ratio FLOAT NOT NULL DEFAULT 0.15",
+        "zone_padding_ratio": "ALTER TABLE system_settings ADD COLUMN zone_padding_ratio FLOAT NOT NULL DEFAULT 0.10",
         "furniture_detect_confidence": "ALTER TABLE system_settings ADD COLUMN furniture_detect_confidence FLOAT NOT NULL DEFAULT 0.20",
         "live_stream_max_seconds": "ALTER TABLE system_settings ADD COLUMN live_stream_max_seconds FLOAT NOT NULL DEFAULT 0.0",
         "live_stream_stall_seconds": "ALTER TABLE system_settings ADD COLUMN live_stream_stall_seconds FLOAT NOT NULL DEFAULT 8.0",
@@ -216,79 +242,79 @@ def _ensure_settings_columns() -> None:
         "empty_baseline_seconds": "ALTER TABLE system_settings ADD COLUMN empty_baseline_seconds FLOAT NOT NULL DEFAULT 15.0",
         "baseline_prop_match_radius": "ALTER TABLE system_settings ADD COLUMN baseline_prop_match_radius FLOAT NOT NULL DEFAULT 0.06",
         "min_person_zone_overlap": "ALTER TABLE system_settings ADD COLUMN min_person_zone_overlap FLOAT NOT NULL DEFAULT 0.25",
-        "enable_hires_call_fallback": "ALTER TABLE system_settings ADD COLUMN enable_hires_call_fallback BOOLEAN NOT NULL DEFAULT 1",
-        "attendance_enabled": "ALTER TABLE system_settings ADD COLUMN attendance_enabled BOOLEAN NOT NULL DEFAULT 1",
-        "face_match_threshold": "ALTER TABLE system_settings ADD COLUMN face_match_threshold FLOAT NOT NULL DEFAULT 0.35",
+        "enable_hires_call_fallback": f"ALTER TABLE system_settings ADD COLUMN enable_hires_call_fallback BOOLEAN NOT NULL DEFAULT {b_false}",
+        "attendance_enabled": f"ALTER TABLE system_settings ADD COLUMN attendance_enabled BOOLEAN NOT NULL DEFAULT {b_true}",
+        "face_match_threshold": "ALTER TABLE system_settings ADD COLUMN face_match_threshold FLOAT NOT NULL DEFAULT 0.37",
         "attendance_exit_grace_seconds": "ALTER TABLE system_settings ADD COLUMN attendance_exit_grace_seconds FLOAT NOT NULL DEFAULT 45.0",
         "attendance_recheck_seconds": "ALTER TABLE system_settings ADD COLUMN attendance_recheck_seconds FLOAT NOT NULL DEFAULT 3.0",
         "face_roi_recheck_seconds": "ALTER TABLE system_settings ADD COLUMN face_roi_recheck_seconds FLOAT NOT NULL DEFAULT 0.25",
         "face_min_pixel_size": "ALTER TABLE system_settings ADD COLUMN face_min_pixel_size FLOAT NOT NULL DEFAULT 14.0",
-        "live_stream_max_dim": "ALTER TABLE system_settings ADD COLUMN live_stream_max_dim INTEGER NOT NULL DEFAULT 1920",
-        "live_stream_jpeg_quality": "ALTER TABLE system_settings ADD COLUMN live_stream_jpeg_quality INTEGER NOT NULL DEFAULT 88",
-        "live_stream_sharpening": "ALTER TABLE system_settings ADD COLUMN live_stream_sharpening BOOLEAN NOT NULL DEFAULT 1",
-        "enable_torso_reid": "ALTER TABLE system_settings ADD COLUMN enable_torso_reid BOOLEAN NOT NULL DEFAULT 0",
-        "enable_chair_anchor_reattach": "ALTER TABLE system_settings ADD COLUMN enable_chair_anchor_reattach BOOLEAN NOT NULL DEFAULT 0",
+        "live_stream_max_dim": "ALTER TABLE system_settings ADD COLUMN live_stream_max_dim INTEGER NOT NULL DEFAULT 960",
+        "live_stream_jpeg_quality": "ALTER TABLE system_settings ADD COLUMN live_stream_jpeg_quality INTEGER NOT NULL DEFAULT 78",
+        "live_stream_sharpening": f"ALTER TABLE system_settings ADD COLUMN live_stream_sharpening BOOLEAN NOT NULL DEFAULT {b_false}",
+        "enable_torso_reid": f"ALTER TABLE system_settings ADD COLUMN enable_torso_reid BOOLEAN NOT NULL DEFAULT {b_false}",
+        "enable_chair_anchor_reattach": f"ALTER TABLE system_settings ADD COLUMN enable_chair_anchor_reattach BOOLEAN NOT NULL DEFAULT {b_false}",
         "standing_ankle_span_ratio": "ALTER TABLE system_settings ADD COLUMN standing_ankle_span_ratio FLOAT NOT NULL DEFAULT 0.75",
         "early_arrival_threshold_minutes": "ALTER TABLE system_settings ADD COLUMN early_arrival_threshold_minutes INTEGER NOT NULL DEFAULT 15",
-        "enable_body_reid": "ALTER TABLE system_settings ADD COLUMN enable_body_reid BOOLEAN NOT NULL DEFAULT 1",
-        "body_reid_threshold": "ALTER TABLE system_settings ADD COLUMN body_reid_threshold FLOAT NOT NULL DEFAULT 0.62",
+        "enable_body_reid": f"ALTER TABLE system_settings ADD COLUMN enable_body_reid BOOLEAN NOT NULL DEFAULT {b_true}",
+        "body_reid_threshold": "ALTER TABLE system_settings ADD COLUMN body_reid_threshold FLOAT NOT NULL DEFAULT 0.68",
         "body_reid_margin": "ALTER TABLE system_settings ADD COLUMN body_reid_margin FLOAT NOT NULL DEFAULT 0.08",
-        "face_match_margin": "ALTER TABLE system_settings ADD COLUMN face_match_margin FLOAT NOT NULL DEFAULT 0.07",
+        "face_match_margin": "ALTER TABLE system_settings ADD COLUMN face_match_margin FLOAT NOT NULL DEFAULT 0.10",
         "face_temporal_window": "ALTER TABLE system_settings ADD COLUMN face_temporal_window INTEGER NOT NULL DEFAULT 2",
         "track_stitch_window_seconds": "ALTER TABLE system_settings ADD COLUMN track_stitch_window_seconds FLOAT NOT NULL DEFAULT 20.0",
         "stitch_reid_threshold": "ALTER TABLE system_settings ADD COLUMN stitch_reid_threshold FLOAT NOT NULL DEFAULT 0.58",
         "ear_phone_clearance_ratio": "ALTER TABLE system_settings ADD COLUMN ear_phone_clearance_ratio FLOAT NOT NULL DEFAULT 0.72",
-        "live_stream_low_latency": "ALTER TABLE system_settings ADD COLUMN live_stream_low_latency BOOLEAN NOT NULL DEFAULT 1",
-        "rtsp_low_latency_drain": "ALTER TABLE system_settings ADD COLUMN rtsp_low_latency_drain BOOLEAN NOT NULL DEFAULT 1",
-        "telegram_enabled": "ALTER TABLE system_settings ADD COLUMN telegram_enabled BOOLEAN NOT NULL DEFAULT 0",
+        "live_stream_low_latency": f"ALTER TABLE system_settings ADD COLUMN live_stream_low_latency BOOLEAN NOT NULL DEFAULT {b_true}",
+        "rtsp_low_latency_drain": f"ALTER TABLE system_settings ADD COLUMN rtsp_low_latency_drain BOOLEAN NOT NULL DEFAULT {b_true}",
+        "telegram_enabled": f"ALTER TABLE system_settings ADD COLUMN telegram_enabled BOOLEAN NOT NULL DEFAULT {b_false}",
         "telegram_bot_token": "ALTER TABLE system_settings ADD COLUMN telegram_bot_token VARCHAR(256) NOT NULL DEFAULT ''",
-        "telegram_chat_id": "ALTER TABLE system_settings ADD COLUMN telegram_chat_id VARCHAR(64) NOT NULL DEFAULT ''",
-        "telegram_attendance_only": "ALTER TABLE system_settings ADD COLUMN telegram_attendance_only BOOLEAN NOT NULL DEFAULT 1",
+        "telegram_chat_id": "ALTER TABLE system_settings ADD COLUMN telegram_chat_id VARCHAR(255) NOT NULL DEFAULT ''",
+        "telegram_attendance_only": f"ALTER TABLE system_settings ADD COLUMN telegram_attendance_only BOOLEAN NOT NULL DEFAULT {b_true}",
         "door_proximity_margin": "ALTER TABLE system_settings ADD COLUMN door_proximity_margin FLOAT NOT NULL DEFAULT 0.08",
         "inner_room_grace_seconds": "ALTER TABLE system_settings ADD COLUMN inner_room_grace_seconds FLOAT NOT NULL DEFAULT 0.0",
-        "enable_clutter_detection": "ALTER TABLE system_settings ADD COLUMN enable_clutter_detection BOOLEAN NOT NULL DEFAULT 1",
+        "enable_clutter_detection": f"ALTER TABLE system_settings ADD COLUMN enable_clutter_detection BOOLEAN NOT NULL DEFAULT {b_false}",
         "clutter_alert_seconds": "ALTER TABLE system_settings ADD COLUMN clutter_alert_seconds FLOAT NOT NULL DEFAULT 600.0",
         "clutter_confidence": "ALTER TABLE system_settings ADD COLUMN clutter_confidence FLOAT NOT NULL DEFAULT 0.28",
         "clutter_scan_interval_seconds": "ALTER TABLE system_settings ADD COLUMN clutter_scan_interval_seconds FLOAT NOT NULL DEFAULT 12.0",
-        "object_detect_model": "ALTER TABLE system_settings ADD COLUMN object_detect_model VARCHAR(32) NOT NULL DEFAULT 'yolo11n'",
-        "object_detect_imgsz": "ALTER TABLE system_settings ADD COLUMN object_detect_imgsz INTEGER NOT NULL DEFAULT 640",
-        "object_detect_interval_seconds": "ALTER TABLE system_settings ADD COLUMN object_detect_interval_seconds FLOAT NOT NULL DEFAULT 1.25",
+        "object_detect_model": "ALTER TABLE system_settings ADD COLUMN object_detect_model VARCHAR(32) NOT NULL DEFAULT 'rfdetr-small'",
+        "object_detect_imgsz": "ALTER TABLE system_settings ADD COLUMN object_detect_imgsz INTEGER NOT NULL DEFAULT 512",
+        "object_detect_interval_seconds": "ALTER TABLE system_settings ADD COLUMN object_detect_interval_seconds FLOAT NOT NULL DEFAULT 2.0",
         "phone_confidence": "ALTER TABLE system_settings ADD COLUMN phone_confidence FLOAT NOT NULL DEFAULT 0.22",
-        "enable_hand_phone_roi": "ALTER TABLE system_settings ADD COLUMN enable_hand_phone_roi BOOLEAN NOT NULL DEFAULT 0",
-        "show_object_boxes": "ALTER TABLE system_settings ADD COLUMN show_object_boxes BOOLEAN NOT NULL DEFAULT 1",
+        "enable_hand_phone_roi": f"ALTER TABLE system_settings ADD COLUMN enable_hand_phone_roi BOOLEAN NOT NULL DEFAULT {b_false}",
+        "show_object_boxes": f"ALTER TABLE system_settings ADD COLUMN show_object_boxes BOOLEAN NOT NULL DEFAULT {b_true}",
         "phone_hold_grace_seconds": "ALTER TABLE system_settings ADD COLUMN phone_hold_grace_seconds FLOAT NOT NULL DEFAULT 1.5",
         "overlay_font_scale": "ALTER TABLE system_settings ADD COLUMN overlay_font_scale FLOAT NOT NULL DEFAULT 1.0",
         "tryon_gpu_dispatch_url": "ALTER TABLE system_settings ADD COLUMN tryon_gpu_dispatch_url VARCHAR(512) NOT NULL DEFAULT ''",
-        "enable_vlm_activity": "ALTER TABLE system_settings ADD COLUMN enable_vlm_activity BOOLEAN NOT NULL DEFAULT 1",
+        "enable_vlm_activity": f"ALTER TABLE system_settings ADD COLUMN enable_vlm_activity BOOLEAN NOT NULL DEFAULT {b_true}",
         "vlm_backend": "ALTER TABLE system_settings ADD COLUMN vlm_backend VARCHAR(32) NOT NULL DEFAULT 'clip_fast'",
         "vlm_model_id": "ALTER TABLE system_settings ADD COLUMN vlm_model_id VARCHAR(160) NOT NULL DEFAULT 'CLIP-ViT-B/32-OV'",
         "vlm_api_base_url": "ALTER TABLE system_settings ADD COLUMN vlm_api_base_url VARCHAR(512) NOT NULL DEFAULT ''",
         "vlm_api_key": "ALTER TABLE system_settings ADD COLUMN vlm_api_key VARCHAR(256) NOT NULL DEFAULT ''",
-        "vlm_interval_seconds": "ALTER TABLE system_settings ADD COLUMN vlm_interval_seconds FLOAT NOT NULL DEFAULT 1.5",
+        "vlm_interval_seconds": "ALTER TABLE system_settings ADD COLUMN vlm_interval_seconds FLOAT NOT NULL DEFAULT 3.5",
         "vlm_ttl_seconds": "ALTER TABLE system_settings ADD COLUMN vlm_ttl_seconds FLOAT NOT NULL DEFAULT 12.0",
-        "vlm_min_confidence": "ALTER TABLE system_settings ADD COLUMN vlm_min_confidence FLOAT NOT NULL DEFAULT 0.55",
-        "phone_alert_enabled": "ALTER TABLE system_settings ADD COLUMN phone_alert_enabled BOOLEAN NOT NULL DEFAULT 1",
+        "vlm_min_confidence": "ALTER TABLE system_settings ADD COLUMN vlm_min_confidence FLOAT NOT NULL DEFAULT 0.60",
+        "phone_alert_enabled": f"ALTER TABLE system_settings ADD COLUMN phone_alert_enabled BOOLEAN NOT NULL DEFAULT {b_true}",
         "phone_alert_minutes": "ALTER TABLE system_settings ADD COLUMN phone_alert_minutes FLOAT NOT NULL DEFAULT 5.0",
         "phone_session_merge_seconds": "ALTER TABLE system_settings ADD COLUMN phone_session_merge_seconds FLOAT NOT NULL DEFAULT 15.0",
-        "telegram_phone_alerts": "ALTER TABLE system_settings ADD COLUMN telegram_phone_alerts BOOLEAN NOT NULL DEFAULT 1",
-        "shift_summary_enabled": "ALTER TABLE system_settings ADD COLUMN shift_summary_enabled BOOLEAN NOT NULL DEFAULT 1",
+        "telegram_phone_alerts": f"ALTER TABLE system_settings ADD COLUMN telegram_phone_alerts BOOLEAN NOT NULL DEFAULT {b_true}",
+        "shift_summary_enabled": f"ALTER TABLE system_settings ADD COLUMN shift_summary_enabled BOOLEAN NOT NULL DEFAULT {b_false}",
         "shift_summary_absent_minutes": "ALTER TABLE system_settings ADD COLUMN shift_summary_absent_minutes FLOAT NOT NULL DEFAULT 10.0",
         "shift_summary_sent_date": "ALTER TABLE system_settings ADD COLUMN shift_summary_sent_date VARCHAR(16) NOT NULL DEFAULT ''",
         "shift_summary_sent_emp_ids_json": "ALTER TABLE system_settings ADD COLUMN shift_summary_sent_emp_ids_json TEXT NOT NULL DEFAULT '[]'",
-        "main_door_away_alert_minutes": "ALTER TABLE system_settings ADD COLUMN main_door_away_alert_minutes FLOAT NOT NULL DEFAULT 20.0",
-        "unknown_face_telegram_enabled": "ALTER TABLE system_settings ADD COLUMN unknown_face_telegram_enabled BOOLEAN NOT NULL DEFAULT 1",
-        "daily_report_enabled": "ALTER TABLE system_settings ADD COLUMN daily_report_enabled BOOLEAN NOT NULL DEFAULT 1",
+        "main_door_away_alert_minutes": "ALTER TABLE system_settings ADD COLUMN main_door_away_alert_minutes FLOAT NOT NULL DEFAULT 1.0",
+        "unknown_face_telegram_enabled": f"ALTER TABLE system_settings ADD COLUMN unknown_face_telegram_enabled BOOLEAN NOT NULL DEFAULT {b_false}",
+        "daily_report_enabled": f"ALTER TABLE system_settings ADD COLUMN daily_report_enabled BOOLEAN NOT NULL DEFAULT {b_true}",
         "daily_report_time": "ALTER TABLE system_settings ADD COLUMN daily_report_time VARCHAR(8) NOT NULL DEFAULT '21:00'",
         "daily_report_sent_date": "ALTER TABLE system_settings ADD COLUMN daily_report_sent_date VARCHAR(16) NOT NULL DEFAULT ''",
         "pose_model_name": "ALTER TABLE system_settings ADD COLUMN pose_model_name VARCHAR(32) NOT NULL DEFAULT 'yolo11n-pose'",
-        "enable_waiter_call_alerts": "ALTER TABLE system_settings ADD COLUMN enable_waiter_call_alerts BOOLEAN NOT NULL DEFAULT 0",
-        "auto_hardware_tune": "ALTER TABLE system_settings ADD COLUMN auto_hardware_tune BOOLEAN NOT NULL DEFAULT 1",
+        "enable_waiter_call_alerts": f"ALTER TABLE system_settings ADD COLUMN enable_waiter_call_alerts BOOLEAN NOT NULL DEFAULT {b_false}",
+        "auto_hardware_tune": f"ALTER TABLE system_settings ADD COLUMN auto_hardware_tune BOOLEAN NOT NULL DEFAULT {b_true}",
         "detected_hardware_tier": "ALTER TABLE system_settings ADD COLUMN detected_hardware_tier VARCHAR(32) NOT NULL DEFAULT 'auto'",
         "max_stream_width": "ALTER TABLE system_settings ADD COLUMN max_stream_width INTEGER NOT NULL DEFAULT 960",
-        "unknown_visitor_alert_enabled": "ALTER TABLE system_settings ADD COLUMN unknown_visitor_alert_enabled BOOLEAN NOT NULL DEFAULT 0",
+        "unknown_visitor_alert_enabled": f"ALTER TABLE system_settings ADD COLUMN unknown_visitor_alert_enabled BOOLEAN NOT NULL DEFAULT {b_false}",
         "unknown_visitor_dwell_seconds": "ALTER TABLE system_settings ADD COLUMN unknown_visitor_dwell_seconds FLOAT NOT NULL DEFAULT 20.0",
         "unknown_visitor_cooldown_seconds": "ALTER TABLE system_settings ADD COLUMN unknown_visitor_cooldown_seconds FLOAT NOT NULL DEFAULT 180.0",
-        "unknown_visitor_after_hours_only": "ALTER TABLE system_settings ADD COLUMN unknown_visitor_after_hours_only BOOLEAN NOT NULL DEFAULT 0",
+        "unknown_visitor_after_hours_only": f"ALTER TABLE system_settings ADD COLUMN unknown_visitor_after_hours_only BOOLEAN NOT NULL DEFAULT {b_false}",
         "office_hours_start": "ALTER TABLE system_settings ADD COLUMN office_hours_start VARCHAR(8) NOT NULL DEFAULT '09:00'",
         "office_hours_end": "ALTER TABLE system_settings ADD COLUMN office_hours_end VARCHAR(8) NOT NULL DEFAULT '20:00'",
         "focus_phone_penalty_weight": "ALTER TABLE system_settings ADD COLUMN focus_phone_penalty_weight FLOAT NOT NULL DEFAULT 1.0",
@@ -304,7 +330,8 @@ def _ensure_settings_columns() -> None:
         applied_migrations = {
             str(r[0]) for r in conn.execute(text("SELECT key FROM schema_migrations")).fetchall()
         }
-        if "v1_cpu_yolo11n_defaults" not in applied_migrations:
+        has_settings_row = conn.execute(text("SELECT 1 FROM system_settings LIMIT 1")).fetchone() is not None
+        if has_settings_row and "v1_cpu_yolo11n_defaults" not in applied_migrations:
             # Upgrade untouched factory defaults from legacy heavy defaults ONCE per DB
             conn.execute(
                 text("UPDATE system_settings SET pose_confidence = 0.25 WHERE ABS(pose_confidence - 0.45) < 0.001")
@@ -335,20 +362,18 @@ def _ensure_settings_columns() -> None:
                     "WHERE vlm_backend = 'openvino_local' AND vlm_model_id = 'llmware/Qwen2.5-VL-3B-Instruct-ov-int4'"
                 )
             )
-            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v1_cpu_yolo11n_defaults')"))
+            _mark_migration_applied(conn, "v1_cpu_yolo11n_defaults")
 
-        if "v2_restore_face_match_thresh_035" not in applied_migrations:
-            # Restore overhead CCTV face match threshold from 0.42 back to 0.35 unless admin set another custom value
+        if has_settings_row and "v2_restore_face_match_thresh_035" not in applied_migrations:
             conn.execute(
                 text(
                     "UPDATE system_settings SET face_match_threshold = 0.35 "
                     "WHERE ABS(face_match_threshold - 0.42) < 0.005"
                 )
             )
-            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v2_restore_face_match_thresh_035')"))
+            _mark_migration_applied(conn, "v2_restore_face_match_thresh_035")
 
-        if "v3_upgrade_cpu_rfdetr_small" not in applied_migrations:
-            # Upgrade blind yolo11n CPU default -> async rfdetr-small @ 512 (20 office objects vs 2, zero Pose FPS stall)
+        if has_settings_row and "v3_upgrade_cpu_rfdetr_small" not in applied_migrations:
             conn.execute(
                 text(
                     "UPDATE system_settings SET object_detect_model = 'rfdetr-small', "
@@ -357,81 +382,51 @@ def _ensure_settings_columns() -> None:
                     "WHERE object_detect_model = 'yolo11n'"
                 )
             )
-            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v3_upgrade_cpu_rfdetr_small')"))
+            _mark_migration_applied(conn, "v3_upgrade_cpu_rfdetr_small")
 
-        if "v4_production_accuracy_upgrade" not in applied_migrations:
-            # Tighten face_match_margin slightly on legacy untouched DBs to eliminate cross-employee face swaps
+        if has_settings_row and "v4_production_accuracy_upgrade" not in applied_migrations:
             conn.execute(
                 text("UPDATE system_settings SET face_match_margin = 0.08 WHERE ABS(face_match_margin - 0.07) < 0.005")
             )
-            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v4_production_accuracy_upgrade')"))
+            _mark_migration_applied(conn, "v4_production_accuracy_upgrade")
 
-        if "v5_phone_merge_15s" not in applied_migrations:
-            # Lower factory 60s phone merge grace -> 15s so brief flickers never chain into 40-50m sessions
+        if has_settings_row and "v5_phone_merge_15s" not in applied_migrations:
             conn.execute(
                 text("UPDATE system_settings SET phone_session_merge_seconds = 15.0 WHERE ABS(phone_session_merge_seconds - 60.0) < 0.1")
             )
-            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v5_phone_merge_15s')"))
+            _mark_migration_applied(conn, "v5_phone_merge_15s")
 
-        if "v6_add_tg_chat_1234828592" not in applied_migrations and not os.environ.get("PYTEST_CURRENT_TEST"):
-            # Ensure secondary owner Telegram chat ID 1234828592 receives all notifications alongside existing ID
-            rows_tg = conn.execute(text("SELECT id, telegram_chat_id FROM system_settings WHERE id = 1")).fetchall()
-            for r_id, r_cid in rows_tg:
-                existing_cid = (r_cid or "").strip()
-                parts = [p.strip() for p in existing_cid.replace(";", ",").split(",") if p.strip()]
-                if "1234828592" not in parts:
-                    parts.append("1234828592")
-                    conn.execute(
-                        text("UPDATE system_settings SET telegram_chat_id = :cid WHERE id = :id"),
-                        {"cid": ",".join(parts), "id": r_id},
-                    )
-            conn.execute(text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v6_add_tg_chat_1234828592')"))
-
-        if "v7_industrial_biometric_and_no_photos" not in applied_migrations:
-            # 1. Permanently disable Telegram photo/snapshot spam
-            # 2. Upgrade weak legacy 0.25/480 pose & 0.06/0.62 margin/Re-ID thresholds while keeping 0.35 overhead ArcFace floor
-            # 3. Wipe any previously self-poisoned daily_reid_json side-angle caches so every employee starts 100% pure
+        if has_settings_row and "v7_industrial_biometric_and_no_photos" not in applied_migrations:
             conn.execute(
                 text(
-                    "UPDATE system_settings SET "
-                    "unknown_face_telegram_enabled = 0, "
-                    "pose_confidence = CASE WHEN pose_confidence < 0.32 THEN 0.35 ELSE pose_confidence END, "
-                    "inference_imgsz = CASE WHEN inference_imgsz < 640 THEN 640 ELSE inference_imgsz END, "
-                    "face_match_margin = CASE WHEN face_match_margin < 0.08 THEN 0.08 ELSE face_match_margin END, "
-                    "body_reid_threshold = CASE WHEN body_reid_threshold < 0.66 THEN 0.68 ELSE body_reid_threshold END"
+                    f"UPDATE system_settings SET "
+                    f"unknown_face_telegram_enabled = {b_false}, "
+                    f"face_match_margin = CASE WHEN face_match_margin < 0.08 THEN 0.08 ELSE face_match_margin END, "
+                    f"body_reid_threshold = CASE WHEN body_reid_threshold < 0.66 THEN 0.68 ELSE body_reid_threshold END"
                 )
             )
             if "employees" in inspector.get_table_names():
                 emp_cols_v7 = {col["name"] for col in inspector.get_columns("employees")}
                 if "daily_reid_json" in emp_cols_v7:
                     conn.execute(text("UPDATE employees SET daily_reid_json = NULL, daily_reid_date = NULL"))
-            conn.execute(
-                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v7_industrial_biometric_and_no_photos')")
-            )
+            _mark_migration_applied(conn, "v7_industrial_biometric_and_no_photos")
 
-        if "v8_office_performance_lean_defaults" not in applied_migrations:
-            # Free ~900 MB RAM & eliminate 1s freezes every 12s in Office Mode:
-            # disable unused restaurant Waiter-Call 2nd pose TTA & YOLOE clutter unless a floor_display zone exists
+        if has_settings_row and "v8_office_performance_lean_defaults" not in applied_migrations:
             has_floor_display = False
             if "zones" in inspector.get_table_names():
                 fd_row = conn.execute(text("SELECT 1 FROM zones WHERE zone_type = 'floor_display' LIMIT 1")).fetchone()
                 has_floor_display = fd_row is not None
             conn.execute(
                 text(
-                    "UPDATE system_settings SET "
-                    "enable_hires_call_fallback = CASE WHEN enable_waiter_call_alerts = 0 THEN 0 ELSE enable_hires_call_fallback END, "
-                    "enable_clutter_detection = CASE WHEN :has_fd = 0 THEN 0 ELSE enable_clutter_detection END"
+                    f"UPDATE system_settings SET "
+                    f"enable_hires_call_fallback = CASE WHEN enable_waiter_call_alerts = {b_false} THEN {b_false} ELSE enable_hires_call_fallback END, "
+                    f"enable_clutter_detection = CASE WHEN :has_fd = 0 THEN {b_false} ELSE enable_clutter_detection END"
                 ),
                 {"has_fd": 1 if has_floor_display else 0},
             )
-            conn.execute(
-                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v8_office_performance_lean_defaults')")
-            )
+            _mark_migration_applied(conn, "v8_office_performance_lean_defaults")
 
-        if not os.environ.get("PYTEST_CURRENT_TEST") and "v9_biometric_anti_swap_and_door_fix" not in applied_migrations:
-            # 1. Raise live production face_match_threshold from 0.35 -> 0.40 & margin -> 0.10 to eliminate coworker swaps
-            # 2. Switch Main Door exit Telegram confirmation from 20m delay -> 1m (60s) prompt confirmed "has left" alert
-            # 3. Wipe previously poisoned daily_reid_json caches so every employee starts with a pure 360 gallery
+        if has_settings_row and not os.environ.get("PYTEST_CURRENT_TEST") and "v9_biometric_anti_swap_and_door_fix" not in applied_migrations:
             conn.execute(
                 text(
                     "UPDATE system_settings SET "
@@ -444,28 +439,20 @@ def _ensure_settings_columns() -> None:
                 emp_cols_v9 = {col["name"] for col in inspector.get_columns("employees")}
                 if "daily_reid_json" in emp_cols_v9:
                     conn.execute(text("UPDATE employees SET daily_reid_json = NULL, daily_reid_date = NULL"))
-            conn.execute(
-                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v9_biometric_anti_swap_and_door_fix')")
-            )
+            _mark_migration_applied(conn, "v9_biometric_anti_swap_and_door_fix")
 
-        if not os.environ.get("PYTEST_CURRENT_TEST") and "v10_9pm_master_report_only" not in applied_migrations:
-            # Consolidate attendance & overtime reporting strictly to the 21:00 (9 PM) daily master report
-            # (eliminates premature pre-9PM shift-end messages while staff come and go during the evening)
+        if has_settings_row and not os.environ.get("PYTEST_CURRENT_TEST") and "v10_9pm_master_report_only" not in applied_migrations:
             conn.execute(
                 text(
-                    "UPDATE system_settings SET "
-                    "shift_summary_enabled = 0, "
-                    "daily_report_enabled = 1, "
-                    "daily_report_time = '21:00'"
+                    f"UPDATE system_settings SET "
+                    f"shift_summary_enabled = {b_false}, "
+                    f"daily_report_enabled = {b_true}, "
+                    f"daily_report_time = '21:00'"
                 )
             )
-            conn.execute(
-                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v10_9pm_master_report_only')")
-            )
+            _mark_migration_applied(conn, "v10_9pm_master_report_only")
 
-        if not os.environ.get("PYTEST_CURRENT_TEST") and "v11_instant_recognition_tuning" not in applied_migrations:
-            # Tune live overhead CCTV face_match_threshold from 0.40 -> 0.37 while keeping face_match_margin = 0.10
-            # strict so genuine 0.37-0.39 overhead faces enter High-Margin 1-Hit / Cross-Modal lock instead of stalling!
+        if has_settings_row and not os.environ.get("PYTEST_CURRENT_TEST") and "v11_instant_recognition_tuning" not in applied_migrations:
             conn.execute(
                 text(
                     "UPDATE system_settings SET "
@@ -473,45 +460,69 @@ def _ensure_settings_columns() -> None:
                     "face_match_margin = CASE WHEN face_match_margin < 0.10 THEN 0.10 ELSE face_match_margin END"
                 )
             )
-            conn.execute(
-                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v11_instant_recognition_tuning')")
-            )
+            _mark_migration_applied(conn, "v11_instant_recognition_tuning")
 
-        if not os.environ.get("PYTEST_CURRENT_TEST") and "v12_smooth_igpu_and_clean_alerts" not in applied_migrations:
-            # Auto-apply zero-lag smooth Intel iGPU / office PC settings on next update_office_pc.bat run
-            # and clear stale >24h active alerts so browser UI stays fast & responsive!
+        if has_settings_row and not os.environ.get("PYTEST_CURRENT_TEST") and "v12_smooth_igpu_and_clean_alerts" not in applied_migrations:
+            # Auto-apply smooth iGPU / CPU office PC defaults WITHOUT downgrading dedicated NVIDIA high_gpu machines
             conn.execute(
                 text(
-                    "UPDATE system_settings SET "
-                    "auto_hardware_tune = 1, "
-                    "target_fps = CASE WHEN target_fps > 6.5 THEN 6.0 ELSE target_fps END, "
-                    "inference_imgsz = 480, "
-                    "pose_model_name = 'yolo11n-pose', "
-                    "live_stream_max_dim = 960, "
-                    "max_stream_width = 960, "
-                    "live_stream_jpeg_quality = 78, "
-                    "live_stream_sharpening = 0, "
-                    "rtsp_low_latency_drain = 1, "
-                    "object_detect_interval_seconds = CASE WHEN object_detect_interval_seconds < 2.0 THEN 2.0 ELSE object_detect_interval_seconds END, "
-                    "vlm_interval_seconds = CASE WHEN vlm_interval_seconds < 4.0 THEN 4.0 ELSE vlm_interval_seconds END, "
-                    "enable_clutter_detection = 0, "
-                    "enable_waiter_call_alerts = 0"
+                    f"UPDATE system_settings SET "
+                    f"auto_hardware_tune = {b_true}, "
+                    f"target_fps = CASE WHEN target_fps > 6.5 THEN 6.0 ELSE target_fps END, "
+                    f"inference_imgsz = 480, "
+                    f"pose_model_name = 'yolo11n-pose', "
+                    f"live_stream_max_dim = 960, "
+                    f"max_stream_width = 960, "
+                    f"live_stream_jpeg_quality = 78, "
+                    f"live_stream_sharpening = {b_false}, "
+                    f"rtsp_low_latency_drain = {b_true}, "
+                    f"object_detect_interval_seconds = CASE WHEN object_detect_interval_seconds < 2.0 THEN 2.0 ELSE object_detect_interval_seconds END, "
+                    f"vlm_interval_seconds = CASE WHEN vlm_interval_seconds < 4.0 THEN 4.0 ELSE vlm_interval_seconds END, "
+                    f"enable_clutter_detection = {b_false}, "
+                    f"enable_waiter_call_alerts = {b_false} "
+                    f"WHERE LOWER(COALESCE(detected_hardware_tier, '')) != 'high_gpu'"
                 )
             )
             if "alert_events" in inspector.get_table_names():
+                cutoff_24h = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1)
                 conn.execute(
                     text(
                         "UPDATE alert_events SET status = 'RESOLVED', resolved_by = 'Auto-Clean' "
-                        "WHERE status = 'ACTIVE' AND created_at < datetime('now', '-1 day')"
+                        "WHERE status = 'ACTIVE' AND created_at < :cutoff"
+                    ),
+                    {"cutoff": cutoff_24h},
+                )
+            _mark_migration_applied(conn, "v12_smooth_igpu_and_clean_alerts")
+
+        # Deduplicate any historical duplicate (employee_id, date_str) attendance rows and enforce unique index
+        if "attendance_logs" in inspector.get_table_names() and "v13_unique_attendance_emp_date" not in applied_migrations:
+            dups = conn.execute(
+                text(
+                    "SELECT employee_id, date_str, MIN(id) AS keep_id FROM attendance_logs "
+                    "GROUP BY employee_id, date_str HAVING COUNT(*) > 1"
+                )
+            ).fetchall()
+            for emp_d, dt_d, keep_id in dups:
+                conn.execute(
+                    text(
+                        "DELETE FROM attendance_logs WHERE employee_id = :eid AND date_str = :ds AND id != :kid"
+                    ),
+                    {"eid": emp_d, "ds": dt_d, "kid": keep_id},
+                )
+            try:
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_attendance_logs_emp_date "
+                        "ON attendance_logs (employee_id, date_str)"
                     )
                 )
-            conn.execute(
-                text("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('v12_smooth_igpu_and_clean_alerts')")
-            )
+            except Exception:
+                pass
+            _mark_migration_applied(conn, "v13_unique_attendance_emp_date")
 
-        # Keep deprecated Gemini 2.5 model IDs upgraded and auto-enable Gemini 3.1 Flash Lite from local .env
-        if not os.environ.get("PYTEST_CURRENT_TEST"):
-            _sync_gemini_env_to_settings(conn, _read_gemini_api_key_from_env())
+        # Keep deprecated Gemini 2.5 model IDs upgraded and auto-enable Gemini 3.1 Flash Lite once from local .env
+        if has_settings_row and not os.environ.get("PYTEST_CURRENT_TEST"):
+            _sync_gemini_env_to_settings(conn, _read_gemini_api_key_from_env(), applied_migrations=applied_migrations)
 
         # Clean up any stale restaurant alerts in Office CCTV mode (skip during pytest fixtures testing legacy modes)
         if not os.environ.get("PYTEST_CURRENT_TEST") and "alert_events" in inspector.get_table_names():
@@ -561,7 +572,7 @@ def _ensure_settings_columns() -> None:
             if "current_activity" not in att_cols:
                 conn.execute(text("ALTER TABLE attendance_logs ADD COLUMN current_activity VARCHAR(64) NOT NULL DEFAULT ''"))
             if "exit_alert_sent" not in att_cols:
-                conn.execute(text("ALTER TABLE attendance_logs ADD COLUMN exit_alert_sent BOOLEAN NOT NULL DEFAULT 0"))
+                conn.execute(text(f"ALTER TABLE attendance_logs ADD COLUMN exit_alert_sent BOOLEAN NOT NULL DEFAULT {b_false}"))
 
         if "alert_events" in inspector.get_table_names():
             alert_cols_meta = {col["name"]: col for col in inspector.get_columns("alert_events")}
@@ -625,7 +636,7 @@ def _ensure_settings_columns() -> None:
             # Backfill legacy AttendanceLog rows created before attendance_sessions existed
             conn.execute(
                 text(
-                    """
+                    f"""
                     INSERT INTO attendance_sessions (
                         attendance_log_id, employee_id, date_str, camera_id, in_at, out_at, duration_seconds, status
                     )
@@ -636,17 +647,17 @@ def _ensure_settings_columns() -> None:
                         l.camera_id,
                         l.first_seen_at,
                         CASE
-                            WHEN l.is_currently_present = 1 THEN NULL
+                            WHEN l.is_currently_present = {b_true} THEN NULL
                             ELSE COALESCE(l.exit_at, l.last_seen_at)
                         END,
                         CASE
-                            WHEN l.is_currently_present = 1 THEN 0.0
+                            WHEN l.is_currently_present = {b_true} THEN 0.0
                             WHEN COALESCE(l.exit_at, l.last_seen_at) > l.first_seen_at
                                 THEN l.accumulated_seconds
                             ELSE 0.0
                         END,
                         CASE
-                            WHEN l.is_currently_present = 1 THEN 'ACTIVE'
+                            WHEN l.is_currently_present = {b_true} THEN 'ACTIVE'
                             ELSE 'COMPLETED'
                         END
                     FROM attendance_logs l

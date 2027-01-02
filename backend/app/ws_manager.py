@@ -60,24 +60,14 @@ class ConnectionManager:
         await ws.accept()
         async with self._lock:
             self.vision_clients.add(ws)
-            active_cams = [
-                (cid, count, self.active_overlay_viewers.get(cid, 0) > 0)
+            active_payloads = [
+                self._live_stream_prefs_payload(cid)
                 for cid, count in self.active_live_viewers.items()
                 if count > 0
             ]
-        for cid, _, need_overlay in active_cams:
+        for payload in active_payloads:
             try:
-                await ws.send_text(
-                    json.dumps(
-                        {
-                            "type": "set_live_stream",
-                            "camera_id": cid,
-                            "enabled": True,
-                            "overlay": need_overlay,
-                            "fps": 15.0,
-                        }
-                    )
-                )
+                await ws.send_text(json.dumps(payload))
             except Exception:
                 pass
 

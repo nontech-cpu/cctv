@@ -475,7 +475,7 @@ def test_botsort_xywh_encoder_consistency_and_no_self_contradiction():
     models_dir = VISION_DIR / "models"
     analyzer = CameraZoneAnalyzer(camera_id=913, model_cache_dir=models_dir if models_dir.exists() else None)
     th = DynamicThresholds()
-    assert abs(float(th.face_match_threshold) - 0.35) < 0.001
+    assert abs(float(th.face_match_threshold) - 0.37) < 0.001
 
     class _Boxes:
         def __init__(self, tid_val):

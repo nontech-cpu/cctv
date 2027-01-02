@@ -1,8 +1,21 @@
 """Pydantic v2 request and response schemas."""
 
 from datetime import datetime
+import re
 from typing import Literal, Optional
 from pydantic import BaseModel, Field, field_validator
+
+
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def _validate_hhmm_str(val: Optional[str]) -> Optional[str]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not _HHMM_RE.match(s):
+        raise ValueError("Time must be in strict 24-hour HH:MM format (00:00 to 23:59)")
+    return s
 
 
 ZoneState = Literal[
@@ -46,24 +59,24 @@ class SystemSettingsBase(BaseModel):
     empty_baseline_seconds: float = Field(default=15.0, ge=1.0, le=300.0)
     baseline_prop_match_radius: float = Field(default=0.06, ge=0.01, le=0.30)
     min_person_zone_overlap: float = Field(default=0.25, ge=0.05, le=0.85)
-    enable_hires_call_fallback: bool = Field(default=True)
+    enable_hires_call_fallback: bool = Field(default=False)
     attendance_enabled: bool = Field(default=True)
-    face_match_threshold: float = Field(default=0.35, ge=0.15, le=0.85)
+    face_match_threshold: float = Field(default=0.37, ge=0.15, le=0.85)
     attendance_exit_grace_seconds: float = Field(default=45.0, ge=5.0, le=3600.0)
     attendance_recheck_seconds: float = Field(default=3.0, ge=0.5, le=60.0)
     face_roi_recheck_seconds: float = Field(default=0.25, ge=0.05, le=5.0)
     face_min_pixel_size: float = Field(default=14.0, ge=8.0, le=64.0)
-    live_stream_max_dim: int = Field(default=1920, ge=480, le=2560)
-    live_stream_jpeg_quality: int = Field(default=88, ge=50, le=98)
-    live_stream_sharpening: bool = Field(default=True)
+    live_stream_max_dim: int = Field(default=960, ge=480, le=2560)
+    live_stream_jpeg_quality: int = Field(default=78, ge=50, le=98)
+    live_stream_sharpening: bool = Field(default=False)
     enable_torso_reid: bool = Field(default=False)
     enable_chair_anchor_reattach: bool = Field(default=False)
     standing_ankle_span_ratio: float = Field(default=0.75, ge=0.40, le=2.0)
     early_arrival_threshold_minutes: int = Field(default=15, ge=1, le=240)
     enable_body_reid: bool = Field(default=True)
-    body_reid_threshold: float = Field(default=0.62, ge=0.40, le=0.95)
+    body_reid_threshold: float = Field(default=0.68, ge=0.40, le=0.95)
     body_reid_margin: float = Field(default=0.08, ge=0.02, le=0.40)
-    face_match_margin: float = Field(default=0.07, ge=0.02, le=0.25)
+    face_match_margin: float = Field(default=0.10, ge=0.02, le=0.25)
     face_temporal_window: int = Field(default=2, ge=1, le=8)
     track_stitch_window_seconds: float = Field(default=20.0, ge=2.0, le=60.0)
     stitch_reid_threshold: float = Field(default=0.58, ge=0.40, le=0.90)
@@ -72,11 +85,11 @@ class SystemSettingsBase(BaseModel):
     rtsp_low_latency_drain: bool = True
     telegram_enabled: bool = False
     telegram_bot_token: str = Field(default="", max_length=256)
-    telegram_chat_id: str = Field(default="", max_length=64)
+    telegram_chat_id: str = Field(default="", max_length=255)
     telegram_attendance_only: bool = True
     door_proximity_margin: float = Field(default=0.08, ge=0.02, le=0.25)
     inner_room_grace_seconds: float = Field(default=0.0, ge=0.0, le=28800.0)
-    enable_clutter_detection: bool = True
+    enable_clutter_detection: bool = False
     clutter_alert_seconds: float = Field(default=600.0, ge=15.0, le=3600.0)
     clutter_confidence: float = Field(default=0.28, ge=0.10, le=0.85)
     clutter_scan_interval_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
@@ -85,7 +98,7 @@ class SystemSettingsBase(BaseModel):
         pattern="^(rfdetr-small|rfdetr-nano|rfdetr-medium|yolo11m|yolo11s|yolo11n)$",
     )
     object_detect_imgsz: int = Field(default=512, ge=320, le=1280)
-    object_detect_interval_seconds: float = Field(default=1.25, ge=0.2, le=5.0)
+    object_detect_interval_seconds: float = Field(default=2.0, ge=0.2, le=5.0)
     phone_confidence: float = Field(default=0.22, ge=0.10, le=0.65)
     enable_hand_phone_roi: bool = False
     show_object_boxes: bool = True
@@ -96,17 +109,17 @@ class SystemSettingsBase(BaseModel):
     vlm_model_id: str = Field(default="CLIP-ViT-B/32-OV", max_length=160)
     vlm_api_base_url: str = Field(default="", max_length=512)
     vlm_api_key: str = Field(default="", max_length=256)
-    vlm_interval_seconds: float = Field(default=1.5, ge=1.5, le=30.0)
+    vlm_interval_seconds: float = Field(default=3.5, ge=1.5, le=30.0)
     vlm_ttl_seconds: float = Field(default=12.0, ge=4.0, le=60.0)
     vlm_min_confidence: float = Field(default=0.60, ge=0.30, le=0.95)
     phone_alert_enabled: bool = True
     phone_alert_minutes: float = Field(default=5.0, ge=0.2, le=120.0)
     phone_session_merge_seconds: float = Field(default=15.0, ge=5.0, le=300.0)
     telegram_phone_alerts: bool = True
-    shift_summary_enabled: bool = True
+    shift_summary_enabled: bool = False
     shift_summary_absent_minutes: float = Field(default=10.0, ge=1.0, le=120.0)
-    main_door_away_alert_minutes: float = Field(default=20.0, ge=1.0, le=240.0)
-    unknown_face_telegram_enabled: bool = True
+    main_door_away_alert_minutes: float = Field(default=1.0, ge=1.0, le=240.0)
+    unknown_face_telegram_enabled: bool = False
     daily_report_enabled: bool = True
     daily_report_time: str = Field(default="21:00", max_length=8)
     pose_model_name: str = Field(default="yolo11n-pose", pattern="^(yolo11n-pose|yolo11s-pose)$")
@@ -122,6 +135,12 @@ class SystemSettingsBase(BaseModel):
     office_hours_end: str = Field(default="20:00", max_length=8)
     focus_phone_penalty_weight: float = Field(default=1.0, ge=0.0, le=5.0)
     focus_late_penalty_per_min: float = Field(default=0.5, ge=0.0, le=5.0)
+    tryon_gpu_dispatch_url: str = Field(default="", max_length=512)
+
+    @field_validator("daily_report_time", "office_hours_start", "office_hours_end")
+    @classmethod
+    def _validate_times(cls, v: str) -> str:
+        return str(_validate_hhmm_str(v))
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -179,7 +198,7 @@ class SystemSettingsUpdate(BaseModel):
     rtsp_low_latency_drain: Optional[bool] = None
     telegram_enabled: Optional[bool] = None
     telegram_bot_token: Optional[str] = Field(default=None, max_length=256)
-    telegram_chat_id: Optional[str] = Field(default=None, max_length=64)
+    telegram_chat_id: Optional[str] = Field(default=None, max_length=255)
     telegram_attendance_only: Optional[bool] = None
     door_proximity_margin: Optional[float] = Field(default=None, ge=0.02, le=0.25)
     inner_room_grace_seconds: Optional[float] = Field(default=None, ge=0.0, le=28800.0)
@@ -229,6 +248,12 @@ class SystemSettingsUpdate(BaseModel):
     office_hours_end: Optional[str] = Field(default=None, max_length=8)
     focus_phone_penalty_weight: Optional[float] = Field(default=None, ge=0.0, le=5.0)
     focus_late_penalty_per_min: Optional[float] = Field(default=None, ge=0.0, le=5.0)
+    tryon_gpu_dispatch_url: Optional[str] = Field(default=None, max_length=512)
+
+    @field_validator("daily_report_time", "office_hours_start", "office_hours_end")
+    @classmethod
+    def _validate_opt_times(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_hhmm_str(v)
 
 
 class SystemSettingsOut(SystemSettingsBase):
@@ -512,6 +537,7 @@ class VisionTelemetryBatch(BaseModel):
     observations: list[ZoneObservation] = Field(default_factory=list)
     unassigned_calls: list[UnassignedCallObservation] = Field(default_factory=list)
     attendance_observations: list[AttendanceObservation] = Field(default_factory=list)
+    active_person_count: Optional[int] = None
     exit_gate_configured: bool = False
     departed_via_main_door_emp_ids: list[int] = Field(default_factory=list)
     inner_room_emp_ids: list[int] = Field(default_factory=list)

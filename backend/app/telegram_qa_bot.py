@@ -38,7 +38,9 @@ from app.shift_summary_scheduler import (
     collect_live_visible_employee_ids,
 )
 from app.telegram_notifier import (
+    TELEGRAM_GETUPDATES_LOCK,
     parse_telegram_chat_ids,
+    record_seen_telegram_chats,
     resolve_telegram_config,
     send_telegram_message_sync,
 )
@@ -66,10 +68,14 @@ _GREETING_ONLY: frozenset[str] = frozenset({"hi", "hii", "hello", "hey", "hlo", 
 
 
 def _read_gemini_key(settings: Optional[SystemSettings]) -> str:
+    # ONLY read settings.vlm_api_key when vlm_backend is explicitly gemini_api
+    # (never leak OpenAI / OpenRouter / Groq keys to generativelanguage.googleapis.com!)
     if settings is not None:
-        k = (getattr(settings, "vlm_api_key", "") or "").strip().strip('"').strip("'")
-        if k:
-            return k
+        vlm_be = str(getattr(settings, "vlm_backend", "") or "").strip().lower()
+        if vlm_be == "gemini_api":
+            k = (getattr(settings, "vlm_api_key", "") or "").strip().strip('"').strip("'")
+            if k:
+                return k
     env_k = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
     if env_k:
         return env_k
@@ -87,12 +93,33 @@ def _read_gemini_key(settings: Optional[SystemSettings]) -> str:
     return ""
 
 
+def _resolve_gemini_qa_model(settings: Optional[SystemSettings]) -> str:
+    env_m = (os.getenv("GEMINI_QA_MODEL_ID") or "").strip()
+    if env_m and env_m.lower() not in {"gemini-2.5-flash", "gemini-2.5-flash-lite"}:
+        return env_m
+    if settings is not None:
+        vlm_be = str(getattr(settings, "vlm_backend", "") or "").strip().lower()
+        vlm_m = str(getattr(settings, "vlm_model_id", "") or "").strip()
+        if (
+            vlm_be == "gemini_api"
+            and vlm_m.lower().startswith("gemini-")
+            and vlm_m.lower() not in {"gemini-2.5-flash", "gemini-2.5-flash-lite"}
+        ):
+            return vlm_m
+    return "gemini-3.1-flash-lite"
+
+
 def _resolve_query_date(query: str, local_now: datetime) -> str:
-    """Detect whether the user asked about today, yesterday (kal/kl), parso, or an explicit YYYY-MM-DD date."""
+    """Detect whether the user asked about today, yesterday (kal/kl), parso, or a VALID YYYY-MM-DD date."""
     q = (query or "").strip().lower()
     m_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", q)
     if m_iso:
-        return m_iso.group(1)
+        cand = m_iso.group(1)
+        try:
+            datetime.strptime(cand, "%Y-%m-%d")
+            return cand
+        except ValueError:
+            pass
     if re.search(r"\b(parso|day before yesterday)\b", q):
         return (local_now - timedelta(days=2)).strftime("%Y-%m-%d")
     if re.search(r"\b(yesterday|kal|kl)\b", q):
@@ -144,12 +171,12 @@ def is_attendance_domain_query(query: str, emp_names: list[str]) -> bool:
         if re.search(pat, q):
             return False
 
-    # Check exact keyword hits or fuzzy typo hit against core attendance terms
+    # Check exact keyword hits (with BOTH leading & trailing word boundary so "ajax"/"campus"/"login"/"allow" never leak!)
     for kw in _DOMAIN_KEYWORDS:
         if " " in kw:
             if kw in q:
                 return True
-        elif re.search(rf"\b{re.escape(kw)}", q):
+        elif re.search(rf"\b{re.escape(kw)}\b", q):
             return True
 
     tokens = re.findall(r"[a-zA-Z]+", q)
@@ -187,7 +214,12 @@ def build_live_attendance_context(
             ts_raw = mon.get("timestamp")
             if ts_raw:
                 try:
-                    ts_dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00")).replace(tzinfo=None)
+                    parsed_ts = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+                    ts_dt = (
+                        parsed_ts.astimezone(timezone.utc).replace(tzinfo=None)
+                        if parsed_ts.tzinfo is not None
+                        else parsed_ts
+                    )
                     if abs((now_utc - ts_dt).total_seconds()) > 30.0:
                         continue
                 except Exception:
@@ -246,8 +278,12 @@ def build_live_attendance_context(
 
         first_local = log.first_seen_at.replace(tzinfo=timezone.utc).astimezone()
         last_local = log.last_seen_at.replace(tzinfo=timezone.utc).astimezone()
-        shift_start_dt = _parse_shift_dt(emp.shift_start_time, last_local, fallback_hour=10)
-        shift_end_dt = _parse_shift_dt(emp.shift_end_time, last_local, fallback_hour=19)
+        try:
+            shift_ref_local = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=last_local.tzinfo)
+        except ValueError:
+            shift_ref_local = last_local
+        shift_start_dt = _parse_shift_dt(emp.shift_start_time, shift_ref_local, fallback_hour=10)
+        shift_end_dt = _parse_shift_dt(emp.shift_end_time, shift_ref_local, fallback_hour=19)
         in_str = _fmt_hhmm_24h(first_local)
         last_str = _fmt_hhmm_24h(last_local)
 
@@ -316,8 +352,12 @@ def build_live_attendance_context(
             }
         )
 
-    # Recent alerts for the target date
-    day_start_local = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=local_now.tzinfo)
+    # Recent alerts for the target date (safe calendar parse fallback to today)
+    try:
+        day_start_local = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=local_now.tzinfo)
+    except ValueError:
+        date_str = today_str
+        day_start_local = datetime.strptime(today_str, "%Y-%m-%d").replace(tzinfo=local_now.tzinfo)
     day_end_local = day_start_local + timedelta(days=1)
     start_utc = day_start_local.astimezone(timezone.utc).replace(tzinfo=None)
     end_utc = day_end_local.astimezone(timezone.utc).replace(tzinfo=None)
@@ -352,7 +392,7 @@ def build_live_attendance_context(
     }
 
 
-def _call_gemini_grounded_qa(query: str, ctx: dict[str, Any], api_key: str, model_id: str = "gemini-2.5-flash-lite") -> Optional[str]:
+def _call_gemini_grounded_qa(query: str, ctx: dict[str, Any], api_key: str, model_id: str = "gemini-3.1-flash-lite") -> Optional[str]:
     """Query Gemini strictly grounded in LIVE_CCTV_DATA JSON with temperature=0 and strict refusal rule."""
     if not api_key:
         return None
@@ -456,7 +496,13 @@ def _answer_deterministically(query: str, ctx: dict[str, Any], mentioned_emps: l
 
     # 6. Who is currently live in office / inner room / exited
     if re.search(r"\b(bahar|bhr|exit|left|nikla|nikle|outside)\b", q):
-        outs = [p for p in present if not p["is_live_now"] and not p["is_in_inner_room"]]
+        outs = [
+            p
+            for p in present
+            if (p["left_main_door"] or str(p["live_state"]).startswith(("OUT", "EXITED")))
+            and not p["is_live_now"]
+            and not p["is_in_inner_room"]
+        ]
         if not outs:
             return f"🚪 {date_str} ({now_str}): Abhi koi present employee Main Door se bahar nahi gaya."
         items = "\n".join(f"• {p['name']}: {p['live_state']} (Worked {p['worked_text']})" for p in outs)
@@ -476,7 +522,12 @@ def _answer_deterministically(query: str, ctx: dict[str, Any], mentioned_emps: l
     # 7. Default full attendance summary ("attndnc kya h", "status", "report", etc.)
     p_lines = []
     for p in present:
-        arr = f"Late +{p['late_minutes']}m" if p["arrival_status"] == "LATE" else "On Time"
+        if p["arrival_status"] == "LATE":
+            arr = f"Late +{p['late_minutes']}m"
+        elif p["arrival_status"] == "EARLY":
+            arr = "Early"
+        else:
+            arr = "On Time"
         ot = f" · OT +{p['overtime_text']}" if p["overtime_minutes"] >= 5 else ""
         ph = f" · 📱{p['phone_text']}" if p["phone_minutes"] >= 1.0 else ""
         p_lines.append(f"• {p['name']}: IN {p['in_time']} ({arr}) | {p['live_state']} | {p['worked_text']}{ot}{ph}")
@@ -543,7 +594,7 @@ def answer_telegram_attendance_query(
         settings = db.query(SystemSettings).filter(SystemSettings.id == 1).first()
         api_key = _read_gemini_key(settings)
         if api_key:
-            model_id = (os.getenv("GEMINI_QA_MODEL_ID") or "gemini-2.5-flash-lite").strip()
+            model_id = _resolve_gemini_qa_model(settings)
             ai_ans = _call_gemini_grounded_qa(q_clean, ctx, api_key, model_id=model_id)
             if ai_ans:
                 return ai_ans
@@ -557,17 +608,22 @@ def _fetch_telegram_updates_sync(token: str, offset: Optional[int], poll_timeout
         params += f"&offset={int(offset)}"
     url = f"https://api.telegram.org/bot{token}/getUpdates?{params}"
     req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
-    with urllib.request.urlopen(req, timeout=poll_timeout + 8) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    with TELEGRAM_GETUPDATES_LOCK:
+        with urllib.request.urlopen(req, timeout=poll_timeout + 8) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
     if not data.get("ok"):
         return []
-    return list(data.get("result") or [])
+    updates = list(data.get("result") or [])
+    record_seen_telegram_chats(token, updates)
+    return updates
 
 
 async def run_telegram_qa_loop(get_camera_monitors_fn) -> None:
     """Background long-polling loop handling real-time owner Q&A messages in Telegram."""
     next_offset: Optional[int] = None
     initialized_offset = False
+    active_token: str = ""
+    was_enabled = False
     boot_ts = datetime.now(timezone.utc).timestamp()
 
     while True:
@@ -580,11 +636,20 @@ async def run_telegram_qa_loop(get_camera_monitors_fn) -> None:
                 db_cfg.close()
 
             if not enabled or not token or not chat_id_str:
+                was_enabled = False
                 await asyncio.sleep(15.0)
                 continue
 
+            # Reset offset & boot_ts whenever bot token changes OR Telegram is newly re-enabled (no stale replay!)
+            if token != active_token or not was_enabled:
+                active_token = token
+                was_enabled = True
+                next_offset = None
+                initialized_offset = False
+                boot_ts = datetime.now(timezone.utc).timestamp()
+
             allowed_chats = set(parse_telegram_chat_ids(chat_id_str))
-            poll_t = 0 if not initialized_offset else 20
+            poll_t = 0 if not initialized_offset else 15
             updates = await asyncio.to_thread(_fetch_telegram_updates_sync, token, next_offset, poll_t)
 
             if not initialized_offset:

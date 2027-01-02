@@ -35,9 +35,9 @@ def test_api_crud_and_normalized_validation():
         assert r.status_code == 200
         s_init = r.json()
         assert s_init["target_fps"] == 4.0
-        assert s_init["live_stream_max_dim"] == 1920
-        assert s_init["live_stream_jpeg_quality"] == 88
-        assert s_init["live_stream_sharpening"] is True
+        assert s_init["live_stream_max_dim"] == 960
+        assert s_init["live_stream_jpeg_quality"] == 78
+        assert s_init["live_stream_sharpening"] is False
         assert s_init["enable_torso_reid"] is False
         assert s_init["enable_chair_anchor_reattach"] is False
 
@@ -581,7 +581,7 @@ def test_object_monitoring_settings_and_camera_monitor_summary_relay():
         s0 = client.get("/api/settings").json()
         assert s0["object_detect_model"] == "rfdetr-small"
         assert s0["object_detect_imgsz"] == 512
-        assert abs(s0["object_detect_interval_seconds"] - 1.25) < 1e-6
+        assert abs(s0["object_detect_interval_seconds"] - 2.0) < 1e-6
         assert abs(s0["phone_confidence"] - 0.22) < 1e-6
         assert s0["enable_hand_phone_roi"] is False
         assert s0["show_object_boxes"] is True
