@@ -3180,3 +3180,141 @@ def test_meethanshu_inner_door_never_transfers_to_parul_in_his_chair_or_falsely_
     matcher.identify_tracks(frame_dark, [(88, chair_box)], now=17.6, enable_body_reid=False, door_zones=door_zones)
     _, dep_3, inner_3 = matcher.get_departure_summary()
     assert 601 in inner_3 and 601 not in dep_3, f"Unrelated dark-jacket Main-Door exit falsely marked Inner-Room Meethanshu as LEFT! dep={dep_3}, inner={inner_3}"
+
+
+def test_3pillar_static_beanbag_ghost_walking_continuity_and_dark_jacket_antiswap(tmp_path):
+    """Verify all 3 Production Architecture Pillars end-to-end:
+    1. Static beanbag (pose-less obj_person conf=0.74) touched by moving Parul's head NEVER births 'Visitor 2'.
+    2. Seated employee standing up (revealing different jeans) & walking at 4.6 FPS (low-IoU stride) keeps ONE unbroken BoT-SORT track ID.
+    3. Two coworkers in matching dark jackets (0.68 vs 0.60, margin 0.08 < 0.12) NEVER swap names via Body Re-ID.
+    """
+    import math
+    from types import SimpleNamespace
+    import supervision as sv
+    from app.face_attendance import BODY_REID_DIM, FaceAttendanceMatcher, _extract_bbox_clothing_sig
+    from app.tracker_logic import CameraZoneAnalyzer, DynamicThresholds, _ByteTrackWrapper
+
+    class _FakeT:
+        def __init__(self, arr):
+            self._arr = np.asarray(arr, dtype=np.float32)
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    class _FakeB:
+        def __init__(self, xyxy, conf, cls):
+            self.xyxy = _FakeT(xyxy)
+            self.conf = _FakeT(conf)
+            self.cls = _FakeT(cls)
+            self.id = None
+            self.is_track = False
+
+        def __len__(self):
+            return len(self.xyxy._arr)
+
+    # --- PILLAR 1: Static Beanbag Behind Moving Parul (exact 16:16:10 screenshot geometry) ---
+    analyzer = CameraZoneAnalyzer(camera_id=77)
+    th = DynamicThresholds(pose_confidence=0.35, object_confidence=0.35, attendance_enabled=True)
+    parul_box = [220.0, 140.0, 272.0, 196.0]     # (0.344..0.425, 0.389..0.544)
+    beanbag_box = [222.0, 108.0, 290.0, 168.0]   # (0.347..0.453, 0.300..0.467) -> bottom corner overlaps Parul's moving head!
+    kp_parul = np.zeros((17, 3), dtype=np.float32)
+    kp_parul[0] = [248.0, 152.0, 0.90]
+    kp_parul[1] = [242.0, 150.0, 0.85]
+    kp_parul[2] = [254.0, 150.0, 0.85]
+    kp_parul[5] = [232.0, 168.0, 0.88]
+    kp_parul[6] = [262.0, 168.0, 0.88]
+    kp_parul[7] = [230.0, 184.0, 0.80]
+    kp_parul[8] = [264.0, 184.0, 0.80]
+    pose_p = SimpleNamespace(
+        boxes=_FakeB([parul_box], [0.85], [0.0]),
+        keypoints=SimpleNamespace(data=_FakeT(np.stack([kp_parul], axis=0))),
+        obb=None, masks=None, names={0: "person"}, orig_shape=(360, 640),
+    )
+    # yolo11n hallucinates conf=0.74 'person' on the static brown beanbag!
+    det_p_and_bag = SimpleNamespace(
+        boxes=_FakeB([parul_box, beanbag_box], [0.88, 0.74], [0.0, 0.0]),
+        obb=None, masks=None, names={0: "person"}, orig_shape=(360, 640),
+    )
+    g_base = np.full((360, 640), 95, dtype=np.uint8)
+    # Prime background model + moving Parul (ONLY Parul's head pixels move, beanbag pixels stay 100% static!)
+    for idx_f in range(5):
+        g_cur = g_base.copy()
+        g_cur[140:196, 220:272] = 155 if (idx_f % 2 == 0) else 85
+        analyzer.process_frame((360, 640), pose_p, det_p_and_bag, th, now=10.0 + idx_f * 0.25, frame_gray=g_cur)
+    assert len(analyzer.last_overlay_persons) == 1, f"Pillar 1 failed: static beanbag leaked as Visitor! {analyzer.last_overlay_persons}"
+
+    # --- PILLAR 2: Seated -> Standing (different jeans) -> Brisk 4.6 FPS Walking Preserves 1 Track ID ---
+    tracker = _ByteTrackWrapper(frame_rate=5)
+    # Frame 1-2: Person seated at desk wearing blue shirt (upper torso only, h/w ~ 1.0)
+    f_sit = np.full((360, 640, 3), (200, 200, 200), dtype=np.uint8)
+    f_sit[120:210, 120:200] = (180, 90, 30)  # Blue shirt
+    det_sit = sv.Detections(xyxy=np.array([[120, 120, 200, 210]], dtype=np.float32), confidence=np.array([0.90], dtype=np.float32), class_id=np.array([0], dtype=int))
+    tr_1 = tracker.update_with_detections(det_sit, frame_bgr=f_sit)
+    tr_2 = tracker.update_with_detections(det_sit, frame_bgr=f_sit)
+    tid_orig = int(tr_2.tracker_id[0])
+
+    # Frame 3: Person stands up (h/w = 2.25) revealing bright beige trousers below shirt -> MUST keep tid_orig!
+    f_stand = np.full((360, 640, 3), (200, 200, 200), dtype=np.uint8)
+    f_stand[90:200, 130:210] = (180, 90, 30)   # Same blue shirt (top 62%)
+    f_stand[200:270, 130:210] = (160, 210, 235)  # Completely different beige trousers (bottom 38%)
+    det_stand = sv.Detections(xyxy=np.array([[130, 90, 210, 270]], dtype=np.float32), confidence=np.array([0.90], dtype=np.float32), class_id=np.array([0], dtype=int))
+    tr_3 = tracker.update_with_detections(det_stand, frame_bgr=f_stand)
+    assert len(tr_3.tracker_id) == 1 and int(tr_3.tracker_id[0]) == tid_orig, f"Pillar 2 failed on stand-up: {tr_3.tracker_id} != {tid_orig}"
+
+    # Frame 4-5: Brisk 4.6 FPS walking across room (95px per frame -> IoU ~ 0.0!) -> MUST keep tid_orig!
+    for step_x in (225, 320):
+        f_walk = np.full((360, 640, 3), (200, 200, 200), dtype=np.uint8)
+        f_walk[90:200, step_x:step_x + 80] = (180, 90, 30)
+        f_walk[200:270, step_x:step_x + 80] = (160, 210, 235)
+        det_walk = sv.Detections(xyxy=np.array([[step_x, 90, step_x + 80, 270]], dtype=np.float32), confidence=np.array([0.88], dtype=np.float32), class_id=np.array([0], dtype=int))
+        tr_w = tracker.update_with_detections(det_walk, frame_bgr=f_walk)
+        assert len(tr_w.tracker_id) == 1 and int(tr_w.tracker_id[0]) == tid_orig, f"Pillar 2 broke track ID while walking at x={step_x}: {tr_w.tracker_id} != {tid_orig}"
+
+    # --- PILLAR 3: Two Coworkers in Matching Dark Jackets (margin 0.08 < 0.12) NEVER Swap via Body Re-ID ---
+    rng = np.random.default_rng(970)
+
+    def _u(v):
+        a = v.astype(np.float32)
+        return a / np.linalg.norm(a)
+
+    b_a = _u(rng.standard_normal(BODY_REID_DIM))
+    raw_b = rng.standard_normal(BODY_REID_DIM)
+    b_b = _u(raw_b - float(np.dot(b_a, raw_b)) * b_a)
+    raw_n = rng.standard_normal(BODY_REID_DIM)
+    b_n = _u(raw_n - float(np.dot(b_a, raw_n)) * b_a - float(np.dot(b_b, raw_n)) * b_b)
+    # Probe matches A at 0.68 and B at 0.60 -> fused margin 0.064 < 0.12!
+    b_ambig = _u(0.68 * b_a + 0.60 * b_b + math.sqrt(1.0 - 0.68**2 - 0.60**2) * b_n)
+    f_dark = np.full((360, 640, 3), (38, 38, 40), dtype=np.uint8)
+    tsig_d = _extract_bbox_clothing_sig(f_dark, (0.40, 0.30, 0.56, 0.72))
+
+    matcher = FaceAttendanceMatcher(model_cache_dir=tmp_path)
+    matcher.reload_employees([
+        {"id": 711, "name": "CoworkerA", "role": "employee", "active": True, "face_embeddings": [_u(rng.standard_normal(512)).tolist()]},
+        {"id": 712, "name": "CoworkerB", "role": "employee", "active": True, "face_embeddings": [_u(rng.standard_normal(512)).tolist()]},
+    ])
+    matcher._face_verified_today.update({711, 712})
+    matcher._profiles[711].body_embeddings = [b_a]
+    matcher._profiles[712].body_embeddings = [b_b]
+    matcher._profiles[711].torso_signatures = [tsig_d]
+    matcher._profiles[712].torso_signatures = [tsig_d]
+
+    class _NoDet970:
+        def detect(self, *args, **kwargs):
+            return np.empty((0, 15), dtype=np.float32)
+
+    class _MockReID970:
+        def extract_dual(self, frame_bgr, bbox_norm, kps_norm=None):
+            return [b_ambig]
+
+    matcher._detector = _NoDet970()
+    matcher._roi_detector = matcher._detector
+    matcher._recognizer = object()
+    matcher._body_reid = _MockReID970()
+    matcher._reid_init_attempted = True
+
+    for t_i in (10.0, 10.5, 11.0, 11.5):
+        ids_amb, _ = matcher.identify_tracks(f_dark, [(50, (0.40, 0.30, 0.56, 0.72))], now=t_i, enable_body_reid=True)
+        assert 50 not in ids_amb, f"Pillar 3 failed: ambiguous dark-jacket coworkers swapped via Body Re-ID: {ids_amb}"

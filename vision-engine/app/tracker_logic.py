@@ -426,7 +426,13 @@ class _AppearanceEncoder:
                 hsv_vecs.append(None)
                 continue
             boxes_xyxy.append(np.array([x1, y1, x2, y2], dtype=np.float32))
-            hsv_vecs.append(self._extract_hsv_spatial(img[y1:y2, x1:x2]))
+            # Standing-Invariant Upper-Torso Cropping: tall standing boxes (h/w >= 1.55) include jeans/legs/floor
+            # that weren't visible while seated behind a desk -> extract BoT-SORT appearance from top 62% (upper torso)
+            # so standing up & walking NEVER spikes cos_dist > 0.48 and shatters the locked track ID!
+            bw_box = max(1, x2 - x1)
+            bh_box = max(1, y2 - y1)
+            y2_app = min(y2, y1 + max(16, int(round(0.62 * bh_box)))) if (bh_box / float(bw_box)) >= 1.55 else y2
+            hsv_vecs.append(self._extract_hsv_spatial(img[y1:y2_app, x1:x2]))
 
         if reid is None:
             # Always emit constant 304-D L2-normalized features (256-D zero block + 48-D HSV)
@@ -500,9 +506,12 @@ class _AppearanceEncoder:
 
             if osnet_vec is None:
                 x1, y1, x2, y2 = int(bi[0]), int(bi[1]), int(bi[2]), int(bi[3])
+                bw_o = max(1, x2 - x1)
+                bh_o = max(1, y2 - y1)
+                y2_o = min(y2, y1 + max(16, int(round(0.62 * bh_o)))) if (bh_o / float(bw_o)) >= 1.55 else y2
                 osnet_vec = reid.extract(
                     img,
-                    (x1 / max(1, img_w), y1 / max(1, img_h), x2 / max(1, img_w), y2 / max(1, img_h)),
+                    (x1 / max(1, img_w), y1 / max(1, img_h), x2 / max(1, img_w), y2_o / max(1, img_h)),
                 )
                 reused_ts = frame_idx
 
@@ -583,28 +592,9 @@ def _build_appearance_botsort_class():
             )
             norm_center_dist = np.hypot(t_cx - d_cx, t_cy - d_cy) / scale
 
-            # Stand-up & doorway transition continuity: sitting -> standing doubles bbox height & adds leg pixels;
-            # relax appearance gate slightly ONLY for X-aligned vertical expansions or top-cropped doorway exits.
-            h_t = np.maximum(1.0, t_boxes[:, 3:4])
-            h_d = np.maximum(1.0, d_boxes[None, :, 3])
-            door_edge_trans = (t_boxes[:, 1:2] <= 24.0) | (d_boxes[None, :, 1] <= 24.0)
-            stand_trans = (
-                (np.abs(t_cx - d_cx) <= 0.38 * scale)
-                & ((h_d >= 1.30 * h_t) | (h_t >= 1.30 * h_d) | door_edge_trans)
-            )
-            eff_max_cos = np.where(stand_trans, min(0.58, self.max_cos_dist + 0.10), self.max_cos_dist)
-
-            # Plausible pairs: combine motion IoU + appearance cosine distance
-            plausible = valid_mask & (cos_dist <= eff_max_cos)
-            fused = 0.45 * base_dists + 0.55 * cos_dist
-            out = np.where(plausible, fused, out)
-
-            # Spatial proximity gate for non-rescue matches
-            too_far = plausible & (iou_dists > (1.0 - self.proximity_thresh))
-            out = np.where(too_far, 1.0, out)
-
-            # Context-aware post-crossing / pass-by appearance rescue:
-            # wider (3.2x scale) ONLY for isolated walkers (neighbors == 0), tight (2.2x) around crowded desks!
+            # Compute crowding flags FIRST so isolated open-floor walkers (zero competing coworkers nearby!)
+            # keep unbroken track IDs across 4-6 FPS strides & seated->standing transitions, while crowded/crossing
+            # coworkers keep strict anti-swap appearance gating (`max_cos_dist = 0.48`)!
             t_crowded = np.zeros((len(tracks), 1), dtype=bool)
             if len(tracks) >= 2:
                 t_iou = 1.0 - matching.iou_distance(tracks, tracks)
@@ -615,6 +605,42 @@ def _build_appearance_botsort_class():
                 d_iou = 1.0 - matching.iou_distance(detections, detections)
                 np.fill_diagonal(d_iou, 0.0)
                 d_crowded[0, :] = np.max(d_iou, axis=1) >= 0.05
+            isolated_pair = (~t_crowded) & (~d_crowded)
+
+            # Stand-up & doorway transition continuity: sitting -> standing doubles bbox height & adds leg pixels;
+            # relax appearance gate for X-aligned vertical expansions, top-cropped doorways, and isolated walkers!
+            h_t = np.maximum(1.0, t_boxes[:, 3:4])
+            h_d = np.maximum(1.0, d_boxes[None, :, 3])
+            door_edge_trans = (t_boxes[:, 1:2] <= 24.0) | (d_boxes[None, :, 1] <= 24.0)
+            stand_trans = (
+                (np.abs(t_cx - d_cx) <= 0.48 * scale)
+                & ((h_d >= 1.22 * h_t) | (h_t >= 1.22 * h_d) | door_edge_trans)
+            )
+            eff_max_cos = np.where(
+                isolated_pair & (norm_center_dist <= 1.45),
+                min(0.66, self.max_cos_dist + 0.18),
+                np.where(stand_trans, min(0.62, self.max_cos_dist + 0.14), self.max_cos_dist),
+            )
+
+            # Plausible pairs: combine motion IoU + appearance cosine distance
+            plausible = valid_mask & (cos_dist <= eff_max_cos)
+            fused = 0.45 * base_dists + 0.55 * cos_dist
+            # For isolated 4-6 FPS walkers whose brisk stride briefly drops IoU below 0.10, use spatial
+            # center-distance cost instead of letting iou_dists=0.98 shatter their locked track ID!
+            iso_stride_cost = 0.35 * np.minimum(1.0, norm_center_dist / 1.50) + 0.65 * cos_dist
+            iso_stride_mask = plausible & isolated_pair & (iou_dists > 0.90) & (norm_center_dist <= 1.45)
+            out = np.where(iso_stride_mask, iso_stride_cost, np.where(plausible, fused, out))
+
+            # Spatial proximity gate: strict IoU proximity when crowded; center-distance up to 1.45x when isolated
+            too_far = plausible & np.where(
+                isolated_pair,
+                norm_center_dist > 1.45,
+                iou_dists > (1.0 - self.proximity_thresh),
+            )
+            out = np.where(too_far, 1.0, out)
+
+            # Context-aware post-crossing / pass-by appearance rescue:
+            # wider (3.2x scale) ONLY for isolated walkers (neighbors == 0), tight (2.2x) around crowded desks!
             max_rescue_dist = np.where(t_crowded | d_crowded, 2.2, 3.2)
             rescue = valid_mask & (cos_dist <= self.rescue_cos_dist) & (norm_center_dist <= max_rescue_dist)
             rescue_cost = np.minimum(0.78, cos_dist + 0.16 * norm_center_dist)
@@ -968,6 +994,9 @@ class CameraZoneAnalyzer:
         self._quarantined_non_human_boxes: list[tuple[tuple[float, float, float, float], float]] = []
         self._visitor_slot_by_tid: dict[int, int] = {}
         self._verified_seated_tracks: dict[int, dict[str, Any]] = {}
+        # Pillar 1: Lightweight 160x90 Adaptive Static-Background Model (eliminates static beanbag/chair ghosts!)
+        self._bg_gray_small: Optional[np.ndarray] = None
+        self._bg_frames_seen: int = 0
         self.last_unassigned_calls: list[dict[str, Any]] = []
         self.action_classifier = ActionSequenceClassifier(
             onnx_path=action_onnx_path,
@@ -1054,6 +1083,47 @@ class CameraZoneAnalyzer:
                 slot += 1
             self._visitor_slot_by_tid[tid] = slot
         return f"Visitor {slot}"
+
+    @staticmethod
+    def _compute_unoccluded_box_activity(
+        box_norm: tuple[float, float, float, float],
+        diff_small: Optional[np.ndarray],
+        bg_diff_small: Optional[np.ndarray],
+        exclude_boxes_norm: list[tuple[float, float, float, float]],
+    ) -> tuple[float, float, float]:
+        """Compute (motion, bg_diff, unoccluded_ratio) strictly on pixels NOT covered by overlapping confirmed humans.
+
+        Prevents a nearby moving coworker's head (e.g. Parul touching the corner of a beanbag) from leaking
+        fake liveness into a static beanbag, chair backrest, or floor backpack!
+        """
+        ref = diff_small if diff_small is not None else bg_diff_small
+        if ref is None or ref.size == 0:
+            return 0.0, 0.0, 1.0
+        gh, gw = ref.shape[:2]
+        x1 = max(0, min(gw - 1, int(round(box_norm[0] * gw))))
+        y1 = max(0, min(gh - 1, int(round(box_norm[1] * gh))))
+        x2 = max(x1 + 1, min(gw, int(round(box_norm[2] * gw))))
+        y2 = max(y1 + 1, min(gh, int(round(box_norm[3] * gh))))
+        bh_px = y2 - y1
+        bw_px = x2 - x1
+        if bw_px < 2 or bh_px < 2:
+            return 0.0, 0.0, 0.0
+        mask = np.ones((bh_px, bw_px), dtype=bool)
+        for eb in exclude_boxes_norm:
+            ex1 = max(x1, int(round(eb[0] * gw)))
+            ey1 = max(y1, int(round(eb[1] * gh)))
+            ex2 = min(x2, int(round(eb[2] * gw)))
+            ey2 = min(y2, int(round(eb[3] * gh)))
+            if ex2 > ex1 and ey2 > ey1:
+                mask[(ey1 - y1):(ey2 - y1), (ex1 - x1):(ex2 - x1)] = False
+        unocc_count = int(np.sum(mask))
+        total_count = bw_px * bh_px
+        if unocc_count < max(4, int(0.08 * total_count)):
+            return 0.0, 0.0, 0.0
+        unocc_ratio = float(unocc_count) / float(max(1, total_count))
+        m_val = float(np.mean(diff_small[y1:y2, x1:x2][mask])) if diff_small is not None else 0.0
+        bg_val = float(np.mean(bg_diff_small[y1:y2, x1:x2][mask])) if bg_diff_small is not None else 0.0
+        return m_val, bg_val, unocc_ratio
 
     def _matches_verified_recent_seat(
         self,
@@ -2699,13 +2769,23 @@ class CameraZoneAnalyzer:
                     )
                     break
 
-        # Compute frame-to-frame pixel liveness BEFORE Track Maturity Gate so motionless pose-less backpacks
-        # (e.g. Person 42 on beanbag) are blocked BEFORE Frame 1 ever renders on screen!
+        # Compute frame-to-frame pixel liveness + 160x90 Adaptive Static-Background Model BEFORE Track Maturity Gate
+        # so motionless beanbags, chairs, and pose-less backpacks are blocked BEFORE Frame 1 ever renders on screen!
         diff_gray_frame: Optional[np.ndarray] = None
+        diff_small: Optional[np.ndarray] = None
+        gray_small: Optional[np.ndarray] = None
+        bg_diff_small: Optional[np.ndarray] = None
         if frame_gray is not None and frame_gray.size > 0:
             if self._prev_frame_gray is not None and self._prev_frame_gray.shape == frame_gray.shape:
                 diff_gray_frame = cv2.absdiff(frame_gray, self._prev_frame_gray)
+                diff_small = cv2.resize(diff_gray_frame, (160, 90), interpolation=cv2.INTER_AREA)
             self._prev_frame_gray = frame_gray.copy()
+            gray_small = cv2.resize(frame_gray, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32)
+            if self._bg_gray_small is None or self._bg_gray_small.shape != gray_small.shape:
+                self._bg_gray_small = gray_small.copy()
+                self._bg_frames_seen = 1
+            else:
+                bg_diff_small = np.abs(gray_small - self._bg_gray_small)
 
         tracked_persons: list[tuple[int, np.ndarray, Optional[np.ndarray]]] = []
         person_det_conf: dict[int, float] = {}
@@ -2715,6 +2795,39 @@ class CameraZoneAnalyzer:
                 tracked.xyxy, filtered_pose_boxes, filtered_pose_kps
             )
             if tracked.tracker_id is not None:
+                # Pre-collect real anatomical bounds of confirmed pose tracks so neighboring static objects
+                # (e.g. brown beanbag touching Parul's moving head!) NEVER steal motion from a real person!
+                pose_mask_boxes: list[tuple[int, float, tuple[float, float, float, float]]] = []
+                for j_m, tid_m in enumerate(tracked.tracker_id):
+                    if tid_m is None or matched_kps[j_m] is None:
+                        continue
+                    c_m = (
+                        float(tracked.confidence[j_m])
+                        if tracked.confidence is not None and j_m < len(tracked.confidence)
+                        else 0.80
+                    )
+                    if c_m < float(thresholds.pose_confidence):
+                        continue
+                    bm = tracked.xyxy[j_m]
+                    kpm = matched_kps[j_m]
+                    vis_ys = [float(kpm[ki, 1]) / max(1, frame_h) for ki in range(len(kpm)) if float(kpm[ki, 2]) >= 0.25]
+                    y1_anat = max(
+                        float(bm[1]) / max(1, frame_h),
+                        (min(vis_ys) - 0.04) if vis_ys else (float(bm[1]) / max(1, frame_h)),
+                    )
+                    pose_mask_boxes.append(
+                        (
+                            j_m,
+                            c_m,
+                            (
+                                max(0.0, min(1.0, float(bm[0]) / max(1, frame_w))),
+                                max(0.0, min(1.0, y1_anat)),
+                                max(0.0, min(1.0, float(bm[2]) / max(1, frame_w))),
+                                max(0.0, min(1.0, float(bm[3]) / max(1, frame_h))),
+                            ),
+                        )
+                    )
+
                 for idx, tid in enumerate(tracked.tracker_id):
                     if tid is None:
                         continue
@@ -2734,21 +2847,20 @@ class CameraZoneAnalyzer:
                         max(0.0, min(1.0, float(t_box[2]) / max(1, frame_w))),
                         max(0.0, min(1.0, float(t_box[3]) / max(1, frame_h))),
                     )
-                    m_val_now = 0.0
+                    exclude_neighbors = [
+                        eb for j_m, c_m, eb in pose_mask_boxes
+                        if j_m != idx and (t_kps is None or d_conf < c_m)
+                    ]
+                    m_val_now, bg_diff_now, unocc_ratio = self._compute_unoccluded_box_activity(
+                        t_norm, diff_small, bg_diff_small, exclude_neighbors
+                    )
                     if diff_gray_frame is not None:
-                        gh_f, gw_f = diff_gray_frame.shape[:2]
-                        mx1 = max(0, int(t_norm[0] * gw_f))
-                        my1 = max(0, int(t_norm[1] * gh_f))
-                        mx2 = min(gw_f, int(t_norm[2] * gw_f))
-                        my2 = min(gh_f, int(t_norm[3] * gh_f))
-                        if (mx2 - mx1) >= 6 and (my2 - my1) >= 6:
-                            m_val_now = float(np.mean(diff_gray_frame[my1:my2, mx1:mx2]))
-                            prev_m_ema = self._track_motion_peak.get(tid_int, 0.0)
-                            # Decaying motion EMA: 1-frame camera auto-exposure flickers decay away within ~2s
-                            # instead of granting immortal liveness to static chairs or backpacks!
-                            self._track_motion_peak[tid_int] = (
-                                m_val_now if m_val_now >= prev_m_ema else (0.82 * prev_m_ema + 0.18 * m_val_now)
-                            )
+                        prev_m_ema = self._track_motion_peak.get(tid_int, 0.0)
+                        # Decaying motion EMA on UNOCCLUDED core pixels only: 1-frame camera flickers decay
+                        # within ~2s and neighbor head movement NEVER leaks into static beanbags or chairs!
+                        self._track_motion_peak[tid_int] = (
+                            m_val_now if m_val_now >= prev_m_ema else (0.82 * prev_m_ema + 0.18 * m_val_now)
+                        )
 
                     # Block unverified tracks inside a Gemini-quarantined static non-human spot until real motion arrives
                     is_already_verified_id = (
@@ -2762,15 +2874,42 @@ class CameraZoneAnalyzer:
                         continue
 
                     # Signal D: Two-Stage TENTATIVE -> CONFIRMED_HUMAN Birth Gate
-                    # Blocks chair handles, backrests, and motionless backpacks BEFORE they ever render on screen!
+                    # Blocks beanbags, chair handles, backrests, and motionless backpacks BEFORE Frame 1!
                     if tid_int not in self._track_confirmed:
                         m_peak_pre = self._track_motion_peak.get(tid_int, 0.0)
                         if t_kps is None:
-                            # Pose-less solo obj_person: require real pixel motion OR very high conf (>=0.72)
-                            if diff_gray_frame is not None:
-                                in_seat_moving = bool(m_peak_pre >= 2.2 and seat_zones)
-                                seated_micro_moving = bool(d_conf >= 0.56 and seen_cnt >= 2 and m_peak_pre >= 1.2)
-                                poseless_ok = (d_conf >= 0.72) or in_seat_moving or seated_micro_moving or (seen_cnt >= 3 and m_peak_pre >= 2.5)
+                            matches_ver_seat = self._matches_verified_recent_seat(t_norm, now)
+                            if matches_ver_seat:
+                                poseless_ok = True
+                            elif diff_gray_frame is not None:
+                                u_pt_pl = self._compute_occluded_upper_torso_norm(t_box, frame_w, frame_h)
+                                in_cal_seat = any(
+                                    self._point_in_normalized_polygon(u_pt_pl, sz.points, padding_ratio=thresholds.zone_padding_ratio)
+                                    for sz in seat_zones
+                                )
+                                bg_ready = (self._bg_frames_seen >= 3) and (bg_diff_small is not None)
+                                bg_fg_ok = (not bg_ready) or (bg_diff_now >= 12.0)
+                                if in_cal_seat:
+                                    poseless_ok = bool(
+                                        unocc_ratio >= 0.25
+                                        and (m_peak_pre >= 2.2 or (d_conf >= 0.72 and bg_ready and bg_diff_now >= 14.0))
+                                    )
+                                else:
+                                    # Outside calibrated seat zones (e.g. open office floor / beanbags / empty chairs):
+                                    # NEVER birth a pose-less Visitor from static confidence alone! Require genuine
+                                    # unoccluded-core motion AND foreground presence vs adaptive background model!
+                                    poseless_ok = bool(
+                                        unocc_ratio >= 0.25
+                                        and bg_fg_ok
+                                        and (
+                                            (seen_cnt >= 2 and m_peak_pre >= 3.0)
+                                            or (d_conf >= 0.65 and m_peak_pre >= 4.0)
+                                        )
+                                    )
+                            elif frame_gray is not None:
+                                # Frame 0 of camera stream/reconnect (diff_gray_frame not yet computed):
+                                # NEVER grandfather a static beanbag/chair into _track_confirmed on Frame 0!
+                                poseless_ok = False
                             else:
                                 poseless_ok = (d_conf >= 0.52) or (seen_cnt >= 2)
                             if poseless_ok:
@@ -2899,10 +3038,10 @@ class CameraZoneAnalyzer:
                         and (kps_l is None or d_cf < 0.78)
                     ):
                         continue
-                    # Pose-less static object (e.g. backpack on floor/beanbag/seat) -> drop fast!
+                    # Pose-less static object (e.g. beanbag / backpack on floor / empty chair) -> drop fast even at high conf!
                     if (
                         kps_l is None
-                        and d_cf < 0.72
+                        and d_cf < 0.86
                         and age_l >= 1.5
                         and diff_gray_frame is not None
                         and m_peak < 2.2
@@ -2912,6 +3051,21 @@ class CameraZoneAnalyzer:
             # Restore original track ordering for deterministic downstream behavior
             keep_tids_live = {t for t, _, _ in live_filtered_tracks}
             tracked_persons = [tp for tp in tracked_persons if tp[0] in keep_tids_live]
+
+        # Update Adaptive Static-Background Model strictly on pixels OUTSIDE active confirmed humans
+        if gray_small is not None and self._bg_gray_small is not None:
+            bg_upd_mask = np.ones((90, 160), dtype=bool)
+            for _, tb_bg, _ in tracked_persons:
+                bx1 = max(0, int(round((float(tb_bg[0]) / max(1, frame_w)) * 160)))
+                by1 = max(0, int(round((float(tb_bg[1]) / max(1, frame_h)) * 90)))
+                bx2 = min(160, int(round((float(tb_bg[2]) / max(1, frame_w)) * 160)))
+                by2 = min(90, int(round((float(tb_bg[3]) / max(1, frame_h)) * 90)))
+                if bx2 > bx1 and by2 > by1:
+                    bg_upd_mask[by1:by2, bx1:bx2] = False
+            self._bg_gray_small[bg_upd_mask] = (
+                0.995 * self._bg_gray_small[bg_upd_mask] + 0.005 * gray_small[bg_upd_mask]
+            )
+            self._bg_frames_seen += 1
 
         # Record real detections for verified seated tracks & apply 4s Foreground-Occlusion Coasting
         # so a verified rear employee (e.g. Parul behind Meethanshu) never blinks off during brief lean-overs!

@@ -3292,7 +3292,7 @@ class FaceAttendanceMatcher:
                             ),
                             default=0.0,
                         )
-                        if other_best_s > 0.0 and (sim_s - other_best_s) < max(0.08, body_reid_margin):
+                        if other_best_s > 0.0 and (sim_s - other_best_s) < max(0.10, body_reid_margin):
                             continue
                         req_stitch_th = max(0.60, stitch_reid_threshold) if is_ov_stitch else stitch_reid_threshold
                         if sim_s >= req_stitch_th and (
@@ -3634,29 +3634,36 @@ class FaceAttendanceMatcher:
                         neg_ok = (not self._negative_body_embs) or ((best_b - neg_b) >= effective_reid_margin)
                         torso_ok = (best_hsv >= 0.52) if best_hsv >= 0.0 else (best_b >= 0.64)
                     else:
+                        if st.face_mismatch_count >= 1:
+                            # Never allow generic clothing Re-ID to slap an employee name onto a track
+                            # that already produced a clear non-matching face!
+                            st.body_reid_emp_id = None
+                            st.body_reid_hits = 0
+                            st.id_reason = "face did not match"
+                            continue
                         pure_side_clothing_consensus = (
                             (not single_gallery)
                             and (is_side_unmatched or st.no_face_streak >= 2)
                             and (not st.had_face_mismatch)
                             and st.face_mismatch_count == 0
-                            and best_hsv >= 0.56
+                            and best_hsv >= 0.58
                         )
                         effective_reid_th = (
                             max(0.74, float(body_reid_threshold) + 0.12)
                             if single_gallery
                             else (
-                                max(0.64, float(body_reid_threshold) - 0.04)
+                                max(0.70, float(body_reid_threshold))
                                 if pure_side_clothing_consensus
                                 else (
                                     max(0.69, float(body_reid_threshold))
                                     if is_true_back_or_door
-                                    else max(0.72, float(body_reid_threshold) + 0.08)
+                                    else max(0.74, float(body_reid_threshold) + 0.08)
                                 )
                             )
                         )
                         if st.had_face_mismatch:
                             effective_reid_th = max(effective_reid_th, 0.74)
-                        effective_reid_margin = max(0.08 if is_true_back_or_door else 0.10, float(body_reid_margin))
+                        effective_reid_margin = max(0.10 if is_true_back_or_door else 0.12, float(body_reid_margin))
                         margin_ok = single_gallery or (best_fused - second_fused) >= effective_reid_margin
                         neg_ok = (not self._negative_body_embs) or ((best_b - neg_b) >= effective_reid_margin)
                         if best_hsv >= 0.0:

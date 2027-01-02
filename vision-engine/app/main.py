@@ -1768,12 +1768,16 @@ class VisionEngineService:
                             gray_bs = cv2.cvtColor(hcrop, cv2.COLOR_BGR2GRAY)
                             small_bs = cv2.resize(gray_bs, (96, 96), interpolation=cv2.INTER_AREA)
                             sharp_bs = float(cv2.Laplacian(small_bs, cv2.CV_64F).var())
+                            face_kp_conf = (
+                                float(kps_bs[0][2]) + float(kps_bs[1][2]) + float(kps_bs[2][2])
+                            ) / 3.0
+                            quality_bs = sharp_bs * (0.5 + 1.5 * face_kp_conf)
                             prev_bs = self._best_head_crops.get(key_bs)
-                            if prev_bs is None or (now_proc - prev_bs[2]) > 1.8 or sharp_bs > prev_bs[1] * 1.05:
-                                self._best_head_crops[key_bs] = (hcrop.copy(), sharp_bs, now_proc)
+                            if prev_bs is None or (now_proc - prev_bs[2]) > 4.5 or quality_bs > prev_bs[1] * 1.05:
+                                self._best_head_crops[key_bs] = (hcrop.copy(), quality_bs, now_proc)
                     for old_k in [
                         k for k, v in list(self._best_head_crops.items())
-                        if k[0] == cid and (k not in active_unlocked_keys or (now_proc - v[2]) > 3.5)
+                        if k[0] == cid and (k not in active_unlocked_keys or (now_proc - v[2]) > 5.0)
                     ]:
                         self._best_head_crops.pop(old_k, None)
 
